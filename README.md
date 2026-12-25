@@ -4,7 +4,7 @@ HWorks is a web framework for Rust, built on axum and tokio. Every endpoint is o
 
 **Website and documentation: [hworks.dev](https://hworks.dev/)**. New here? [Get started](https://hworks.dev/docs/get-started/), or follow the [tutorial](https://hworks.dev/docs/tutorial/).
 
-Status: version 0.1, on [crates.io](https://crates.io/crates/hworks). Before 1.0, a new minor version can change the API. Requires Rust 1.98 or newer.
+Status: version 0.1, on [crates.io](https://crates.io/crates/hworks). Before 1.0, a new minor version can change the API. Requires Rust 1.98 or newer, and a C compiler, because two of its dependencies compile C code.
 
 ## A first endpoint
 
@@ -174,7 +174,11 @@ cargo hworks client typescript --out web/api.ts
 | Testing | Calls the application in process, with a chosen user, fake handlers and job runs | `TestApp` |
 | Generators | Projects, endpoints, entities, resources, migrations, handlers and more | `cargo hworks new`, `add`, `make` |
 
-The database layer is turned on by the `sqlite`, `postgres` or `mysql` feature of the `hworks` crate (`mysql` also covers MariaDB).
+The database layer is turned on by the `sqlite`, `postgres` or `mysql` feature of the `hworks` crate (`mysql` also covers MariaDB). A project from `cargo hworks new` has it already. To add it to one of your own:
+
+```sh
+cargo add hworks --features sqlite
+```
 
 ## Usage examples
 
