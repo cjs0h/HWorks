@@ -26,7 +26,7 @@ For anything that changes behaviour or the public API, open an issue first, so t
 5. Run the [checks](#checks), and the [ignored tests](#ignored-tests) that concern what you changed.
 6. Open the pull request and fill in its template: what changes, why, and how you tested it. If it is not finished, open it as a draft.
 
-CI runs the checks on Linux and macOS, and the oldest supported Rust on Linux. It does not run the ignored tests, so say which of them you ran. A maintainer reviews the pull request once CI passes, and merges it. Push further commits to the same branch to answer a review.
+CI runs the checks on Linux, the tests of the `cargo hworks` command on macOS too, and a build with the oldest supported Rust. It does not run the ignored tests, so say which of them you ran. A maintainer reviews the pull request once CI passes, and merges it. Push further commits to the same branch to answer a review.
 
 Contributions are accepted under the [MIT licence](LICENSE) of the project.
 
