@@ -2625,6 +2625,8 @@ mod on_databases {
         let running = serve(worker("only", &Trace::default(), settings)).await;
         let jobs = jobs_of(&running);
         until(async || jobs.result::<Work>(last).await.unwrap().is_some()).await;
+        // The worker goes on marking them until it stops.
+        running.shutdown().await;
         // Those a whole front of the queue held. The clean-up would get the few left beside the
         // one that ran.
         let mut marked = 0;
@@ -2635,7 +2637,6 @@ mod on_databases {
         assert!(marked >= 100, "{marked}");
         let said = lines.with("expired after 0 attempts: kept as failed");
         assert_eq!(said.len(), marked);
-        running.shutdown().await;
     }
     on_every_database!(expired_jobs_in_front_of_a_queue_are_marked_by_the_look);
 
