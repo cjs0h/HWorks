@@ -1,0 +1,83 @@
+error: unknown validation rule `made_up`: HWorks has email, url, length, range, must_match, contains, does_not_contain, regex, credit_card, required and custom
+ --> tests/ui/unsupported_validation.rs:5:16
+  |
+5 |     #[validate(made_up)]
+  |                ^^^^^^^
+
+error: #[validate(email)] does not take `strict`
+  --> tests/ui/unsupported_validation.rs:11:22
+   |
+11 |     #[validate(email(strict = true))]
+   |                      ^^^^^^
+
+error: #[validate] is not supported on an enum variant field; put it on a named struct field
+  --> tests/ui/unsupported_validation.rs:18:9
+   |
+18 |         #[validate(length(min = 1))]
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: a field takes one `length` rule: write its bounds together
+  --> tests/ui/unsupported_validation.rs:27:33
+   |
+27 |     #[validate(length(min = 1), length(max = 5))]
+   |                                 ^^^^^^
+
+error: a field takes one `range` rule: write its bounds together
+  --> tests/ui/unsupported_validation.rs:34:16
+   |
+34 |     #[validate(range(max = 5))]
+   |                ^^^^^
+
+error: a field takes one `regex` or `contains` rule, as a schema holds one pattern: write one `regex` that asks for all of it
+  --> tests/ui/unsupported_validation.rs:40:38
+   |
+40 |     #[validate(regex(path = "CODE"), contains(pattern = "-"))]
+   |                                      ^^^^^^^^
+
+error: a field takes one of `email` and `url`, once
+  --> tests/ui/unsupported_validation.rs:46:23
+   |
+46 |     #[validate(email, url)]
+   |                       ^^^
+
+error: #[validate(length)] takes `equal` alone, without `min` or `max`
+  --> tests/ui/unsupported_validation.rs:52:16
+   |
+52 |     #[validate(length(min = 2, equal = 5))]
+   |                ^^^^^^
+
+error: #[validate(length)] has more than one `min`
+  --> tests/ui/unsupported_validation.rs:58:32
+   |
+58 |     #[validate(length(min = 1, min = 5))]
+   |                                ^^^
+
+error: #[validate(email)] does not take `code`
+  --> tests/ui/unsupported_validation.rs:65:22
+   |
+65 |     #[validate(email(code = "taken"))]
+   |                      ^^^^
+
+error: HWorks does not run `#[schemars(length)]`: write the rule as #[validate(..)], which reaches the schema too
+  --> tests/ui/unsupported_validation.rs:73:5
+   |
+73 |     #[schemars(length(min = 4))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: HWorks does not run `#[schemars(extend("minLength" = ..))]`: write the rule as #[validate(..)], which reaches the schema too
+  --> tests/ui/unsupported_validation.rs:79:5
+   |
+79 |     #[schemars(extend("x-note" = { "a": null }, "minLength" = 4))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: HWorks does not run `#[schemars(regex)]`: write the rule as #[validate(..)], which reaches the schema too
+  --> tests/ui/unsupported_validation.rs:85:9
+   |
+85 |     One(#[schemars(regex(pattern = "a"))] String),
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: HWorks does not run `#[garde(..)]`: write the rule as #[validate(..)], which reaches the schema too
+  --> tests/ui/unsupported_validation.rs:90:5
+   |
+90 |     #[garde(length(min = 4))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -1,0 +1,15 @@
+use crate::@@path@@;
+use hworks::prelude::*;
+
+#[event_handler]
+pub struct @@name@@;
+
+impl EventHandler for @@name@@ {
+    type Event = @@event@@;
+
+    async fn handle(&self, _: &@@event@@) -> Result<()> {
+        hworks::tracing::info!("@@name@@ handles @@event@@@@names@@");
+        Ok(())
+    }
+}
+@@tests@@

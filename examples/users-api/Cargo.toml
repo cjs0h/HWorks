@@ -1,0 +1,15 @@
+[package]
+name = "example-users-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+hworks = { workspace = true, features = ["sqlite"] }
+tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread", "sync"] }
+
+[dev-dependencies]
+# The other drivers, for the tests against database servers.
+hworks = { workspace = true, features = ["mysql", "postgres"] }
+jsonschema.workspace = true

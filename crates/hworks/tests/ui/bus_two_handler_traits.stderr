@@ -1,0 +1,25 @@
+error[E0592]: duplicate definitions with name `IMPLEMENTS_BOTH_COMMAND_HANDLER_AND_STREAM_HANDLER`
+  --> tests/ui/bus_two_handler_traits.rs:10:12
+   |
+10 | pub struct Both;
+   |            ^^^^
+   |            |
+   |            duplicate definitions for `IMPLEMENTS_BOTH_COMMAND_HANDLER_AND_STREAM_HANDLER`
+   |            other definition for `IMPLEMENTS_BOTH_COMMAND_HANDLER_AND_STREAM_HANDLER`
+
+error[E0283]: type annotations needed
+  --> tests/ui/bus_two_handler_traits.rs:10:12
+   |
+10 | pub struct Both;
+   |            ^^^^ cannot infer type of the type parameter `K` declared on the function `command_def`
+   |
+   = note: multiple `impl`s satisfying `Both: hworks::bus::registry::HandlerKind<_>` found in the `hworks` crate:
+           - impl<H> hworks::bus::registry::HandlerKind<hworks::bus::registry::Single> for H
+             where H: hworks::CommandHandler;
+           - impl<H> hworks::bus::registry::HandlerKind<hworks::bus::registry::Streaming> for H
+             where H: hworks::StreamHandler;
+note: required by a bound in `hworks::__private::command_def`
+  --> src/bus/registry.rs
+   |
+   | pub fn command_def<H: HandlerKind<K>, K>() -> CommandDef {
+   |                       ^^^^^^^^^^^^^^ required by this bound in `command_def`

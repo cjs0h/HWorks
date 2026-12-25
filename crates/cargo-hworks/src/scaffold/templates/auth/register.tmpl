@@ -1,0 +1,52 @@
+use std::time::{Duration, SystemTime};
+
+use hworks::prelude::*;
+
+use crate::entities::user::{self, Users};
+
+#[request]
+pub struct RegisterRequest {
+    #[serde(deserialize_with = "hworks::trimmed_lowercase")]
+    #[validate(email, length(max = 254))]
+    pub email: String,
+    #[validate(length(min = 8, max = 128))]
+    pub password: String,
+}
+
+#[response]
+pub struct RegisterResponse {
+    pub id: i32,
+    pub email: String,
+}
+
+#[endpoint]
+pub struct Register {
+    users: Users,
+}
+
+impl Endpoint for Register {
+    type Request = RegisterRequest;
+    type Response = Created<RegisterResponse>;
+
+    fn configure(c: &mut Config<Self>) {
+        c.post("/auth/register")
+            .allow_anonymous()
+            .throttle(5, Duration::from_secs(60))
+            .responds(409, "The address is already registered")
+            .responds(503, "The server is busy: try again");
+    }
+
+    async fn handle(&self, req: RegisterRequest) -> Result<Created<RegisterResponse>> {
+        let account = user::ActiveModel {
+            email: Set(req.email),
+            role: Set("user".to_owned()),
+            created_at: Set(SystemTime::now().into()),
+            ..Default::default()
+        };
+        let user = self.users.create(account, req.password).await?;
+        Ok(Created(RegisterResponse {
+            id: user.id,
+            email: user.email,
+        }))
+    }
+}

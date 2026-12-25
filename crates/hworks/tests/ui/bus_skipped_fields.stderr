@@ -1,0 +1,35 @@
+error: a field of #[command] cannot be skipped: its value would be lost in a queue or between services
+ --> tests/ui/bus_skipped_fields.rs:5:13
+  |
+5 |     #[serde(skip)]
+  |             ^^^^
+
+error: a field of #[command] cannot be skipped: its value would be lost in a queue or between services
+  --> tests/ui/bus_skipped_fields.rs:11:22
+   |
+11 |     #[serde(default, skip_serializing)]
+   |                      ^^^^^^^^^^^^^^^^
+
+error: a field of #[event] cannot be skipped: its value would be lost in a queue or between services
+  --> tests/ui/bus_skipped_fields.rs:17:29
+   |
+17 |     #[serde(rename = "who", skip_deserializing)]
+   |                             ^^^^^^^^^^^^^^^^^^
+
+error: a field of #[command] cannot be skipped: its value would be lost in a queue or between services
+  --> tests/ui/bus_skipped_fields.rs:22:28
+   |
+22 | pub struct Unnamed(#[serde(skip)] u32);
+   |                            ^^^^
+
+error: write this `serde` attribute on the field directly: inside `cfg_attr`, #[command] cannot tell whether it skips the field
+  --> tests/ui/bus_skipped_fields.rs:26:5
+   |
+26 |     #[cfg_attr(all(), serde(skip))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: write this `serde` attribute on the field directly: inside `cfg_attr`, #[event] cannot tell whether it skips the field
+  --> tests/ui/bus_skipped_fields.rs:32:5
+   |
+32 |     #[cfg_attr(all(), allow(dead_code), cfg_attr(all(), serde(rename = "who")))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

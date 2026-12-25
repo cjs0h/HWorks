@@ -1,0 +1,17 @@
+error: a response is not validated, so this rule would never run: put it on the request, or remove it
+ --> tests/ui/rules_on_a_response.rs:5:5
+  |
+5 |     #[validate(length(max = 3))]
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: a response is not validated, so this rule would never run: put it on the request, or remove it
+  --> tests/ui/rules_on_a_response.rs:12:9
+   |
+12 |         #[validate(range(max = 1))]
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: a response is not validated, so this rule would never run: put it on the request, or remove it
+  --> tests/ui/rules_on_a_response.rs:19:5
+   |
+19 |     #[r#validate(email)]
+   |     ^^^^^^^^^^^^^^^^^^^^

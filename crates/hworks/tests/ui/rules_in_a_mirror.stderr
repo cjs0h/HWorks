@@ -1,0 +1,38 @@
+error: a #[dto] with `serde(remote = ..)` cannot be generic: HWorks could not tell that no rule is lost in it
+  --> tests/ui/rules_in_a_mirror.rs:55:19
+   |
+55 | pub struct HeldDef<T> {
+   |                   ^^^
+
+error[E0080]: evaluation panicked: a rule in the type of field `secs` would never run, as `serde(remote = ..)` makes the other crate's type (a type that holds itself, or nests more than 8 types deep, counts as having rules)
+  --> tests/ui/rules_in_a_mirror.rs:37:15
+   |
+34 | #[dto]
+   | ------ in this attribute macro expansion
+...
+37 |     pub secs: Secs,
+   |               ^^^^ evaluation of `_::_` failed here
+   |
+   = note: this error originates in the macro `$crate::panic::panic_2021` which comes from the expansion of the attribute macro `dto` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0080]: evaluation panicked: a rule in the type of field `0` would never run, as `serde(remote = ..)` makes the other crate's type (a type that holds itself, or nests more than 8 types deep, counts as having rules)
+  --> tests/ui/rules_in_a_mirror.rs:42:24
+   |
+40 | #[dto]
+   | ------ in this attribute macro expansion
+41 | #[serde(remote = "other::Deck")]
+42 | pub struct DeckDef(pub Vec<Card>);
+   |                        ^^^ evaluation of `_::_` failed here
+   |
+   = note: this error originates in the macro `$crate::panic::panic_2021` which comes from the expansion of the attribute macro `dto` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0080]: evaluation panicked: a rule in the type of field `card` would never run, as `serde(remote = ..)` makes the other crate's type (a type that holds itself, or nests more than 8 types deep, counts as having rules)
+  --> tests/ui/rules_in_a_mirror.rs:49:15
+   |
+45 | #[dto]
+   | ------ in this attribute macro expansion
+...
+49 |     pub card: Card,
+   |               ^^^^ evaluation of `_::_` failed here
+   |
+   = note: this error originates in the macro `$crate::panic::panic_2021` which comes from the expansion of the attribute macro `dto` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -1,0 +1,19 @@
+#![forbid(unsafe_code)]
+
+use hworks::prelude::*;
+
+mod entities;
+mod features;
+
+pub fn app() -> App {
+    App::new()
+        .database(Env("DATABASE_URL")@@url@@)
+        .sync_schema("@@crate@@::entities::*")
+        .openapi("@@name@@", "0.1.0")
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    app().serve(Env("LISTEN_ADDR").or("127.0.0.1:3000")).await?;
+    Ok(())
+}

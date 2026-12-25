@@ -1,0 +1,774 @@
+use std::time::Instant;
+
+use futures_util::future::BoxFuture;
+
+use super::store::PER_USER;
+use super::*;
+use crate::StartOptions;
+use crate::testing::TestApp;
+
+const SECRET: &str = "a-test-secret-that-is-long-enough-for-hs256";
+
+fn app(refresh: Duration) -> App {
+    let settings = RefreshTokens::new()
+        .access_valid_for(Duration::from_secs(60))
+        .refresh_valid_for(refresh);
+    App::new()
+        .without_discovery()
+        .jwt(Jwt::hs256(SECRET))
+        .refresh_tokens(settings)
+}
+
+#[tokio::test]
+async fn a_token_is_32_random_bytes_and_only_its_sha_256_is_stored() {
+    // The published SHA-256 of "abc".
+    let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let hex: String = hash("abc").iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, abc);
+
+    let app = TestApp::new(app(Duration::from_secs(60))).await;
+    let tokens = app.services().get::<Tokens>().unwrap();
+    let memory = app.services().get::<Arc<MemoryStore>>().unwrap();
+
+    let mut issued = Vec::new();
+    for n in 0..64 {
+        let user = Principal::new(n);
+        let token = tokens.issue(&user).await.unwrap().refresh_token;
+        assert!(memory.hashes().contains(&hash(&token)));
+        let bytes: Vec<u8> = (0..token.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&token[at..at + 2], 16).unwrap())
+            .collect();
+        assert_eq!(bytes.len(), 32);
+        assert!(!issued.contains(&bytes));
+        issued.push(bytes);
+    }
+    // Every one of the 32 bytes is random: 64 random bytes repeat only a few times.
+    for at in 0..32 {
+        let mut seen: Vec<u8> = issued.iter().map(|bytes| bytes[at]).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert!(seen.len() > 32, "byte {at} took {} values", seen.len());
+    }
+}
+
+// As a database whose text comparison ignores case would.
+struct IgnoresCase(MemoryStore);
+
+impl TokenStore for IgnoresCase {
+    fn save<'a>(
+        &'a self,
+        hash: TokenHash,
+        user_id: &'a str,
+        lifetime: Duration,
+    ) -> BoxFuture<'a, Result<(), ApiError>> {
+        self.0.save(hash, user_id, lifetime)
+    }
+
+    fn begin<'a>(
+        &'a self,
+        hash: TokenHash,
+        user_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, ApiError>> {
+        Box::pin(async move { self.0.begin(hash, &user_id.to_lowercase()).await })
+    }
+
+    fn find<'a>(
+        &'a self,
+        hash: TokenHash,
+        user_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, ApiError>> {
+        Box::pin(async move { self.0.find(hash, &user_id.to_lowercase()).await })
+    }
+
+    fn replace<'a>(
+        &'a self,
+        old: TokenHash,
+        new: TokenHash,
+        lifetime: Duration,
+    ) -> BoxFuture<'a, Result<bool, ApiError>> {
+        self.0.replace(old, new, lifetime)
+    }
+
+    fn revoke<'a>(&'a self, user_id: &'a str) -> BoxFuture<'a, Result<(), ApiError>> {
+        self.0.revoke(user_id)
+    }
+
+    fn sweep(&self) -> BoxFuture<'_, Result<(), ApiError>> {
+        self.0.sweep()
+    }
+}
+
+#[tokio::test]
+async fn a_renewal_names_the_user_as_stored() {
+    let tokens = Tokens {
+        jwt: Jwt::hs256(SECRET),
+        store: Arc::new(IgnoresCase(MemoryStore::default())),
+        access: Duration::from_secs(60),
+        refresh: Duration::from_secs(60),
+    };
+    let pair = tokens.issue(&Principal::new("ann")).await.unwrap();
+    let request = TokenRequest {
+        user_id: "ANN".into(),
+        refresh_token: pair.refresh_token,
+    };
+    let renewal = tokens.redeem(&request).await.unwrap();
+    assert_eq!(renewal.user_id(), "ann");
+    // Signing out too ends the records of the user as stored.
+    assert!(tokens.sign_out(&request).await.unwrap());
+    assert!(renewal.issue(&Principal::new("ann")).await.is_err());
+}
+
+#[tokio::test]
+async fn expired_records_go_away_with_no_request_to_clear_them() {
+    let running = app(Duration::from_secs(1))
+        .assemble()
+        .start(StartOptions::default())
+        .await
+        .unwrap();
+    let tokens = running.services().get::<Tokens>().unwrap();
+    let memory = running.services().get::<Arc<MemoryStore>>().unwrap();
+    let _ = tokens.issue(&Principal::new("ann")).await.unwrap();
+    assert_eq!(memory.hashes().len(), 1);
+
+    let started = Instant::now();
+    while !memory.hashes().is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(10), "not swept");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    running.shutdown().await;
+}
+
+// The harness is also loaded by the database layer's own tests.
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+#[allow(clippy::duplicate_mod)]
+#[path = "../../tests/databases/mod.rs"]
+mod databases;
+
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "sqlite", feature = "postgres", feature = "mysql")
+))]
+#[allow(clippy::duplicate_mod)]
+#[path = "../../tests/preload/mod.rs"]
+mod preload;
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+fn secs(seconds: u64) -> Duration {
+    Duration::from_secs(seconds)
+}
+
+// A store whose records can be made older, as if the time had passed.
+trait Aging: TokenStore {
+    async fn age(&self, time: Duration);
+}
+
+impl Aging for MemoryStore {
+    async fn age(&self, time: Duration) {
+        self.pass(time);
+    }
+}
+
+fn numbered(n: usize) -> TokenHash {
+    let mut hash = [0; 32];
+    hash[..8].copy_from_slice(&n.to_le_bytes());
+    hash
+}
+
+async fn save(store: &dyn TokenStore, user: &str, n: usize, lifetime: Duration) {
+    store.save(numbered(n), user, lifetime).await.unwrap();
+}
+
+async fn begin(store: &dyn TokenStore, user: &str, n: usize) -> bool {
+    let begun = store.begin(numbered(n), user).await.unwrap();
+    begun.is_some()
+}
+
+async fn replace(store: &dyn TokenStore, old: usize, new: usize) -> bool {
+    store
+        .replace(numbered(old), numbered(new), HOUR)
+        .await
+        .unwrap()
+}
+
+// A user at the cap, one of the records a refresh in flight, logs in once more: one goes.
+// The seconds on either side of the minute are spelled out, to pin its length.
+async fn evicts(store: &impl Aging, user: &str, base: usize, expired: bool, old: bool) {
+    let [dead, left, flying, new] = [base, base + 1, base + 2, base + 3];
+    let actives: Vec<usize> = (base + 10..base + 10 + PER_USER)
+        .take(PER_USER - 1 - usize::from(expired) - usize::from(old))
+        .collect();
+    if expired {
+        save(store, user, dead, Duration::ZERO).await;
+    }
+    for (at, &n) in actives.iter().enumerate() {
+        save(store, user, n, HOUR + secs(at as u64)).await;
+    }
+    if old {
+        // It expires after every active one, so only being left redeeming puts it first.
+        save(store, user, left, 2 * HOUR).await;
+        assert!(begin(store, user, left).await);
+    }
+    store.age(secs(4)).await;
+    save(store, user, flying, HOUR).await;
+    assert!(begin(store, user, flying).await);
+    store.age(secs(58)).await;
+
+    save(store, user, new, HOUR).await;
+
+    assert!(replace(store, flying, base + 4).await, "in flight");
+    assert!(begin(store, user, new).await, "the new one");
+    if old {
+        assert_eq!(
+            replace(store, left, base + 5).await,
+            expired,
+            "expired goes first, then left redeeming"
+        );
+    }
+    assert_eq!(
+        begin(store, user, actives[0]).await,
+        expired || old,
+        "the oldest active"
+    );
+    for &n in &actives[1..] {
+        assert!(begin(store, user, n).await, "{n}");
+    }
+}
+
+// Refreshes in flight are never evicted, so a user with `PER_USER` of them gets no more.
+async fn refuses_over_flights(store: &impl Aging) {
+    for n in 4000..4000 + PER_USER {
+        save(store, "dot", n, HOUR).await;
+    }
+    for n in 4001..4000 + PER_USER {
+        assert!(begin(store, "dot", n).await);
+    }
+    // One of them active: it makes way.
+    save(store, "dot", 4500, HOUR).await;
+    assert!(!begin(store, "dot", 4000).await, "evicted");
+    assert!(begin(store, "dot", 4500).await);
+
+    store.age(secs(50)).await;
+    let refused = store.save(numbered(4501), "dot", HOUR).await.unwrap_err();
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(!begin(store, "dot", 4501).await, "not written");
+    assert!(replace(store, 4001, 4502).await, "still there");
+    assert!(begin(store, "dot", 4502).await);
+    save(store, "fay", 4600, HOUR).await;
+
+    // A minute on they count as left redeeming.
+    store.age(secs(11)).await;
+    save(store, "dot", 4503, HOUR).await;
+    assert!(begin(store, "dot", 4503).await);
+}
+
+// A record is good for its lifetime, from when it was written or last replaced, and no sweep
+// takes it before that.
+async fn keeps_records_for_their_lifetime(store: &impl Aging) {
+    let almost = HOUR - secs(5);
+    save(store, "gus", 5000, HOUR).await;
+    save(store, "gus", 5001, HOUR).await;
+    store.age(almost).await;
+    store.sweep().await.unwrap();
+    assert!(begin(store, "gus", 5000).await);
+    assert!(replace(store, 5000, 5002).await);
+    store.age(secs(5)).await;
+    assert!(!begin(store, "gus", 5001).await, "expired");
+    store.age(almost - secs(5)).await;
+    store.sweep().await.unwrap();
+    assert!(begin(store, "gus", 5002).await, "a lifetime of its own");
+
+    save(store, "gus", 5003, Duration::MAX).await;
+    assert!(begin(store, "gus", 5003).await, "the longest lifetime");
+}
+
+async fn find(store: &dyn TokenStore, user: &str, n: usize) -> Option<String> {
+    store.find(numbered(n), user).await.unwrap()
+}
+
+// A record is found until it expires or is replaced, redeeming or not.
+async fn finds_live_records(store: &impl Aging) {
+    let hal = Some("hal".to_owned());
+    save(store, "hal", 6000, HOUR).await;
+    assert_eq!(find(store, "hal", 6000).await, hal);
+    for other in ["ann", "HAL", "hal "] {
+        assert_eq!(find(store, other, 6000).await, None, "{other}");
+    }
+    assert!(begin(store, "hal", 6000).await, "finding changes nothing");
+    assert_eq!(find(store, "hal", 6000).await, hal, "redeeming");
+    assert!(replace(store, 6000, 6001).await);
+    assert_eq!(find(store, "hal", 6000).await, None, "replaced");
+    assert_eq!(find(store, "hal", 6001).await, hal);
+    store.age(HOUR).await;
+    assert_eq!(find(store, "hal", 6001).await, None, "expired");
+}
+
+async fn keeps_the_contract(store: &impl Aging) {
+    save(store, "eve", 1, HOUR).await;
+    assert!(!replace(store, 1, 2).await, "not begun");
+    assert!(begin(store, "eve", 1).await);
+    assert!(!begin(store, "eve", 1).await, "begun once");
+    assert!(replace(store, 1, 2).await);
+    assert!(!replace(store, 1, 3).await, "gone");
+    assert!(!replace(store, 2, 3).await, "active again");
+
+    evicts(store, "ann", 1000, true, true).await;
+    evicts(store, "ben", 2000, false, true).await;
+    evicts(store, "cat", 3000, false, false).await;
+    refuses_over_flights(store).await;
+    keeps_records_for_their_lifetime(store).await;
+    finds_live_records(store).await;
+}
+
+#[tokio::test]
+async fn the_memory_store_keeps_the_contract() {
+    keeps_the_contract(&MemoryStore::default()).await;
+}
+
+#[tokio::test]
+async fn a_user_id_over_255_bytes_is_refused_before_anything_is_written() {
+    let memory = Arc::new(MemoryStore::default());
+    let tokens = Tokens {
+        jwt: Jwt::hs256(SECRET),
+        store: memory.clone(),
+        access: Duration::from_secs(60),
+        refresh: Duration::from_secs(60),
+    };
+    // 256 bytes each, the second of 128 characters.
+    for id in ["a".repeat(256), "\u{e9}".repeat(128)] {
+        assert!(tokens.issue(&Principal::new(&id)).await.is_err());
+        assert!(tokens.revoke(&id).await.is_err());
+        assert!(memory.hashes().is_empty());
+
+        // Refused even where a store holds such a record.
+        memory.save(hash("planted"), &id, HOUR).await.unwrap();
+        let request = TokenRequest {
+            user_id: id,
+            refresh_token: "planted".into(),
+        };
+        assert!(tokens.redeem(&request).await.is_err());
+        memory.revoke(&request.user_id).await.unwrap();
+    }
+}
+
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+mod in_a_database {
+    use sea_orm::sea_query::{Expr, ExprTrait};
+    use sea_orm::{EntityTrait, PaginatorTrait, Set};
+
+    use super::super::database::DatabaseStore;
+    use super::super::database::entity::{ActiveModel, Column, Entity};
+    use super::super::store::millis;
+    use super::*;
+    use crate::database::Db;
+
+    // Every time in the table goes back, which is the same as the database's clock going on.
+    impl Aging for DatabaseStore {
+        async fn age(&self, time: Duration) {
+            let back = |column| Expr::col(column).sub(millis(time));
+            Entity::update_many()
+                .col_expr(Column::ExpiresAt, back(Column::ExpiresAt))
+                .col_expr(Column::RedeemingSince, back(Column::RedeemingSince))
+                .exec(&self.0)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn table(url: String) -> (TestApp, DatabaseStore) {
+        let app = TestApp::new(app(Duration::from_secs(60)).database(url)).await;
+        let db = app.services().get::<Db>().unwrap();
+        (app, DatabaseStore(db))
+    }
+
+    async fn the_database_store_keeps_the_contract(url: String) {
+        let (_app, store) = table(url).await;
+        keeps_the_contract(&store).await;
+    }
+    super::databases::on_every_database!(the_database_store_keeps_the_contract);
+
+    async fn the_cap_leaves_a_record_renewed_after_it_was_chosen(url: String) {
+        let (_app, store) = table(url).await;
+        // Stands for the record a login has just added.
+        let new = numbered(9999);
+        // The oldest active record.
+        for n in 0..PER_USER {
+            save(&store, "ann", n, HOUR + secs(n as u64)).await;
+        }
+        let victims = store.victims("ann", new).await.unwrap();
+        assert_eq!(victims, [(numbered(0).to_vec(), false)]);
+        assert!(begin(&store, "ann", 0).await);
+        assert!(replace(&store, 0, 500).await);
+        store.evict(victims).await.unwrap();
+        assert!(begin(&store, "ann", 500).await, "renewed");
+
+        // One begun since it was chosen is a refresh in flight.
+        for n in 0..PER_USER {
+            save(&store, "ben", 1000 + n, HOUR + secs(n as u64)).await;
+        }
+        let victims = store.victims("ben", new).await.unwrap();
+        assert!(begin(&store, "ben", 1000).await);
+        store.evict(victims).await.unwrap();
+        assert!(replace(&store, 1000, 1500).await, "begun");
+
+        // One left redeeming, which its client then finishes after all.
+        save(&store, "cat", 2000, HOUR).await;
+        assert!(begin(&store, "cat", 2000).await);
+        store.age(secs(61)).await;
+        for n in 1..PER_USER {
+            save(&store, "cat", 2000 + n, HOUR).await;
+        }
+        let victims = store.victims("cat", new).await.unwrap();
+        assert_eq!(victims, [(numbered(2000).to_vec(), true)]);
+        assert!(replace(&store, 2000, 2500).await);
+        store.evict(victims).await.unwrap();
+        assert!(begin(&store, "cat", 2500).await, "renewed");
+    }
+    super::databases::on_every_database!(the_cap_leaves_a_record_renewed_after_it_was_chosen);
+
+    async fn more_records_than_one_statement_can_name_are_evicted(url: String) {
+        let (_app, store) = table(url).await;
+        // Past what a statement binds: 32,766 parameters on SQLite, 65,535 on the servers.
+        for batch in 0..70 {
+            let planted = (batch * 1000..(batch + 1) * 1000).map(|n| ActiveModel {
+                hash: Set(numbered(n).to_vec()),
+                user_id: Set("ann".into()),
+                expires_at: Set(i64::MAX / 2),
+                redeeming_since: Set(None),
+                ..Default::default()
+            });
+            Entity::insert_many(planted).exec(&store.0).await.unwrap();
+        }
+        save(&store, "ann", 100_000, HOUR).await;
+        assert_eq!(Entity::find().count(&store.0).await.unwrap(), 100);
+    }
+    super::databases::on_every_database!(more_records_than_one_statement_can_name_are_evicted);
+
+    async fn the_sweep_leaves_a_record_renewed_after_it_was_read(url: String) {
+        let (_app, store) = table(url).await;
+        save(&store, "ann", 1, secs(10)).await;
+        save(&store, "ann", 2, secs(10)).await;
+        assert!(begin(&store, "ann", 1).await);
+        store.age(secs(10)).await;
+        let expired = store.expired().await.unwrap();
+        assert_eq!(expired.len(), 2);
+        assert!(replace(&store, 1, 3).await);
+        store.remove_expired(&expired).await.unwrap();
+        assert_eq!(Entity::find().count(&store.0).await.unwrap(), 1);
+        assert!(begin(&store, "ann", 3).await, "renewed");
+    }
+    super::databases::on_every_database!(the_sweep_leaves_a_record_renewed_after_it_was_read);
+
+    // Two instances whose wall clocks are hours apart. This process has the true one; the other
+    // is this test binary again, run with a library that moves its clock. (SQLite's own clock
+    // is the machine's, which is not moved.)
+    #[cfg(target_os = "linux")]
+    mod two_instances_with_clocks_hours_apart {
+        use std::collections::VecDeque;
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use sea_orm::sea_query::{Alias, Query};
+        use sea_orm::{ColumnTrait, ConnectionTrait, QueryFilter};
+
+        use super::super::databases;
+        use super::super::preload::Preload;
+        use super::*;
+        use crate::database::clock::now_millis;
+
+        // Set for the second process: the URL of the database.
+        const DATABASE: &str = "HWORKS_TEST_REFRESH_CLOCK_DATABASE";
+        const LIFETIME: Duration = Duration::from_secs(600);
+        const HOURS: i64 = 5 * 60 * 60;
+
+        const CLOCK: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <time.h>
+
+int clock_gettime(clockid_t clock, struct timespec *time) {
+    static int (*real)(clockid_t, struct timespec *);
+    if (!real) real = dlsym(RTLD_NEXT, "clock_gettime");
+    int result = real(clock, time);
+    if (result == 0 && (clock == CLOCK_REALTIME || clock == CLOCK_REALTIME_COARSE))
+        time->tv_sec += SHIFT;
+    return result;
+}
+"#;
+
+        fn seconds_since_1970() -> i64 {
+            let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            since.as_secs() as i64
+        }
+
+        // A library that moves a process's clock by `shift` seconds.
+        fn moved_clock(shift: i64) -> Preload {
+            Preload::build(CLOCK, &[&format!("-DSHIFT=({shift})")])
+        }
+
+        // What one instance does when told to: the new token, or the status of the refusal.
+        // `held` keeps the refreshes it has under way, the oldest first.
+        async fn obey(tokens: &Tokens, held: &mut VecDeque<Renewal>, command: &str) -> String {
+            let words: Vec<&str> = command.split(' ').collect();
+            let done = match words[..] {
+                ["issue", user] => {
+                    let pair = tokens.issue(&Principal::new(user)).await;
+                    pair.map(|pair| pair.refresh_token)
+                }
+                ["refresh" | "hold", user, token] => {
+                    let request = TokenRequest {
+                        user_id: user.into(),
+                        refresh_token: token.into(),
+                    };
+                    match tokens.redeem(&request).await {
+                        Ok(renewal) if words[0] == "refresh" => {
+                            let pair = renewal.issue(&Principal::new(user)).await;
+                            pair.map(|pair| pair.refresh_token)
+                        }
+                        Ok(renewal) => {
+                            held.push_back(renewal);
+                            Ok("held".into())
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                ["finish", user] => {
+                    let renewal = held.pop_front().unwrap();
+                    let pair = renewal.issue(&Principal::new(user)).await;
+                    pair.map(|pair| pair.refresh_token)
+                }
+                ["sweep"] => tokens.store.sweep().await.map(|()| "swept".into()),
+                _ => panic!("{command}"),
+            };
+            done.unwrap_or_else(|error| error.status().as_u16().to_string())
+        }
+
+        // The second process: it says what time it has, then does as it is told.
+        async fn other(url: String) {
+            let app = TestApp::new(app(LIFETIME).database(url)).await;
+            let tokens = app.services().get::<Tokens>().unwrap();
+            println!("@@ {}", seconds_since_1970());
+            let mut held = VecDeque::new();
+            for command in std::io::stdin().lines() {
+                let answer = obey(&tokens, &mut held, &command.unwrap()).await;
+                println!("@@ {answer}");
+            }
+        }
+
+        struct Other {
+            process: Child,
+            to: ChildStdin,
+            from: BufReader<ChildStdout>,
+        }
+
+        impl Other {
+            fn start(url: &str, library: &Preload) -> Self {
+                // The same test, which finds that it is the second process.
+                let test = std::thread::current().name().unwrap().to_owned();
+                let mut command = Command::new(std::env::current_exe().unwrap());
+                command
+                    .args(["--exact", &test, "--include-ignored", "--nocapture"])
+                    .env(DATABASE, url)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped());
+                let mut process = library.load(&mut command).spawn().unwrap();
+                let to = process.stdin.take().unwrap();
+                let from = BufReader::new(process.stdout.take().unwrap());
+                Self { process, to, from }
+            }
+
+            fn tell(&mut self, command: &str) {
+                writeln!(self.to, "{command}").unwrap();
+            }
+
+            fn answer(&mut self) -> String {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let read = self.from.read_line(&mut line).unwrap();
+                    assert!(read > 0, "the other instance stopped");
+                    if let Some((_, answer)) = line.split_once("@@ ") {
+                        return answer.trim().to_owned();
+                    }
+                }
+            }
+
+            fn ask(&mut self, command: &str) -> String {
+                self.tell(command);
+                self.answer()
+            }
+
+            fn stop(mut self) {
+                drop(self.to);
+                std::io::copy(&mut self.from, &mut std::io::sink()).unwrap();
+                assert!(self.process.wait().unwrap().success());
+            }
+        }
+
+        // The database's time, in milliseconds.
+        async fn database_time(db: &Db) -> i64 {
+            let select = Query::select()
+                .expr_as(now_millis(db.get_database_backend()), Alias::new("now"))
+                .to_owned();
+            let row = db.query_one(&select).await.unwrap().unwrap();
+            row.try_get("", "now").unwrap()
+        }
+
+        async fn expiry_of(db: &Db, token: &str) -> i64 {
+            let record = Entity::find().filter(Column::Hash.eq(hash(token).as_slice()));
+            record.one(db).await.unwrap().unwrap().expires_at
+        }
+
+        fn is_token(answer: &str) -> bool {
+            answer.len() == 64
+        }
+
+        async fn this(url: String) {
+            let app = TestApp::new(app(LIFETIME).database(url.as_str())).await;
+            let tokens = app.services().get::<Tokens>().unwrap();
+            let db = app.services().get::<Db>().unwrap();
+            let store = DatabaseStore(db.clone());
+
+            let mut held = VecDeque::new();
+            for shift in [HOURS, -HOURS] {
+                let library = moved_clock(shift);
+                let mut other = Other::start(&url, &library);
+                let theirs: i64 = other.answer().parse().unwrap();
+                let apart = theirs - seconds_since_1970();
+                assert!((apart - shift).abs() < 60, "the clocks are {apart} s apart");
+
+                // Issued by one, a token is good for the other for its lifetime.
+                for issued_there in [false, true] {
+                    let before = database_time(&db).await;
+                    let token = if issued_there {
+                        other.ask("issue ann")
+                    } else {
+                        obey(&tokens, &mut held, "issue ann").await
+                    };
+                    let after = database_time(&db).await;
+                    let expires_at = expiry_of(&db, &token).await;
+                    assert!(before + millis(LIFETIME) <= expires_at);
+                    assert!(expires_at <= after + millis(LIFETIME));
+
+                    // With ten seconds left neither sweeps it away, and the other redeems it.
+                    store.age(LIFETIME - secs(10)).await;
+                    assert_eq!(other.ask("sweep"), "swept");
+                    assert_eq!(obey(&tokens, &mut held, "sweep").await, "swept");
+                    let command = format!("refresh ann {token}");
+                    let renewed = if issued_there {
+                        obey(&tokens, &mut held, &command).await
+                    } else {
+                        other.ask(&command)
+                    };
+                    assert!(is_token(&renewed), "{renewed}");
+
+                    // Once the lifetime is over, neither takes it.
+                    store.age(LIFETIME).await;
+                    let command = format!("refresh ann {renewed}");
+                    assert_eq!(other.ask(&command), "400");
+                    assert_eq!(obey(&tokens, &mut held, &command).await, "400");
+                }
+
+                // Redeemed by both together, it works once.
+                let mut won_there = 0;
+                for round in 0..25 {
+                    let token = obey(&tokens, &mut held, "issue ann").await;
+                    let command = format!("refresh ann {token}");
+                    // From the other starting well ahead to this one doing so.
+                    let ahead = |by: i64| Duration::from_millis(3 * u64::try_from(by).unwrap_or(0));
+                    let (here, ()) = tokio::join!(
+                        async {
+                            tokio::time::sleep(ahead(round - 12)).await;
+                            obey(&tokens, &mut held, &command).await
+                        },
+                        async {
+                            tokio::time::sleep(ahead(12 - round)).await;
+                            other.tell(&command);
+                        },
+                    );
+                    let there = other.answer();
+                    assert!(is_token(&here) != is_token(&there), "{here} {there}");
+                    won_there += u32::from(is_token(&there));
+                }
+                assert!((1..25).contains(&won_there), "{won_there}");
+
+                // A refresh under way on one counts as such on the other, both ways round.
+                for held_there in [false, true] {
+                    tokens.revoke("cap").await.unwrap();
+                    let (mut holder, mut login): (Vec<String>, Vec<String>) = Default::default();
+                    for _ in 1..PER_USER {
+                        holder.push("issue cap".into());
+                        holder.push("hold cap $".into());
+                    }
+                    // The second login drops the record of the first, not a refresh under way.
+                    login.extend(["issue cap".into(), "issue cap".into()]);
+                    let steps = [
+                        (held_there, holder.clone()),
+                        (!held_there, login),
+                        (held_there, vec!["finish cap".into()]),
+                        // Two more, which make a hundred under way.
+                        (held_there, holder[..4].to_vec()),
+                    ];
+                    let mut last = String::new();
+                    for (there, commands) in steps {
+                        for command in commands {
+                            let command = command.replace('$', &last);
+                            last = if there {
+                                other.ask(&command)
+                            } else {
+                                obey(&tokens, &mut held, &command).await
+                            };
+                            let done = is_token(&last) || last == "held";
+                            assert!(done, "{command}: {last}");
+                        }
+                    }
+                    let refused = if held_there {
+                        obey(&tokens, &mut held, "issue cap").await
+                    } else {
+                        other.ask("issue cap")
+                    };
+                    assert_eq!(refused, "429");
+                    held.clear();
+                }
+                other.stop();
+            }
+        }
+
+        async fn run(engine: databases::Engine) {
+            match std::env::var(DATABASE) {
+                Ok(url) => other(url).await,
+                Err(_) => databases::run(engine, this).await,
+            }
+        }
+
+        #[cfg(feature = "sqlite")]
+        #[tokio::test]
+        #[ignore = "needs `cc` and LD_PRELOAD"]
+        async fn sqlite() {
+            run(databases::Engine::Sqlite).await;
+        }
+
+        #[cfg(feature = "postgres")]
+        #[tokio::test]
+        #[ignore = "needs `cc`, LD_PRELOAD and a PostgreSQL server: set HWORKS_TEST_POSTGRES_URL"]
+        async fn postgres() {
+            run(databases::Engine::Postgres).await;
+        }
+
+        #[cfg(feature = "mysql")]
+        #[tokio::test]
+        #[ignore = "needs `cc`, LD_PRELOAD and a MySQL server: set HWORKS_TEST_MYSQL_URL"]
+        async fn mysql() {
+            run(databases::Engine::Mysql).await;
+        }
+
+        #[cfg(feature = "mysql")]
+        #[tokio::test]
+        #[ignore = "needs `cc`, LD_PRELOAD and a MariaDB server: set HWORKS_TEST_MARIADB_URL"]
+        async fn mariadb() {
+            run(databases::Engine::MariaDb).await;
+        }
+    }
+}

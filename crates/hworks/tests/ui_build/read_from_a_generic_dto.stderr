@@ -1,0 +1,19 @@
+error[E0080]: evaluation panicked: a #[dto] cannot be read from `Raw<T>`: the rules in it would never run (a type that holds itself, or nests more than 8 types deep, counts as having rules)
+  --> tests/ui_build/read_from_a_generic_dto.rs:11:16
+   |
+11 | #[serde(from = "Raw<T>")]
+   |                ^^^^^^^^ evaluation of `_::<impl hworks::Validate for Named<u8>>::validate::{constant#0}` failed here
+
+note: erroneous constant encountered
+  --> tests/ui_build/read_from_a_generic_dto.rs:10:1
+   |
+10 | #[dto]
+   | ^^^^^^
+   |
+   = note: this note originates in the derive macro `::hworks::__private::DtoType` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+note: the above error was encountered while instantiating `fn _::<impl Validate for Named<u8>>::validate`
+ --> src/validation/mod.rs
+  |
+  |         self.validate(checker);
+  |         ^^^^^^^^^^^^^^^^^^^^^^

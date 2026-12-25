@@ -1,0 +1,13 @@
+error[E0277]: `(i32, i32)` cannot be the key of a user table
+  --> tests/ui/composite_user_key.rs:24:6
+   |
+24 | impl UserEntity for Entity {
+   |      ^^^^^^^^^^ a user table needs an id of one column
+   |
+   = help: the trait `UserKey` is not implemented for `(i32, i32)`
+   = note: the id is written and read as text (`Display` and `FromStr`), as `i32`, `Uuid` and `String` are
+note: required by a bound in `UserEntity`
+  --> src/users/mod.rs
+   |
+   | pub trait UserEntity: EntityTrait<PrimaryKey: PrimaryKeyTrait<ValueType: UserKey>> {
+   |                                                                          ^^^^^^^ required by this bound in `UserEntity`

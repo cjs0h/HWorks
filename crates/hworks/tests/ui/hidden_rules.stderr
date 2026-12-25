@@ -1,0 +1,94 @@
+error: write `#[validate(..)]` directly: HWorks does not see what `cfg_attr` adds, so it cannot follow or check it
+ --> tests/ui/hidden_rules.rs:5:5
+  |
+5 |     #[cfg_attr(all(), validate(length(min = 1)))]
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: write `#[schemars(..)]` directly: HWorks does not see what `cfg_attr` adds, so it cannot follow or check it
+ --> tests/ui/hidden_rules.rs:7:5
+  |
+7 |     #[cfg_attr(all(), schemars(length(min = 1)))]
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: write `#[garde(..)]` directly: HWorks does not see what `cfg_attr` adds, so it cannot follow or check it
+ --> tests/ui/hidden_rules.rs:9:5
+  |
+9 |     #[cfg_attr(all(), cfg_attr(all(), garde(length(min = 1))))]
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: write `#[schemars(..)]` directly: HWorks does not see what `cfg_attr` adds, so it cannot follow or check it
+  --> tests/ui/hidden_rules.rs:15:5
+   |
+15 |     #[cfg_attr(test, schemars(title = "Amount"))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: write `#[schemars(..)]` directly: HWorks does not see what `cfg_attr` adds, so it cannot follow or check it
+  --> tests/ui/hidden_rules.rs:21:5
+   |
+21 |     #[cfg_attr(all(), schemars(range(min = 1)))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: write `#[schemars(..)]` directly: HWorks does not see what `cfg_attr` adds, so it cannot follow or check it
+  --> tests/ui/hidden_rules.rs:27:5
+   |
+27 |     #[cfg_attr(all(), schemars(extend("minProperties" = 1)))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: HWorks does not run `#[schemars(extend("required" = ..))]`: write the rule as #[validate(..)], which reaches the schema too
+  --> tests/ui/hidden_rules.rs:32:1
+   |
+32 | #[cfg_attr(all(), schemars(extend("required" = ["name"])))]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: write `#[validate(..)]` directly: HWorks does not see what `cfg_attr` adds, so it cannot follow or check it
+  --> tests/ui/hidden_rules.rs:42:13
+   |
+38 | macro_rules! conditional {
+...
+42 |             #[cfg_attr(all(), $rule)]
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+48 | conditional!(validate(email));
+   | ----------------------------- in this macro invocation
+
+error: #[validate(skip)] turns validation off for the field, so no rule goes with it
+  --> tests/ui/hidden_rules.rs:52:22
+   |
+52 |     #[validate(skip, length(max = 1))]
+   |                      ^^^^^^
+
+error: #[validate(skip)] turns validation off for the field, so no rule goes with it
+  --> tests/ui/hidden_rules.rs:58:16
+   |
+58 |     #[validate(email)]
+   |                ^^^^^
+
+error: #[validate(skip)] turns validation off for the field, so no rule goes with it
+  --> tests/ui/hidden_rules.rs:65:16
+   |
+65 |     #[validate(nested, skip)]
+   |                ^^^^^^
+
+error: #[validate(url(schemes(..)))] needs a scheme
+  --> tests/ui/hidden_rules.rs:71:16
+   |
+71 |     #[validate(url(schemes()))]
+   |                ^^^
+
+error: `ftp://` is not a URL scheme: write the name alone, as in "ftp"
+  --> tests/ui/hidden_rules.rs:77:28
+   |
+77 |     #[validate(url(schemes("ftp://")))]
+   |                            ^^^^^^^^
+
+error: #[validate(email)] does not take `schemes`
+  --> tests/ui/hidden_rules.rs:83:22
+   |
+83 |     #[validate(email(schemes("ftp")))]
+   |                      ^^^^^^^
+
+error: expected parentheses
+  --> tests/ui/hidden_rules.rs:89:28
+   |
+89 |     #[validate(url(schemes = "ftp"))]
+   |                            ^

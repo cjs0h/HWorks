@@ -1,0 +1,45 @@
+{
+  "openapi": "3.1.0",
+  "info": { "title": "Keys", "version": "1" },
+  "components": {
+    "securitySchemes": {
+      "bearer": { "type": "http", "scheme": "bearer" },
+      "cookie": { "type": "apiKey", "in": "cookie", "name": "hworks_auth" },
+      "partner": { "type": "apiKey", "in": "header", "name": "x-partner-key" },
+      "legacy": { "type": "apiKey", "in": "header", "name": "Authorization" },
+      "tool.kit-1": { "type": "apiKey", "in": "header", "name": "x-tool-key" },
+      "toString": { "type": "apiKey", "in": "header", "name": "x-text-key" },
+      "a\"; globalThis.pwned = 1; //": { "type": "apiKey", "in": "header", "name": "x-quoted" },
+      "broken": { "type": "apiKey", "in": "header", "name": "bad header\n" }
+    }
+  },
+  "paths": {
+    "/open": {
+      "get": { "operationId": "Open", "security": [], "responses": { "204": {} } }
+    },
+    "/partner": {
+      "get": { "operationId": "Partner", "security": [{ "partner": [] }], "responses": { "204": {} } }
+    },
+    "/either": {
+      "get": {
+        "operationId": "Either",
+        "security": [{ "bearer": [] }, { "partner": [] }, { "cookie": [] }],
+        "parameters": [{ "in": "header", "name": "X-Partner-Key", "x-hworks-name": "partnerKey", "schema": { "type": "string" } }],
+        "responses": { "204": {} }
+      }
+    },
+    "/legacy": {
+      "get": { "operationId": "Legacy", "security": [{ "bearer": [] }, { "legacy": [] }], "responses": { "204": {} } }
+    },
+    "/legacy-only": {
+      "get": { "operationId": "LegacyOnly", "security": [{ "legacy": [] }], "responses": { "204": {} } }
+    },
+    "/tools": {
+      "get": {
+        "operationId": "Tools",
+        "security": [{ "tool.kit-1": [] }, { "toString": [] }, { "a\"; globalThis.pwned = 1; //": [] }, { "broken": [] }],
+        "responses": { "204": {} }
+      }
+    }
+  }
+}

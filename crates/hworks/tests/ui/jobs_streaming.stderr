@@ -1,0 +1,39 @@
+error[E0277]: `Numbers` is not a command with one result
+ --> tests/ui/jobs_streaming.rs:7:23
+  |
+7 |     drop(jobs.enqueue(Numbers));
+  |               ------- ^^^^^^^ unsatisfied trait bound
+  |               |
+  |               required by a bound introduced by this call
+  |
+help: the trait `hworks::Command` is not implemented for `Numbers`
+ --> tests/ui/jobs_streaming.rs:4:1
+  |
+4 | struct Numbers;
+  | ^^^^^^^^^^^^^^
+  = note: add #[command] or #[command(result = T)] to it; a #[command(stream = T)] goes through `Bus::stream` and `StreamHandler`
+note: required by a bound in `hworks::Jobs::enqueue`
+ --> src/jobs/mod.rs
+  |
+  | impl Jobs {
+  |     pub async fn enqueue<C: Command>(&self, command: C) -> Result<JobId> {
+  |                             ^^^^^^^ required by this bound in `Jobs::enqueue`
+
+error[E0277]: `Numbers` is not a command with one result
+ --> tests/ui/jobs_streaming.rs:7:5
+  |
+7 |     drop(jobs.enqueue(Numbers));
+  |     ^^^^ unsatisfied trait bound
+  |
+help: the trait `hworks::Command` is not implemented for `Numbers`
+ --> tests/ui/jobs_streaming.rs:4:1
+  |
+4 | struct Numbers;
+  | ^^^^^^^^^^^^^^
+  = note: add #[command] or #[command(result = T)] to it; a #[command(stream = T)] goes through `Bus::stream` and `StreamHandler`
+note: required by a bound in `hworks::Jobs::enqueue`
+ --> src/jobs/mod.rs
+  |
+  | impl Jobs {
+  |     pub async fn enqueue<C: Command>(&self, command: C) -> Result<JobId> {
+  |                             ^^^^^^^ required by this bound in `Jobs::enqueue`

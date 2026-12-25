@@ -1,0 +1,39 @@
+error: HWorks does not run `#[schemars(length)]`: write the rule as #[validate(..)], which reaches the schema too
+ --> tests/ui/schemars_rules_beside_other_syntax.rs:7:5
+  |
+7 |     #[schemars(!default, length(min = 1))]
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: HWorks does not run `#[schemars(extend("minLength" = ..))]`: write the rule as #[validate(..)], which reaches the schema too
+  --> tests/ui/schemars_rules_beside_other_syntax.rs:14:5
+   |
+14 |     #[schemars(!default, extend("x-note" = { "a": null }, "minLength" = 4))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: HWorks does not run `#[schemars(length)]`: write the rule as #[validate(..)], which reaches the schema too
+  --> tests/ui/schemars_rules_beside_other_syntax.rs:22:13
+   |
+18 | macro_rules! written_by_a_macro {
+...
+22 |             #[schemars($rule)]
+   |             ^^^^^^^^^^^^^^^^^^
+...
+34 | written_by_a_macro!(length(min = 1), "email");
+   | --------------------------------------------- in this macro invocation
+
+error: HWorks does not run `#[schemars(extend("format" = ..))]`: write the rule as #[validate(..)], which reaches the schema too
+  --> tests/ui/schemars_rules_beside_other_syntax.rs:28:13
+   |
+18 | macro_rules! written_by_a_macro {
+...
+28 |             #[schemars(extend("format" = $format))]
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+34 | written_by_a_macro!(length(min = 1), "email");
+   | --------------------------------------------- in this macro invocation
+
+error: HWorks does not run `#[schemars(extend("format" = ..))]`: write the rule as #[validate(..)], which reaches the schema too
+  --> tests/ui/schemars_rules_beside_other_syntax.rs:38:5
+   |
+38 |     #[schemars(extend("format" = "uri"))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -1,0 +1,31 @@
+use hworks::sea_orm;
+use hworks::sea_orm::entity::prelude::*;
+use hworks::{PasswordHash, UserEntity};
+
+pub type Users = hworks::Users<Entity>;
+
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(table_name = "user")]
+pub struct Model {
+    #[sea_orm(primary_key)]
+    pub id: i32,
+    #[sea_orm(unique)]
+    pub email: String,
+    // `None` for an account that has no password to sign in with.
+    pub password_hash: Option<PasswordHash>,
+    pub role: String,
+    pub disabled: bool,
+@@created_at@@    pub created_at: DateTimeUtc,
+}
+
+impl ActiveModelBehavior for ActiveModel {}
+
+// What a user may do: the role, and what `principal` adds, permissions and claims. `.users::<..>()`
+// in `app()` reads it for every request.
+impl UserEntity for Entity {
+    const EMAIL: Column = Column::Email;
+    const PASSWORD_HASH: Column = Column::PasswordHash;
+    const ROLE: Column = Column::Role;
+    const DISABLED: Column = Column::Disabled;
+}

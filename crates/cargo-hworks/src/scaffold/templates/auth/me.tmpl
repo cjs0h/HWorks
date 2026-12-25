@@ -1,0 +1,35 @@
+use hworks::prelude::*;
+
+use crate::entities::user::Users;
+
+#[response]
+pub struct MeResponse {
+    pub id: i32,
+    pub email: String,
+    pub role: String,
+}
+
+#[endpoint]
+pub struct Me {
+    users: Users,
+    caller: Principal,
+}
+
+impl Endpoint for Me {
+    type Request = ();
+    type Response = MeResponse;
+
+    fn configure(c: &mut Config<Self>) {
+        c.get("/auth/me");
+    }
+
+    async fn handle(&self, _: ()) -> Result<MeResponse> {
+        let user = self.users.find(self.caller.id()).await?;
+        let user = user.ok_or_else(ApiError::unauthorized)?;
+        Ok(MeResponse {
+            id: user.id,
+            email: user.email,
+            role: user.role,
+        })
+    }
+}

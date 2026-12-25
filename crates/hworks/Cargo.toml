@@ -1,0 +1,108 @@
+[package]
+name = "hworks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+hworks-macros.workspace = true
+
+# Idempotency reads the path as the client sent it.
+axum = { workspace = true, features = ["original-uri"] }
+# `rt-multi-thread` for `block_in_place`, under which a job's handler is polled.
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "signal", "time", "sync", "io-util"] }
+# The low-water mark for unsent bytes and the count of keep-alive probes.
+socket2 = { workspace = true, features = ["all"] }
+tower.workspace = true
+serde.workspace = true
+# Binding keeps JSON values as raw text.
+serde_json = { workspace = true, features = ["raw_value"] }
+schemars = { workspace = true, features = ["url2"] }
+validator.workspace = true
+regex.workspace = true
+jsonwebtoken.workspace = true
+inventory.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+futures-util.workspace = true
+tokio-util.workspace = true
+form_urlencoded.workspace = true
+percent-encoding.workspace = true
+matchit.workspace = true
+http-body-util.workspace = true
+stacker.workspace = true
+getrandom.workspace = true
+sea-orm = { workspace = true, optional = true }
+argon2 = { workspace = true, optional = true }
+sea-orm-migration = { workspace = true, optional = true }
+sqlx = { workspace = true, optional = true }
+url = { workspace = true, features = ["serde"] }
+sea-schema = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+rust_decimal = { workspace = true, optional = true }
+bigdecimal = { workspace = true, optional = true }
+time = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
+aws-lc-rs.workspace = true
+base64.workspace = true
+multer.workspace = true
+serde_stacker.workspace = true
+httpdate.workspace = true
+cap-std.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+mime_guess.workspace = true
+moka.workspace = true
+memchr.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "io-util", "test-util"] }
+trybuild.workspace = true
+rustversion.workspace = true
+tower-http.workspace = true
+indexmap = { workspace = true, features = ["serde"] }
+schemars = { workspace = true, features = ["indexmap2"] }
+rcgen.workspace = true
+tokio-rustls.workspace = true
+fixture-alpha = { path = "../../fixtures/alpha" }
+fixture-beta = { path = "../../fixtures/beta" }
+jsonschema.workspace = true
+cap = { workspace = true, features = ["stats"] }
+peak_alloc.workspace = true
+# The extractors an application may read a request type with, past hworks.
+axum = { workspace = true, features = ["form", "json", "query"] }
+serde = { workspace = true, features = ["rc"] }
+
+# Any of the three turns the database layer on; the database URL picks one when the application starts.
+[features]
+# The column types of the database layer, each with its schema where schemars has one. The database
+# features turn all of them on; each also stands alone, for an application without a database.
+chrono = ["dep:chrono", "schemars/chrono04", "sea-orm?/with-chrono"]
+uuid = ["dep:uuid", "schemars/uuid1", "sea-orm?/with-uuid"]
+rust_decimal = ["dep:rust_decimal", "schemars/rust_decimal1", "sea-orm?/with-rust_decimal"]
+bigdecimal = ["dep:bigdecimal", "schemars/bigdecimal04", "sea-orm?/with-bigdecimal"]
+time = ["dep:time", "sea-orm?/with-time"]
+remote = ["dep:reqwest", "dep:subtle"]
+sqlite = ["dep:argon2", "dep:sea-orm", "dep:sea-orm-migration", "dep:sea-schema", "dep:async-trait", "sea-orm/sqlx-sqlite", "sea-orm-migration/sqlx-sqlite", "sea-schema/discovery", "sea-schema/writer", "sea-schema/sqlite", "chrono", "uuid", "rust_decimal", "bigdecimal", "time"]
+postgres = ["dep:argon2", "dep:sea-orm", "dep:sea-orm-migration", "dep:sea-schema", "dep:async-trait", "dep:sqlx", "sea-orm/sqlx-postgres", "sea-orm-migration/sqlx-postgres", "sqlx/tls-rustls-aws-lc-rs", "sea-schema/discovery", "sea-schema/writer", "sea-schema/postgres", "chrono", "uuid", "rust_decimal", "bigdecimal", "time"]
+mysql = ["dep:argon2", "dep:sea-orm", "dep:sea-orm-migration", "dep:sea-schema", "dep:async-trait", "dep:sqlx", "sea-orm/sqlx-mysql", "sea-orm-migration/sqlx-mysql", "sqlx/tls-rustls-aws-lc-rs", "sea-schema/discovery", "sea-schema/writer", "sea-schema/mysql", "chrono", "uuid", "rust_decimal", "bigdecimal", "time"]
+
+# Opening a file without waiting on a pipe put in its place, and the limit on open files.
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+rustix = { workspace = true, features = ["process"] }
+
+# A named pipe, for the test of the non-blocking open.
+[target.'cfg(unix)'.dev-dependencies]
+rustix.workspace = true
+
+# The output in tests/ui is recorded with these: without them the compiler words some types
+# differently.
+[[test]]
+name = "ui"
+required-features = ["sqlite", "postgres", "mysql"]

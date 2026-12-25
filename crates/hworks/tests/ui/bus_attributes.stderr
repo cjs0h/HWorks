@@ -1,0 +1,65 @@
+error: a command has a `result` or a `stream`, not both
+ --> tests/ui/bus_attributes.rs:4:12
+  |
+4 | pub struct Both;
+  |            ^^^^
+
+error: the name of this command is empty
+ --> tests/ui/bus_attributes.rs:6:18
+  |
+6 | #[command(name = "")]
+  |                  ^^
+
+error: the name of this event is empty
+ --> tests/ui/bus_attributes.rs:9:16
+  |
+9 | #[event(name = "  ")]
+  |                ^^^^
+
+error: #[command] goes on a struct
+  --> tests/ui/bus_attributes.rs:13:10
+   |
+13 | pub enum NotAStruct {
+   |          ^^^^^^^^^^
+
+error: an event has no result: #[event] takes only `name = ".."`
+  --> tests/ui/bus_attributes.rs:18:12
+   |
+18 | pub struct Answered;
+   |            ^^^^^^^^
+
+error: #[command] does not support generic types
+  --> tests/ui/bus_attributes.rs:21:12
+   |
+21 | pub struct Generic<T> {
+   |            ^^^^^^^
+
+error: expected `name = ".."`, `result = T` or `stream = T`, each once
+  --> tests/ui/bus_attributes.rs:25:11
+   |
+25 | #[command(returns = u32)]
+   |           ^^^^^^^
+
+error: #[command_handler] takes no arguments
+  --> tests/ui/bus_attributes.rs:28:1
+   |
+28 | #[command_handler(Both)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `command_handler` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: #[event_handler] goes on a struct
+  --> tests/ui/bus_attributes.rs:31:1
+   |
+31 | #[event_handler]
+   | ^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `event_handler` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: #[command_middleware] does not support generic types
+  --> tests/ui/bus_attributes.rs:36:1
+   |
+36 | #[command_middleware]
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `command_middleware` (in Nightly builds, run with -Z macro-backtrace for more info)

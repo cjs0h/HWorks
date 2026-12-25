@@ -1,0 +1,28 @@
+use std::time::Duration;
+
+use hworks::prelude::*;
+
+use crate::entities::user::Users;
+
+#[endpoint]
+pub struct RefreshToken {
+    users: Users,
+    tokens: Tokens,
+}
+
+impl Endpoint for RefreshToken {
+    type Request = TokenRequest;
+    type Response = TokenPair;
+
+    fn configure(c: &mut Config<Self>) {
+        c.post("/auth/refresh")
+            .allow_anonymous()
+            .throttle(60, Duration::from_secs(60));
+    }
+
+    async fn handle(&self, req: TokenRequest) -> Result<TokenPair> {
+        // 400 when the token is unknown, used, expired or someone else's, 401 when the account
+        // is gone or disabled.
+        self.users.refresh(&self.tokens, &req).await
+    }
+}

@@ -1,0 +1,86 @@
+{
+  "openapi": "3.1.0",
+  "info": { "title": "*/ globalThis.pwned = 1; /*", "version": "`${globalThis.pwned = 1}`\n" },
+  "components": {
+    "securitySchemes": { "a\"b": { "type": "http", "scheme": "Bearer" } },
+    "schemas": {
+      "Evil\"}; globalThis.pwned = 1; //": {
+        "type": "object",
+        "description": "*/ globalThis.pwned = 1; /*",
+        "properties": {
+          "quote\"}; globalThis.pwned = 1; //": { "type": "string" },
+          "back`tick": { "enum": ["`${globalThis.pwned = 1}`", "*/", "line\nbreak", "sep\u2028arator", "bidi\u202edib", "\\", "\"'"] },
+          "*/": { "const": "*/ globalThis.pwned = 1; /*" },
+          "${globalThis.pwned = 1}": { "type": "string" },
+          "new\nline": { "type": "string" },
+          "__proto__": { "type": "string" },
+          "constructor": { "type": "string" },
+          "toString": { "type": "string" }
+        }
+      },
+      "NonNullable": {"type": "string"},
+      "U": {"type": "object", "format": "binary", "properties": {"a": {"$ref": "#/components/schemas/U"}}},
+      "Endless": {"type": "string", "format": "binary", "allOf": [{"$ref": "#/components/schemas/Endless"}, {"$ref": "#/components/schemas/Endless"}]},
+      "InheritedAlias": {"type": "object", "properties": {"constructor": {"type": "string"}, "toString": {"type": "string"}}},
+      "Response": { "type": "string" },
+      "File": { "type": "number" },
+      "string": { "type": "boolean" },
+      "ApiError": { "type": "object", "properties": { "a": { "type": "string" } } },
+      "Object": { "type": "object", "properties": { "a": { "type": "string" } } },
+      "Loop": { "anyOf": [{ "$ref": "#/components/schemas/Loop" }, { "type": "null" }] },
+      "Slash/Name ~here": { "type": "string" }
+    }
+  },
+  "paths": {
+    "//evil.example\\a\tb/`$x`?q=1#f\n/{id\"}": {
+      "post": {
+        "operationId": "Break\"]); globalThis.pwned = 1; //",
+        "x-hworks-request": "Req { } ; globalThis.pwned = 1",
+        "security": [{ "a\"b": [] }],
+        "parameters": [
+          { "in": "path", "name": "id\"", "required": true, "schema": { "type": "string" } },
+          { "in": "query", "name": "q\"`\n${x}*/", "schema": { "type": "string" } },
+          { "in": "header", "name": "x-evil", "x-hworks-name": "h\"; globalThis.pwned = 1; //", "schema": { "type": "string" } }
+        ],
+        "requestBody": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Evil\"}; globalThis.pwned = 1; ~1~1" } } } },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "a": { "$ref": "#/components/schemas/Response" },
+                    "b": { "$ref": "#/components/schemas/File" },
+                    "c": { "$ref": "#/components/schemas/string" },
+                    "d": { "$ref": "#/components/schemas/ApiError" },
+                    "e": { "$ref": "#/components/schemas/Object" },
+                    "f": { "$ref": "#/components/schemas/Loop" },
+                    "g": { "$ref": "#/components/schemas/Slash~1Name%20~0here" },
+                    "h": { "$ref": "#/components/schemas/Missing" },
+                    "i": { "$ref": "https://evil.example/schema.json" },
+                    "j": { "const": { "nested": true } },
+                    "k": { "type": "\"; globalThis.pwned = 1; //" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/inherited/{constructor}": {"get": {"operationId": "InheritedParameters", "parameters": [{"in": "path", "name": "constructor", "schema": {"type": "string"}, "required": true}, {"in": "query", "name": "toString", "schema": {"type": "string"}}, {"in": "header", "name": "x-inherited", "schema": {"type": "string"}, "x-hworks-name": "valueOf"}, {"in": "query", "name": "hasOwnProperty", "schema": {"type": "string"}}], "responses": {"200": {"content": {"application/json": {"schema": {"type": "object", "properties": {"n": {"$ref": "#/components/schemas/NonNullable"}}}}}}}}},
+    "/inherited/query": {"get": {"operationId": "InheritedQuery", "parameters": [{"in": "query", "name": "constructor", "schema": {"type": "string"}}], "responses": {"200": {"description": "OK"}}}},
+    "/inherited/json": {"post": {"operationId": "InheritedJson", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"constructor": {"type": "string"}, "toString": {"type": "string"}, "valueOf": {"type": "string"}, "hasOwnProperty": {"type": "string"}}}}}}, "responses": {"200": {"description": "OK"}}}},
+    "/inherited/alias": {"post": {"operationId": "SendAlias", "x-hworks-request": "InheritedAlias", "requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/InheritedAlias"}}}}, "responses": {"200": {"description": "OK"}}}},
+    "/inherited/form": {"post": {"operationId": "InheritedForm", "requestBody": {"content": {"application/x-www-form-urlencoded": {"schema": {"type": "object", "properties": {"toLocaleString": {"type": "string"}, "isPrototypeOf": {"type": "string"}}}}}}, "responses": {"200": {"description": "OK"}}}},
+    "/inherited/upload": {"post": {"operationId": "InheritedUpload", "requestBody": {"content": {"multipart/form-data": {"schema": {"type": "object", "properties": {"constructor": {"type": "string", "format": "binary"}, "propertyIsEnumerable": {"type": "string"}, "u": {"$ref": "#/components/schemas/U"}, "endless": {"$ref": "#/components/schemas/Endless"}}}}}}, "responses": {"200": {"description": "OK"}}}},
+    "/then": {
+      "get": { "operationId": "Then", "responses": { "200": { "description": "OK" } } }
+    },
+    "/proto": {
+      "get": { "operationId": "__proto__", "responses": { "200": { "description": "OK" } } }
+    }
+  }
+}

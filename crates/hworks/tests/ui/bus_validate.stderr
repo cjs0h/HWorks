@@ -1,0 +1,17 @@
+error: #[command] takes no #[validate]: commands and events are not validated by the bus. Check the value in the handler and answer with an `ApiError`
+ --> tests/ui/bus_validate.rs:5:5
+  |
+5 |     #[validate(range(min = 1))]
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: #[event] takes no #[validate]: commands and events are not validated by the bus. Check the value in the handler and answer with an `ApiError`
+  --> tests/ui/bus_validate.rs:11:5
+   |
+11 |     #[validate(range(min = 1))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: #[command] takes no #[validate]: commands and events are not validated by the bus. Check the value in the handler and answer with an `ApiError`
+  --> tests/ui/bus_validate.rs:17:5
+   |
+17 |     #[cfg_attr(all(), validate(range(min = 1)))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

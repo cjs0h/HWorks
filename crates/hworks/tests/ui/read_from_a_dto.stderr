@@ -1,0 +1,35 @@
+error[E0080]: evaluation panicked: a #[dto] cannot be read from `Raw`: the rules in it would never run (a type that holds itself, or nests more than 8 types deep, counts as having rules)
+  --> tests/ui/read_from_a_dto.rs:14:16
+   |
+14 | #[serde(from = "Raw")]
+   |                ^^^^^ evaluation of `_::_` failed here
+
+error[E0080]: evaluation panicked: a #[dto] cannot be read from `Vec<Raw>`: the rules in it would never run (a type that holds itself, or nests more than 8 types deep, counts as having rules)
+  --> tests/ui/read_from_a_dto.rs:20:20
+   |
+20 | #[serde(try_from = "Vec<Raw>")]
+   |                    ^^^^^^^^^^ evaluation of `_::_` failed here
+
+error[E0080]: evaluation panicked: a #[dto] cannot be read from `Cow<'static, Raw>`: the rules in it would never run (a type that holds itself, or nests more than 8 types deep, counts as having rules)
+  --> tests/ui/read_from_a_dto.rs:26:16
+   |
+26 | #[serde(from = "Cow<'static, Raw>")]
+   |                ^^^^^^^^^^^^^^^^^^^ evaluation of `_::_` failed here
+
+error[E0080]: evaluation panicked: a #[dto] cannot be read from `Helper`: the rules in it would never run (a type that holds itself, or nests more than 8 types deep, counts as having rules)
+  --> tests/ui/read_from_a_dto.rs:38:16
+   |
+38 | #[serde(from = "Helper")]
+   |                ^^^^^^^^ evaluation of `_::_` failed here
+
+error[E0080]: evaluation panicked: a #[dto] cannot be read from `Node`: the rules in it would never run (a type that holds itself, or nests more than 8 types deep, counts as having rules)
+  --> tests/ui/read_from_a_dto.rs:50:16
+   |
+50 | #[serde(from = "Node")]
+   |                ^^^^^^ evaluation of `_::_` failed here
+
+error[E0080]: evaluation panicked: a #[dto] cannot be read from `Raw`: the rules in it would never run (a type that holds itself, or nests more than 8 types deep, counts as having rules)
+  --> tests/ui/read_from_a_dto.rs:72:7
+   |
+72 | from!("Raw");
+   |       ^^^^^ evaluation of `_::_` failed here

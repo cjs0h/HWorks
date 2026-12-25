@@ -1,0 +1,29 @@
+error[E0277]: HWorks cannot validate `Plain`, which is inside a request or a dto
+ --> tests/ui/read_from_an_unknown_type.rs:9:16
+  |
+9 | #[serde(from = "Plain")]
+  |                ^^^^^^^ HWorks cannot validate `Plain`
+  |
+help: the trait `Validate` is not implemented for `Plain`
+ --> tests/ui/read_from_an_unknown_type.rs:6:1
+  |
+6 | pub struct Plain(String);
+  | ^^^^^^^^^^^^^^^^
+  = note: if `Plain` is your type, add #[dto] to it
+  = note: for a type from `chrono`, `uuid`, `rust_decimal`, `bigdecimal` or `time`, turn on the HWorks feature of that name
+  = note: for your own type that checks itself as it is read, write `impl hworks::Validate for Plain {}`; otherwise put #[validate(skip)] on the field. With either of these, nothing inside `Plain` is validated
+  = help: the following other types implement trait `Validate`:
+            &T
+            (A,)
+            (A, B)
+            (A, B, C)
+            (A, B, C, D)
+            (A, B, C, D, E)
+            (A, B, C, D, E, F)
+            (A, B, C, D, E, F, G)
+          and $N others
+note: required by a bound in `hworks::__private::source`
+ --> src/validation/mod.rs
+  |
+  | pub fn source<T: Validate + ?Sized>() {}
+  |                  ^^^^^^^^ required by this bound in `source`

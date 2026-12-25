@@ -1,0 +1,21 @@
+error[E0277]: `Db` is not a pre-processor for `CreateUser`
+  --> tests/ui/not_a_processor.rs:14:42
+   |
+14 |         c.post("/users").pre_processor::<Db>();
+   |                          -------------   ^^ not a pre-processor for this endpoint
+   |                          |
+   |                          required by a bound introduced by this call
+   |
+help: the trait `PreProcessor<CreateUser>` is not implemented for `Db`
+  --> tests/ui/not_a_processor.rs:4:1
+   |
+ 4 | pub struct Db;
+   | ^^^^^^^^^^^^^
+   = note: implement `PreProcessor<CreateUser>` for it
+note: required by a bound in `hworks::Config::<E>::pre_processor`
+  --> src/endpoint/config.rs
+   |
+   | impl<E: Endpoint> Config<E> {
+...
+   |     pub fn pre_processor<P: PreProcessor<E>>(&mut self) -> &mut Self {
+   |                             ^^^^^^^^^^^^^^^ required by this bound in `Config::<E>::pre_processor`

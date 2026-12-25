@@ -1,0 +1,33 @@
+use std::time::Duration;
+
+use hworks::prelude::*;
+
+#[endpoint]
+pub struct Logout {
+    caller: Option<Principal>,
+    tokens: Tokens,
+}
+
+impl Endpoint for Logout {
+    type Request = TokenRequest;
+    type Response = NoContent;
+
+    fn configure(c: &mut Config<Self>) {
+        c.post("/auth/logout")
+            .allow_anonymous()
+            .throttle(60, Duration::from_secs(60));
+    }
+
+    // A valid access token ends every session of its user, whatever has become of the refresh
+    // token. Once it has expired, the refresh token alone says who signs out, and if someone else
+    // has refreshed that one already, nothing ends: signing in and out again ends everything.
+    // Access tokens stay valid until they expire: they are not stored.
+    async fn handle(&self, req: TokenRequest) -> Result<NoContent> {
+        if let Some(caller) = &self.caller {
+            self.tokens.revoke(caller.id()).await?;
+        }
+        // Unknown, used, expired or someone else's: the answer does not tell which.
+        self.tokens.sign_out(&req).await?;
+        Ok(NoContent)
+    }
+}

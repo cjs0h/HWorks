@@ -1,0 +1,61 @@
+error: `#[serde(from)]` is not supported on #[request]: binding does not follow it
+ --> tests/ui/serde_binding_does_not_follow.rs:4:9
+  |
+4 | #[serde(from = "u32")]
+  |         ^^^^
+
+error: `#[serde(tag)]` is not supported on #[request]: binding does not follow it
+  --> tests/ui/serde_binding_does_not_follow.rs:10:9
+   |
+10 | #[serde(tag = "type")]
+   |         ^^^
+
+error: `#[serde(remote)]` is not supported on #[request]: binding does not follow it
+  --> tests/ui/serde_binding_does_not_follow.rs:16:9
+   |
+16 | #[serde(remote = "Tagged")]
+   |         ^^^^^^
+
+error: `#[serde(transparent)]` is not supported on #[request]: binding does not follow it
+  --> tests/ui/serde_binding_does_not_follow.rs:22:9
+   |
+22 | #[serde(transparent)]
+   |         ^^^^^^^^^^^
+
+error: `#[serde(borrow)]` is not supported on #[request]: binding does not follow it
+  --> tests/ui/serde_binding_does_not_follow.rs:29:13
+   |
+29 |     #[serde(borrow)]
+   |             ^^^^^^
+
+error: field `a` has no lifetimes to borrow
+  --> tests/ui/serde_binding_does_not_follow.rs:29:5
+   |
+29 | /     #[serde(borrow)]
+30 | |     pub a: u32,
+   | |______________^
+
+error: serde skips this field, so it cannot be bound from the request
+  --> tests/ui/serde_binding_does_not_follow.rs:37:9
+   |
+37 |     pub user: String,
+   |         ^^^^
+
+error: serde skips this field, so it cannot be bound from the request
+  --> tests/ui/serde_binding_does_not_follow.rs:44:9
+   |
+44 |     pub user: Option<String>,
+   |         ^^^^
+
+error[E0277]: the trait bound `FromAnother: From<u32>` is not satisfied
+ --> tests/ui/serde_binding_does_not_follow.rs:3:1
+  |
+3 | #[request]
+  | ^^^^^^^^^^ unsatisfied trait bound
+  |
+help: the trait `From<u32>` is not implemented for `FromAnother`
+ --> tests/ui/serde_binding_does_not_follow.rs:5:1
+  |
+5 | pub struct FromAnother {
+  | ^^^^^^^^^^^^^^^^^^^^^^
+  = note: this error originates in the derive macro `::hworks::__private::serde::Deserialize` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -1,0 +1,29 @@
+error: write `#[serde(..)]` directly: HWorks does not see what `cfg_attr` adds, so it cannot follow or check it
+ --> tests/ui/attribute_hidden_in_cfg_attr.rs:5:5
+  |
+5 |     #[cfg_attr(all(), serde(skip))]
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: write `#[serde(..)]` directly: HWorks does not see what `cfg_attr` adds, so it cannot follow or check it
+  --> tests/ui/attribute_hidden_in_cfg_attr.rs:11:5
+   |
+11 |     #[cfg_attr(any(), serde(rename = "b"))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: write `#[serde(..)]` directly: HWorks does not see what `cfg_attr` adds, so it cannot follow or check it
+  --> tests/ui/attribute_hidden_in_cfg_attr.rs:18:9
+   |
+18 |         #[cfg_attr(all(), doc = "kept", serde(default))]
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: write `#[serde(..)]` directly: HWorks does not see what `cfg_attr` adds, so it cannot follow or check it
+  --> tests/ui/attribute_hidden_in_cfg_attr.rs:25:5
+   |
+25 |     #[cfg_attr(all(), cfg_attr(all(), serde(skip_serializing)))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: write `#[claim(..)]` directly: HWorks does not see what `cfg_attr` adds, so it cannot follow or check it
+  --> tests/ui/attribute_hidden_in_cfg_attr.rs:31:5
+   |
+31 |     #[cfg_attr(all(), claim("sub"))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

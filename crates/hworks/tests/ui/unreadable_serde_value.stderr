@@ -1,0 +1,48 @@
+error: expected a string
+ --> tests/ui/unreadable_serde_value.rs:4:22
+  |
+4 | #[serde(rename_all = concat!("camel", "Case"))]
+  |                      ^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: expected serde rename_all attribute to be a string: `rename_all = "..."`
+ --> tests/ui/unreadable_serde_value.rs:4:22
+  |
+4 | #[serde(rename_all = concat!("camel", "Case"))]
+  |                      ^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: expected serde tag attribute to be a string: `tag = "..."`
+  --> tests/ui/unreadable_serde_value.rs:10:15
+   |
+10 | #[serde(tag = 1)]
+   |               ^
+
+error[E0277]: the trait bound `Tagged: serde::de::DeserializeOwned` is not satisfied
+  --> tests/ui/unreadable_serde_value.rs:9:1
+   |
+ 9 | #[dto]
+   | ^^^^^^ unsatisfied trait bound
+   |
+help: the trait `for<'de> hworks::serde::Deserialize<'de>` is not implemented for `Tagged`
+  --> tests/ui/unreadable_serde_value.rs:11:1
+   |
+11 | pub enum Tagged {
+   | ^^^^^^^^^^^^^^^
+   = help: the following other types implement trait `hworks::serde::Deserialize<'de>`:
+             `&'a JsonRawValue` implements `hworks::serde::Deserialize<'de>`
+             `&'a [u8]` implements `hworks::serde::Deserialize<'de>`
+             `&'a std::path::Path` implements `hworks::serde::Deserialize<'de>`
+             `&'a str` implements `hworks::serde::Deserialize<'de>`
+             `()` implements `hworks::serde::Deserialize<'de>`
+             `(T,)` implements `hworks::serde::Deserialize<'de>`
+             `(T0, T1)` implements `hworks::serde::Deserialize<'de>`
+             `(T0, T1, T2)` implements `hworks::serde::Deserialize<'de>`
+           and $N others
+   = note: required for `Tagged` to implement `DeserializeOwned`
+note: required by a bound in `hworks::__private::Binder::rest`
+  --> src/binding/bind.rs
+   |
+   | impl Binder {
+...
+   |     pub fn rest<T: DeserializeOwned>(&mut self) -> Result<T, BindError> {
+   |                    ^^^^^^^^^^^^^^^^ required by this bound in `Binder::rest`
+   = note: this error originates in the derive macro `::hworks::__private::FlattenType` (in Nightly builds, run with -Z macro-backtrace for more info)

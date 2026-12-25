@@ -1,0 +1,39 @@
+error: a field has one source: keep one of #[header], #[claim] and #[query]
+ --> tests/ui/field_with_two_sources.rs:6:5
+  |
+6 |     #[claim("sub")]
+  |     ^^^^^^^^^^^^^^^
+
+error: not a valid header name
+  --> tests/ui/field_with_two_sources.rs:12:14
+   |
+12 |     #[header("not a header")]
+   |              ^^^^^^^^^^^^^^
+
+error: a flattened field cannot come from a header or a claim
+  --> tests/ui/field_with_two_sources.rs:20:9
+   |
+20 |     pub rest: std::collections::HashMap<String, String>,
+   |         ^^^^
+
+error: `#[serde(try_from)]` is not supported on #[request]: binding does not follow it
+  --> tests/ui/field_with_two_sources.rs:24:9
+   |
+24 | #[serde(try_from = "String")]
+   |         ^^^^^^^^
+
+error: two fields are both read from `name`
+  --> tests/ui/field_with_two_sources.rs:42:9
+   |
+42 |     pub other: Option<String>,
+   |         ^^^^^
+
+warning: unreachable pattern
+  --> tests/ui/field_with_two_sources.rs:41:22
+   |
+40 |     pub name: String,
+   |         ---- matches all the relevant values
+41 |     #[serde(rename = "name")]
+   |                      ^^^^^^ no value can reach this
+   |
+   = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default

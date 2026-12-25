@@ -1,0 +1,140 @@
+use hworks::http::StatusCode;
+use hworks::prelude::*;
+use hworks::serde_json::json;
+
+use crate::features::authors::create::{CreateAuthor, CreateAuthorRequest};
+use crate::features::authors::delete::{DeleteAuthor, DeleteAuthorRequest};
+use crate::features::posts::create::{CreatePost, CreatePostRequest};
+use crate::features::posts::delete::{DeletePost, DeletePostRequest};
+use crate::features::posts::get::{GetPost, GetPostRequest};
+use crate::features::posts::list::{ListPosts, ListPostsRequest};
+use crate::features::posts::update::{UpdatePost, UpdatePostRequest};
+
+fn author(name: &str, contact: &str) -> CreateAuthorRequest {
+    CreateAuthorRequest {
+        name: name.to_owned(),
+        contact: contact.to_owned(),
+    }
+}
+
+fn post(title: &str, link: Option<&str>, author_id: i32) -> CreatePostRequest {
+    CreatePostRequest {
+        title: title.to_owned(),
+        body: Some("é 中 🙂".to_owned()),
+        author_id,
+        editor_id: None,
+        link: link.map(str::to_owned),
+        views: -7,
+        total: Some(1 << 40),
+        rating: Some(2.5),
+        live: true,
+        meta: Some(json!({ "a": [1, null] })),
+    }
+}
+
+fn change(id: i32, title: &str, author_id: i32, editor_id: Option<i32>) -> UpdatePostRequest {
+    UpdatePostRequest {
+        id,
+        title: title.to_owned(),
+        body: None,
+        author_id,
+        editor_id,
+        link: None,
+        views: 1,
+        total: None,
+        rating: None,
+        live: false,
+        meta: None,
+    }
+}
+
+#[track_caller]
+fn refused(status: StatusCode, errors: hworks::serde_json::Value, expected: u16, field: &str) {
+    assert_eq!(status, expected, "{errors}");
+    assert!(errors["errors"][field].is_array(), "{field}: {errors}");
+}
+
+#[tokio::test]
+#[ignore = "needs a server: set SERVER_URL"]
+async fn each_broken_rule_is_named() {
+    let app = TestApp::new(
+        crate::app()
+            .database(std::env::var("SERVER_URL").unwrap())
+            .jwt(Jwt::hs256("a-test-secret-that-is-long-enough-for-hs256")),
+    )
+    .await
+    .as_user(Principal::new("u1"));
+
+    let ann = app.call::<CreateAuthor>(author("ann", "ann@example.com")).await;
+    assert_eq!(ann.status(), 201, "{}", ann.text());
+    let ann = ann.body().id;
+    let res = app.call::<CreateAuthor>(author("ann", "other@example.com")).await;
+    refused(res.status(), res.json(), 409, "name");
+    let res = app.call::<CreateAuthor>(author("bob", "ann@example.com")).await;
+    refused(res.status(), res.json(), 409, "contact");
+
+    // Text PostgreSQL cannot store is refused before it gets there.
+    let res = app.call::<CreatePost>(post("a\0b", None, ann)).await;
+    refused(res.status(), res.json(), 400, "title");
+    let res = app.call::<CreatePost>(post("nul", Some("https://example.com/\0"), ann)).await;
+    refused(res.status(), res.json(), 400, "link");
+
+    let link = Some("https://example.com/a");
+    let res = app.call::<CreatePost>(post("one", link, ann)).await;
+    assert_eq!(res.status(), 201, "{}", res.text());
+    let one = res.body();
+    let res = app.call::<GetPost>(GetPostRequest { id: one.id }).await;
+    let read = res.body();
+    let sent = post("one", link, ann);
+    assert_eq!(read.body, sent.body);
+    assert_eq!(read.link, sent.link);
+    assert_eq!((read.views, read.total, read.rating), (-7, Some(1 << 40), Some(2.5)));
+    assert_eq!(read.meta, sent.meta);
+    assert!(read.live);
+
+    let res = app.call::<CreatePost>(post("one", None, ann)).await;
+    refused(res.status(), res.json(), 409, "title");
+    let res = app.call::<CreatePost>(post("two", link, ann)).await;
+    refused(res.status(), res.json(), 409, "link");
+    let res = app.call::<CreatePost>(post("two", None, 999)).await;
+    refused(res.status(), res.json(), 422, "author_id");
+    let mut edited = post("two", None, ann);
+    edited.editor_id = Some(999);
+    let res = app.call::<CreatePost>(edited).await;
+    refused(res.status(), res.json(), 422, "editor_id");
+
+    // A unique column that may be empty takes any number of empty rows.
+    let two = app.call::<CreatePost>(post("two", None, ann)).await;
+    assert_eq!(two.status(), 201, "{}", two.text());
+    let two = two.body().id;
+    let res = app.call::<CreatePost>(post("three", None, ann)).await;
+    assert_eq!(res.status(), 201, "{}", res.text());
+
+    let res = app.call::<UpdatePost>(change(two, "one", ann, None)).await;
+    refused(res.status(), res.json(), 409, "title");
+    let res = app.call::<UpdatePost>(change(two, "two", 999, None)).await;
+    refused(res.status(), res.json(), 422, "author_id");
+    let res = app.call::<UpdatePost>(change(two, "two", ann, Some(999))).await;
+    refused(res.status(), res.json(), 422, "editor_id");
+    // The same values again, its own title among them.
+    for _ in 0..2 {
+        let res = app.call::<UpdatePost>(change(two, "two", ann, Some(ann))).await;
+        assert_eq!(res.status(), 200, "{}", res.text());
+    }
+
+    let res = app.call::<DeleteAuthor>(DeleteAuthorRequest { id: ann }).await;
+    assert_eq!(res.status(), 409, "{}", res.text());
+    let res = app.call::<DeletePost>(DeletePostRequest { id: two }).await;
+    assert_eq!(res.status(), 204, "{}", res.text());
+    let res = app.call::<DeletePost>(DeletePostRequest { id: two }).await;
+    assert_eq!(res.status(), 404, "{}", res.text());
+
+    let res = app
+        .call::<ListPosts>(ListPostsRequest {
+            page: Some(u32::MAX),
+            per_page: Some(100),
+        })
+        .await;
+    assert_eq!(res.status(), 200, "{}", res.text());
+    assert_eq!(res.body().total, 2);
+}

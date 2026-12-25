@@ -1,0 +1,29 @@
+error[E0277]: HWorks cannot validate `Wrapper`, which is inside a request or a dto
+  --> tests/ui/flattening_without_dto.rs:24:18
+   |
+24 |     pub wrapper: Wrapper,
+   |                  ^^^^^^^ HWorks cannot validate `Wrapper`
+   |
+help: the trait `Validate` is not implemented for `Wrapper`
+  --> tests/ui/flattening_without_dto.rs:15:1
+   |
+15 | pub struct Wrapper {
+   | ^^^^^^^^^^^^^^^^^^
+   = note: if `Wrapper` is your type, add #[dto] to it
+   = note: for a type from `chrono`, `uuid`, `rust_decimal`, `bigdecimal` or `time`, turn on the HWorks feature of that name
+   = note: for your own type that checks itself as it is read, write `impl hworks::Validate for Wrapper {}`; otherwise put #[validate(skip)] on the field. With either of these, nothing inside `Wrapper` is validated
+   = help: the following other types implement trait `Validate`:
+             &T
+             (A,)
+             (A, B)
+             (A, B, C)
+             (A, B, C, D)
+             (A, B, C, D, E)
+             (A, B, C, D, E, F)
+             (A, B, C, D, E, F, G)
+           and $N others
+note: required by a bound in `hworks::__private::checked`
+  --> src/validation/mod.rs
+   |
+   | pub fn checked<T: Validate>(value: &T) -> &dyn Descend {
+   |                   ^^^^^^^^ required by this bound in `checked`

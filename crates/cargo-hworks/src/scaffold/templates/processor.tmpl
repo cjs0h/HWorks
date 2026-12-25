@@ -1,0 +1,36 @@
+use hworks::prelude::*;
+
+#[processor]
+pub struct @@name@@;
+
+@@implementation@@
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[endpoint]
+    struct @@name@@Probe;
+
+    impl Endpoint for @@name@@Probe {
+        type Request = ();
+        type Response = NoContent;
+
+        fn configure(c: &mut Config<Self>) {
+            c.get("/_probe/@@module@@")@@attach@@.allow_anonymous();
+        }
+
+        async fn handle(&self, _: ()) -> Result<NoContent> {
+            Ok(NoContent)
+        }
+    }
+
+    #[tokio::test]
+    async fn lets_a_request_through() {
+@@app@@
+
+        let res = app.call::<@@name@@Probe>(()).await;
+
+        assert_eq!(res.status(), 204);
+    }
+}

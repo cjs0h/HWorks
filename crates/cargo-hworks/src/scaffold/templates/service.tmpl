@@ -1,0 +1,16 @@
+use hworks::prelude::*;
+
+@@comment@@#[service]
+pub struct @@name@@@@fields@@
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn is_built() {
+@@app@@
+
+        app.service::<@@name@@>();
+    }
+}

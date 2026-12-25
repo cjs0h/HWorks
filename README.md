@@ -1,0 +1,542 @@
+# HWorks
+
+HWorks is a web framework for Rust, built on axum and tokio. Every endpoint is one type with its own request and response (the REPR pattern: request, endpoint, response). It is inspired by [FastEndpoints](https://fast-endpoints.com/) for .NET. It includes validation, authentication, a database layer, job queues, OpenAPI and a test helper.
+
+Status: version 0.1.0, not yet on crates.io, so a project depends on it by path or by git. Requires Rust 1.98 or newer.
+
+## A first endpoint
+
+One feature is one file: the request, the response, the endpoint and its tests. This is `src/features/greet.rs`:
+
+```rust
+use hworks::prelude::*;
+
+#[request]
+pub struct GreetRequest {
+    #[validate(length(min = 1, max = 50))]
+    pub name: String,
+}
+
+#[response]
+pub struct Greeting {
+    pub message: String,
+}
+
+#[endpoint]
+pub struct Greet;
+
+impl Endpoint for Greet {
+    type Request = GreetRequest;
+    type Response = Greeting;
+
+    fn configure(c: &mut Config<Self>) {
+        c.post("/greetings")
+            .allow_anonymous()
+            .summary("Greet someone");
+    }
+
+    async fn handle(&self, req: GreetRequest) -> Result<Greeting> {
+        let message = format!("Hello, {}!", req.name);
+        Ok(Greeting { message })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn greets_by_name() {
+        let app = TestApp::new(crate::app()).await;
+        let request = |name: &str| GreetRequest { name: name.into() };
+
+        let res = app.call::<Greet>(request("Ann")).await;
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.body().message, "Hello, Ann!");
+
+        let res = app.call::<Greet>(request("")).await;
+        assert_eq!(res.status(), 400);
+    }
+}
+```
+
+`src/features/mod.rs` holds `pub mod greet;`, and `src/main.rs` starts the application:
+
+```rust
+#![forbid(unsafe_code)]
+
+use hworks::prelude::*;
+
+mod features;
+
+pub fn app() -> App {
+    App::new().openapi("Greeter", "0.1.0")
+}
+
+#[tokio::main]
+async fn main() -> Result<(), hworks::StartupError> {
+    app().serve("127.0.0.1:3000").await
+}
+```
+
+The dependencies, with the path to your clone of HWorks:
+
+```toml
+[dependencies]
+hworks = { path = "../hworks/crates/hworks" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+There is no route table to add the endpoint to, no extractors, no OpenAPI entry to write and no call to a validator. The attributes register the endpoint, the request type says where each field comes from and what rules it has, and the document at `/openapi.json` (with a viewer at `/docs`) is built from the same types. A request that breaks a rule never reaches `handle`:
+
+```json
+{"type":"about:blank","title":"One or more fields are invalid","status":400,"errors":{"name":["must be at least 1 character long"]}}
+```
+
+## Getting started
+
+Install the `cargo hworks` command from a clone of this repository:
+
+```sh
+cargo install --path crates/cargo-hworks
+```
+
+Then, in a folder outside the clone, create a project, test it and run it:
+
+```sh
+cargo hworks new shelf
+cd shelf
+cargo test
+cargo run
+```
+
+`new` writes a project that uses SQLite (`--db postgres` or `--db mysql` for another database), with one entity, one open endpoint (`GET /notes`) and its test. Its `Cargo.toml` depends on the framework by the absolute path of your clone, so keep the clone, or edit that line if you move it. `cargo run` serves on `127.0.0.1:3000` and creates `app.db` in the project folder:
+
+```sh
+curl http://127.0.0.1:3000/notes
+```
+
+Add a resource: an entity with endpoints to create, get, list, update and delete it, each with tests.
+
+```sh
+cargo hworks make resource Book title:string pages:int
+export JWT_SECRET=$(openssl rand -hex 32)
+cargo test
+cargo run
+```
+
+The new endpoints need a signed-in caller, so the generator adds `.jwt(Jwt::hs256(Env("JWT_SECRET")))` to the application. From now on it does not start without `JWT_SECRET`, at least 32 bytes. The tests set their own. To have something that signs users in, add accounts (register, sign in, refresh, sign out, who am I, change password):
+
+```sh
+cargo hworks make auth
+```
+
+The command also lists routes, writes the OpenAPI document and generates a TypeScript client:
+
+```sh
+cargo hworks routes
+cargo hworks client typescript --out web/api.ts
+```
+
+[docs/cli.md](docs/cli.md) is the full guide to the command.
+
+## Features
+
+| Feature | What it does | API |
+|---|---|---|
+| Request binding | Fills one struct from the route, query string, headers, token claims and a JSON or form body | `#[request]`, `#[query]`, `#[header("..")]`, `#[claim("..")]` |
+| Validation | Checks rules on fields before `handle` runs | `#[validate(..)]` |
+| Responses and errors | Typed responses; errors as problem details (`application/problem+json`) | `#[response]`, `Created`, `Accepted`, `NoContent`, `ApiError`, `App::map_error` |
+| Sign-in | JWT bearer tokens, encrypted sign-in cookies, rotating refresh tokens, or your own scheme | `App::jwt`, `App::cookie_auth`, `App::refresh_tokens`, `App::authenticator` |
+| User store | Accounts in a table of your own, with argon2id password hashing, sign-in, refresh, roles and disabling | `App::users`, `Users`, `UserEntity`, `Passwords` |
+| Authorization | Roles, permissions and policy functions on each endpoint | `c.roles`, `c.permissions`, `c.policy`, `Principal` |
+| Services | Dependency injection by type, into fields | `App::service`, `App::service_with`, `#[service]` |
+| Processors | Code before and after `handle`, per endpoint or global | `#[processor]`, `c.pre_processor`, `c.post_processor` |
+| Mappers | Turn requests into entities and entities into responses | `#[mapper]`, `ToEntity`, `FromEntity` |
+| Response caching | Sets `Cache-Control` and `Vary`; nothing is stored on the server | `c.cache`, `c.cache_with` |
+| Stored responses | Keeps the answers of GET endpoints on the server, for each caller unless shared, and evicts them by tag | `c.output_cache`, `c.output_cache_with` |
+| Cache service | Keeps values under keys, with lifetimes and tags, in memory or in your own store | `Cache`, `App::cache_storage` |
+| CORS | Lets the origins you name call the API from a browser and answers preflights | `App::cors`, `Cors` |
+| Rate limiting | Limits calls per client address or header value | `c.throttle`, `c.throttle_by_header` |
+| Versioning | Versions in the path, deprecation, one OpenAPI document per release | `c.version`, `c.deprecate_at`, `App::openapi_release` |
+| Idempotency | Replays the first answer for a repeated `Idempotency-Key` | `c.idempotent` |
+| Server-sent events | A typed event stream as a response | `EventStream<T>` |
+| Forms and files | Uploads in memory or streamed; files sent back | `#[request(form)]`, `UploadedFile`, `UploadStream`, `FileResponse` |
+| Command bus | One handler per command, optional middleware, streamed results | `#[command]`, `#[command_handler]`, `Bus::send` |
+| Event bus | Any number of handlers per event, in process | `#[event]`, `#[event_handler]`, `Bus::publish` |
+| Job queues | Commands run later, with retries; kept in the database if there is one | `Jobs::enqueue`, `Jobs::enqueue_in` |
+| Remote calls | Commands and events between applications (feature `remote`) | `App::remote_server`, `App::remote` |
+| Database | SeaORM 2 on SQLite, PostgreSQL, MySQL or MariaDB, with migrations or schema sync | `App::database`, `Db`, `App::migrations`, `App::sync_schema` |
+| OpenAPI | An OpenAPI 3.1 document and a viewer | `App::openapi` |
+| TypeScript client | A typed client generated from the document | `cargo hworks client typescript` |
+| Testing | Calls the application in process, with a chosen user, fake handlers and job runs | `TestApp` |
+| Generators | Projects, endpoints, entities, resources, migrations, handlers and more | `cargo hworks new`, `add`, `make` |
+
+The database layer is turned on by the `sqlite`, `postgres` or `mysql` feature of the `hworks` crate (`mysql` also covers MariaDB).
+
+## Usage examples
+
+### Validation with your own rule
+
+A rule of your own is a function, named in `custom`:
+
+```rust
+use hworks::ValidationError;
+use hworks::prelude::*;
+
+#[request]
+pub struct SignupRequest {
+    #[validate(length(min = 3, max = 20), custom(function = no_spaces))]
+    pub username: String,
+    #[validate(range(min = 13, max = 130))]
+    pub age: u32,
+}
+
+fn no_spaces(text: &str) -> Result<(), ValidationError> {
+    if text.contains(char::is_whitespace) {
+        let mut error = ValidationError::new("no_spaces");
+        error.message = Some("may not contain spaces".into());
+        return Err(error);
+    }
+    Ok(())
+}
+```
+
+For a check that needs `handle`, such as a username that is already taken, return an error: `Err(ApiError::conflict("the username is taken"))` or `Err(ApiError::invalid("username", "is reserved"))`.
+
+### Accounts and sign-in
+
+`Users` keeps accounts in a table of your own and hashes their passwords. The entity implements `UserEntity` by naming four columns. The address column has to be unique.
+
+```rust
+use hworks::sea_orm;
+use hworks::sea_orm::entity::prelude::*;
+use hworks::{PasswordHash, UserEntity};
+
+pub type Users = hworks::Users<Entity>;
+
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(table_name = "user")]
+pub struct Model {
+    #[sea_orm(primary_key)]
+    pub id: i32,
+    #[sea_orm(unique)]
+    pub email: String,
+    pub password_hash: Option<PasswordHash>,
+    pub role: String,
+    pub disabled: bool,
+}
+
+impl ActiveModelBehavior for ActiveModel {}
+
+impl UserEntity for Entity {
+    const EMAIL: Column = Column::Email;
+    const PASSWORD_HASH: Column = Column::PasswordHash;
+    const ROLE: Column = Column::Role;
+    const DISABLED: Column = Column::Disabled;
+}
+```
+
+An endpoint signs in with `verify` and `users.issue`. `verify` gives `None` for an unknown address, a wrong password and a disabled account alike. The application needs `.database(..)`, `.jwt(..)`, `.refresh_tokens(..)` and `.users::<user::Entity>()`.
+
+```rust
+use std::time::Duration;
+
+use hworks::prelude::*;
+
+use crate::entities::user::Users;
+
+#[request]
+pub struct LoginRequest {
+    #[serde(deserialize_with = "hworks::trimmed_lowercase")]
+    #[validate(email, length(max = 254))]
+    pub email: String,
+    #[validate(length(min = 1, max = 128))]
+    pub password: String,
+}
+
+#[endpoint]
+pub struct Login {
+    users: Users,
+    tokens: Tokens,
+}
+
+impl Endpoint for Login {
+    type Request = LoginRequest;
+    type Response = TokenPair;
+
+    fn configure(c: &mut Config<Self>) {
+        c.post("/auth/login")
+            .allow_anonymous()
+            .throttle(10, Duration::from_secs(60));
+    }
+
+    async fn handle(&self, req: LoginRequest) -> Result<TokenPair> {
+        let Some(user) = self.users.verify(&req.email, req.password).await? else {
+            return Err(ApiError::unauthorized());
+        };
+        self.users.issue(&self.tokens, &user).await
+    }
+}
+```
+
+`cargo hworks make auth` writes all of this, with endpoints to register, refresh, sign out, change the password and read your own account.
+
+### An idempotent endpoint with a rate limit
+
+Only a `customer` may call this. It needs an `Idempotency-Key` header, a repeat with the same key gets the first answer back without running `handle` again, and one address gets 10 calls a minute.
+
+```rust
+use std::time::Duration;
+
+use hworks::prelude::*;
+
+#[request]
+pub struct PayRequest {
+    #[validate(range(min = 1))]
+    pub cents: u32,
+}
+
+#[response]
+pub struct Receipt {
+    pub payer: String,
+    pub cents: u32,
+}
+
+#[endpoint]
+pub struct Pay {
+    caller: Principal,
+}
+
+impl Endpoint for Pay {
+    type Request = PayRequest;
+    type Response = Created<Receipt>;
+
+    fn configure(c: &mut Config<Self>) {
+        c.post("/payments")
+            .roles(["customer"])
+            .idempotent()
+            .throttle(10, Duration::from_secs(60));
+    }
+
+    async fn handle(&self, req: PayRequest) -> Result<Created<Receipt>> {
+        Ok(Created(Receipt {
+            payer: self.caller.id().to_owned(),
+            cents: req.cents,
+        }))
+    }
+}
+```
+
+### A job enqueued in a transaction
+
+A job is a command with a handler. A job can run more than once, so write the handler so that a second run does no harm.
+
+```rust
+use hworks::prelude::*;
+
+#[command]
+pub struct SendReceipt {
+    pub order_id: i32,
+}
+
+#[command_handler]
+pub struct SendReceiptHandler;
+
+impl CommandHandler for SendReceiptHandler {
+    type Command = SendReceipt;
+
+    async fn handle(&self, command: SendReceipt) -> Result<()> {
+        // Send the mail here. A job can run more than once.
+        hworks::tracing::info!(order = command.order_id, "receipt sent");
+        Ok(())
+    }
+}
+```
+
+In an endpoint with `db: Db` and `jobs: Jobs` fields, `enqueue_in` stores the job in the same transaction as the row, so both are kept or neither is. `enqueue_in_with` also takes `JobOptions`, for a delay or an expiry. `order` is an ordinary SeaORM entity.
+
+```rust
+async fn handle(&self, req: PlaceOrderRequest) -> Result<Created<OrderPlaced>> {
+    let transaction = self.db.begin().await?;
+    let row = order::ActiveModel {
+        item: Set(req.item),
+        ..Default::default()
+    };
+    let order = row.insert(&transaction).await?;
+    // The job is stored if, and only if, the order is.
+    self.jobs
+        .enqueue_in(&transaction, SendReceipt { order_id: order.id })
+        .await?;
+    transaction.commit().await?;
+    Ok(Created(OrderPlaced { order_id: order.id }))
+}
+```
+
+### An event and its handler
+
+```rust
+use hworks::prelude::*;
+
+#[event]
+pub struct OrderShipped {
+    pub order_id: i32,
+}
+
+#[event_handler]
+pub struct NoteShipment;
+
+impl EventHandler for NoteShipment {
+    type Event = OrderShipped;
+
+    async fn handle(&self, event: &OrderShipped) -> Result<()> {
+        hworks::tracing::info!(order = event.order_id, "order shipped");
+        Ok(())
+    }
+}
+```
+
+An endpoint with a `bus: Bus` field publishes it with `self.bus.publish(OrderShipped { order_id }).await?`. `publish` waits for the handlers; `publish_with` can wait for less.
+
+### CORS
+
+A front end served from another origin needs CORS. Name its origin, here from a variable with a default for development. The variable may list several, separated by commas. Preflights are answered before sign-in, and the request headers the application reads are allowed without listing them.
+
+```rust
+use hworks::prelude::*;
+
+pub fn app() -> App {
+    let origins = Env("CORS_ORIGINS").or("http://localhost:5173");
+    App::new().cors(Cors::new().allow_origin(origins))
+}
+```
+
+### A stored response, evicted after a change
+
+The answer of `GET /products` is kept for a minute, and `handle` does not run while it is. Adding a product evicts the tag, so the next request reads the database again. `product` is an ordinary SeaORM entity.
+
+```rust
+use std::time::Duration;
+
+use hworks::prelude::*;
+
+use crate::entities::product;
+
+#[response]
+pub struct ProductNames {
+    pub names: Vec<String>,
+}
+
+#[endpoint]
+pub struct ListProducts {
+    db: Db,
+}
+
+impl Endpoint for ListProducts {
+    type Request = ();
+    type Response = ProductNames;
+
+    fn configure(c: &mut Config<Self>) {
+        let stored = OutputCache::new(Duration::from_secs(60)).tag("products");
+        c.get("/products")
+            .allow_anonymous()
+            .output_cache_with(stored);
+    }
+
+    async fn handle(&self, _: ()) -> Result<ProductNames> {
+        let rows = product::Entity::find().all(&self.db).await?;
+        let names = rows.into_iter().map(|row| row.name).collect();
+        Ok(ProductNames { names })
+    }
+}
+
+#[request]
+pub struct AddProductRequest {
+    #[validate(length(min = 1, max = 100))]
+    pub name: String,
+}
+
+#[endpoint]
+pub struct AddProduct {
+    db: Db,
+    cache: Cache,
+}
+
+impl Endpoint for AddProduct {
+    type Request = AddProductRequest;
+    type Response = NoContent;
+
+    fn configure(c: &mut Config<Self>) {
+        c.post("/products").roles(["admin"]);
+    }
+
+    async fn handle(&self, req: AddProductRequest) -> Result<NoContent> {
+        let row = product::ActiveModel {
+            name: Set(req.name),
+            ..Default::default()
+        };
+        row.insert(&self.db).await?;
+        self.cache.evict_tag("products").await?;
+        Ok(NoContent)
+    }
+}
+```
+
+The `Cache` service also keeps values of your own, with `get`, `set`, `get_or_set` and `remove`.
+
+## Secure by default
+
+- An endpoint needs a signed-in caller unless it says `allow_anonymous()`.
+- A request body is at most 2 MiB (`c.max_body` changes it per endpoint). Reading it into your types has a memory budget (16.8 MB at that size) and a work limit; past either the answer is 413.
+- Slow clients are cut off: 30 seconds for the request head, and 408 for a body that stays silent for 30 seconds.
+- `serve` holds at most 10,000 connections, and one client address at most a tenth of them.
+- A rule written in `#[validate]` runs, or the build fails.
+- A panic or an unexpected error answers 500, and the client is not told the cause.
+- HWorks itself writes no request body, header value or binding-error text to its logs. The cause of a 500 is logged for you and never sent to the client, so a cause that quotes a request value (a database error can) shows it in the log. Logs go to stderr at `info`; `RUST_LOG` sets the level.
+- A JWT secret shorter than 32 bytes is refused. The sign-in cookie is encrypted, `HttpOnly`, `Secure` and `SameSite=Lax`.
+- `Users` stores passwords as argon2id hashes. `Users::verify` gives one answer for an unknown address, a wrong password and a disabled account, and checks a password in each case.
+- A change of password, role or address through `Users`, and disabling or deleting an account, ends the account's refresh tokens.
+- With `App::users`, which `make auth` sets up, the caller's account is read for every request with a token or sign-in cookie. Disabling or deleting an account, or changing its role, counts from the next request on.
+- CORS is off until `App::cors` is called. It has to name an origin or call `allow_any_origin()`, and credentials cannot be allowed for any origin.
+- A stored response is given only to the caller it was made for, unless the endpoint says `shared()`. Callers who are not signed in share one. Sign-in, the access check, rate limits, validation and pre-processors run on a hit too.
+- The key shared between two applications is compared in constant time.
+- The framework's crates declare `#![forbid(unsafe_code)]`.
+
+What is open without a signed-in caller: endpoints with `allow_anonymous()`, `/openapi.json` and `/docs` once you call `App::openapi`, `/openapi/{release}.json` for each `App::openapi_release`, and routes you add with `App::route`. The routes for remote calls (`/_hworks/remote/...`, feature `remote`) have no sign-in either: they ask for the key the two applications share. Behind a reverse proxy every caller has the proxy's address. `App::trust_forwarded_for()` makes rate limits read `X-Forwarded-For` and turns off the per-address connection limit; call it only when every request comes through the proxy.
+
+## Examples
+
+- [`examples/users-api`](examples/users-api) is a whole application: registration and sign-in with access and refresh tokens, roles, a database, avatar upload, a welcome-mail job, events streamed to administrators and two API versions. One of its tests, ignored by default because it needs Node, generates a TypeScript client and runs it against the application.
+- [`examples/remote-orders`](examples/remote-orders) is two applications: a shop that sends a command to an orders service, and receives the event the orders service publishes.
+
+From the root of the repository:
+
+```sh
+cargo test -p example-users-api
+cargo test -p example-remote-orders -p example-shop -p example-orders
+```
+
+Tests that need a database server or Node are marked `ignore` and do not run by default.
+
+## AI coding agents
+
+[`skills/hworks/SKILL.md`](skills/hworks/SKILL.md) is a skill that teaches AI coding agents to build with HWorks: the project layout, the generators, how to write an endpoint and the common mistakes. Copy the `skills/hworks` folder into the skills folder your agent reads, for example `.claude/skills/` in your project.
+
+## Before you deploy
+
+- `serve` speaks HTTP/1.1 without TLS. Put a reverse proxy in front for TLS and HTTP/2.
+- Rate limits and the cache are kept in memory, in each instance; `App::cache_storage` takes a shared store for the cache. Without a database, jobs, refresh tokens and idempotency records are in memory too, and lost on restart.
+- A new password or a sign-out does not end the access tokens and sign-in cookies already issued. Keep their lifetimes short.
+- Cookie sign-in relies on `SameSite=Lax`; there is no CSRF token. A front end on another site needs bearer tokens.
+- HWorks sends no mail: e-mail verification and password reset are yours to build.
+
+## Inspiration
+
+HWorks is inspired by [FastEndpoints](https://fast-endpoints.com/), a web framework for .NET: one type per endpoint, and the common needs of an API built in. HWorks is a separate project and is not affiliated with it.
+
+## Contributing, security and licence
+
+- To report a bug, suggest a feature or work on HWorks itself, read [CONTRIBUTING.md](CONTRIBUTING.md). Everyone who takes part follows the [code of conduct](CODE_OF_CONDUCT.md).
+- Report a vulnerability as [SECURITY.md](SECURITY.md) describes.
+- HWorks is under the [MIT licence](LICENSE).

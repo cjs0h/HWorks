@@ -1,0 +1,5 @@
+Cargo.toml merge=union
+crates/hworks/src/lib.rs merge=union
+crates/hworks/src/prelude.rs merge=union
+crates/hworks-macros/src/lib.rs merge=union
+crates/hworks/src/app/builtin.rs merge=union

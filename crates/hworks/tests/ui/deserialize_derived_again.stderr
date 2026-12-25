@@ -1,0 +1,25 @@
+error: remove `Deserialize` from the derive: #[dto] writes it itself, which is how what a body costs is counted
+ --> tests/ui/deserialize_derived_again.rs:5:1
+  |
+5 | #[dto]
+  | ^^^^^^
+  |
+  = note: this error originates in the attribute macro `dto` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: remove `Deserialize` from the derive: #[request] writes it itself, which is how what a body costs is counted
+  --> tests/ui/deserialize_derived_again.rs:17:1
+   |
+17 | #[request]
+   | ^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `request` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0119]: conflicting implementations of trait `_serde::Deserialize<'_>` for type `Above`
+  --> tests/ui/deserialize_derived_again.rs:12:1
+   |
+11 | #[derive(Deserialize)]
+   |          ----------- first implementation here
+12 | #[dto]
+   | ^^^^^^ conflicting implementation for `Above`
+   |
+   = note: this error originates in the attribute macro `dto` (in Nightly builds, run with -Z macro-backtrace for more info)

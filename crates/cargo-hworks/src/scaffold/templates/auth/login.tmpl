@@ -1,0 +1,41 @@
+use std::time::Duration;
+
+use hworks::prelude::*;
+
+use crate::entities::user::Users;
+
+#[request]
+pub struct LoginRequest {
+    #[serde(deserialize_with = "hworks::trimmed_lowercase")]
+    #[validate(email, length(max = 254))]
+    pub email: String,
+    #[validate(length(min = 1, max = 128))]
+    pub password: String,
+}
+
+#[endpoint]
+pub struct Login {
+    users: Users,
+    tokens: Tokens,
+}
+
+impl Endpoint for Login {
+    type Request = LoginRequest;
+    type Response = TokenPair;
+
+    fn configure(c: &mut Config<Self>) {
+        c.post("/auth/login")
+            .allow_anonymous()
+            .throttle(10, Duration::from_secs(60))
+            .responds(401, "Wrong address or password")
+            .responds(503, "The server is busy: try again");
+    }
+
+    async fn handle(&self, req: LoginRequest) -> Result<TokenPair> {
+        // One answer for an unknown address, a wrong password and a disabled account.
+        let Some(user) = self.users.verify(&req.email, req.password).await? else {
+            return Err(ApiError::unauthorized());
+        };
+        self.users.issue(&self.tokens, &user).await
+    }
+}

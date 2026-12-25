@@ -1,0 +1,17 @@
+error[E0277]: `Audit` is not set up for HWorks
+ --> tests/ui/processor_without_attribute.rs:5:40
+  |
+5 | impl<E: Endpoint> PostProcessor<E> for Audit {
+  |                                        ^^^^^ add an HWorks attribute to this type
+  |
+help: the trait `Inject` is not implemented for `Audit`
+ --> tests/ui/processor_without_attribute.rs:3:1
+  |
+3 | pub struct Audit;
+  | ^^^^^^^^^^^^^^^^
+  = note: put #[endpoint] on an endpoint, #[processor] on a processor, #[mapper] on a mapper, #[service] on a service, #[command_handler] or #[event_handler] on a handler, or #[command_middleware] on a middleware
+note: required by a bound in `hworks::PostProcessor`
+ --> src/pipeline/processor.rs
+  |
+  | pub trait PostProcessor<E: Endpoint>: Inject + Send + Sync {
+  |                                       ^^^^^^ required by this bound in `PostProcessor`

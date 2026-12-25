@@ -1,0 +1,39 @@
+use hworks::prelude::*;
+
+#[command_middleware]
+pub struct @@name@@;
+
+impl CommandMiddleware for @@name@@ {
+    async fn run(&self, command: &str, next: CommandNext) -> Result<CommandOutcome> {
+        let outcome = next.run().await;
+        let succeeded = outcome.succeeded();
+        hworks::tracing::info!(command, succeeded, "@@name@@ saw a command");
+        Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[command(name = "test.@@module@@")]
+    struct Probe {}
+
+    #[command_handler]
+    struct ProbeHandler;
+
+    impl CommandHandler for ProbeHandler {
+        type Command = Probe;
+
+        async fn handle(&self, _: Probe) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn lets_a_command_through() {
+@@app@@
+
+        app.bus().send(Probe {}).await.unwrap();
+    }
+}

@@ -1,0 +1,64 @@
+use crate::entities::note;
+use hworks::prelude::*;
+
+#[response]
+pub struct NoteResponse {
+    pub id: i32,
+    pub text: String,
+}
+
+#[endpoint]
+pub struct ListNotes {
+    db: Db,
+}
+
+impl Endpoint for ListNotes {
+    type Request = ();
+    type Response = Vec<NoteResponse>;
+
+    fn configure(c: &mut Config<Self>) {
+        c.get("/notes").allow_anonymous();
+    }
+
+    async fn handle(&self, _: ()) -> Result<Vec<NoteResponse>> {
+        let notes = note::Entity::find()
+            .order_by_asc(note::Column::Id)
+            .limit(100)
+            .all(&self.db)
+            .await?;
+        Ok(notes
+            .into_iter()
+            .map(|note| NoteResponse {
+                id: note.id,
+                text: note.text,
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lists_the_notes() {
+        let app = TestApp::new(
+            crate::app()
+                .database("sqlite::memory:")
+                .jwt(Jwt::hs256("a-test-secret-that-is-long-enough-for-hs256")),
+        )
+        .await;
+        note::ActiveModel {
+            text: Set("first".to_owned()),
+            ..Default::default()
+        }
+        .insert(&app.services().get::<Db>().unwrap())
+        .await
+        .unwrap();
+
+        let res = app.call::<ListNotes>(()).await;
+
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.body()[0].text, "first");
+    }
+}

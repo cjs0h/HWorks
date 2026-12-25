@@ -1,0 +1,11 @@
+[package]
+name = "example-orders"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+example-orders-contracts = { path = "../contracts" }
+hworks = { workspace = true, features = ["sqlite", "remote"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

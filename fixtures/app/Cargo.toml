@@ -1,0 +1,12 @@
+[package]
+name = "fixture-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+fixture-alpha = { path = "../alpha" }
+fixture-beta = { path = "../beta" }
+hworks.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -1,0 +1,38 @@
+use hworks::prelude::*;
+
+#[request]
+pub struct @@name@@Request @@fields@@
+
+#[response]
+pub struct @@name@@Response {}
+
+#[endpoint]
+pub struct @@name@@;
+
+impl Endpoint for @@name@@ {
+    type Request = @@name@@Request;
+    type Response = @@name@@Response;
+
+    fn configure(c: &mut Config<Self>) {
+        c.@@method@@(@@route@@)@@access@@;
+    }
+
+    async fn handle(&self, _: @@name@@Request) -> Result<@@name@@Response> {
+        Ok(@@name@@Response {})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn answers() {
+@@app@@
+        let request = @@name@@Request @@value@@;
+
+        let res = @@call@@;
+
+        assert_eq!(res.status(), 200);
+    }
+}

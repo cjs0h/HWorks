@@ -1,0 +1,15 @@
+error: a request with a #[header], #[claim] or #[query] field is made by binding alone: do not derive Deserialize or JsonSchema on it
+ --> tests/ui/marked_request_made_by_hand.rs:3:1
+  |
+3 | #[request]
+  | ^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `request` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: a request with a #[header], #[claim] or #[query] field is made by binding alone: do not derive Deserialize or JsonSchema on it
+  --> tests/ui/marked_request_made_by_hand.rs:10:1
+   |
+10 | #[request]
+   | ^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `request` (in Nightly builds, run with -Z macro-backtrace for more info)

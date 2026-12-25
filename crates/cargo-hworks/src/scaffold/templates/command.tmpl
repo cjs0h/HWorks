@@ -1,0 +1,28 @@
+@@imports@@
+#[command@@argument@@]
+pub struct @@name@@ @@fields@@
+
+#[command_handler]
+pub struct @@name@@Handler;
+
+impl @@trait@@ for @@name@@Handler {
+    type Command = @@name@@;
+
+    async fn handle(&self, _: @@name@@@@out@@) -> Result<@@output@@> {
+        hworks::tracing::info!("handling @@name@@@@names@@");
+@@body@@
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn is_handled() {
+@@app@@
+        let command = @@name@@ @@value@@;
+
+@@check@@
+    }
+}

@@ -1,0 +1,19 @@
+use std::time::Duration;
+
+use hworks::prelude::*;
+
+pub mod login;
+pub mod logout;
+pub mod me;
+pub mod password;
+pub mod refresh;
+pub mod register;
+
+#[cfg(test)]
+mod tests;
+
+pub fn refresh_tokens() -> RefreshTokens {
+    RefreshTokens::new()
+        .access_valid_for(Duration::from_secs(15 * 60))
+        .refresh_valid_for(Duration::from_secs(7 * 24 * 60 * 60))
+}

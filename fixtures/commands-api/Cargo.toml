@@ -1,0 +1,23 @@
+# The application the `cargo hworks` commands are tested on.
+[package]
+name = "fixture-commands-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "commands-api"
+path = "src/main.rs"
+
+[dependencies]
+hworks = { workspace = true, features = ["sqlite"] }
+sea-orm.workspace = true
+sea-orm-migration.workspace = true
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[features]
+postgres = ["hworks/postgres"]
+mysql = ["hworks/mysql"]
+# Adds an endpoint, so that a test can tell whether `--features` reached cargo.
+extra = []

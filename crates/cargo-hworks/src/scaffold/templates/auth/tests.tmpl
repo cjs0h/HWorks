@@ -1,0 +1,529 @@
+use std::time::Duration;
+
+use hworks::http::{Method, StatusCode};
+use hworks::prelude::*;
+use hworks::serde_json::json;
+use tokio::task::yield_now;
+use tokio::time::sleep;
+
+use super::login::{Login, LoginRequest};
+use super::logout::Logout;
+use super::me::Me;
+use super::password::{ChangePassword, ChangePasswordRequest};
+use super::refresh::RefreshToken;
+use super::register::{Register, RegisterRequest};
+use crate::entities::user::{self, Users};
+
+const PASSWORD: &str = "correct horse battery";
+const NEXT_PASSWORD: &str = "another long password";
+
+async fn start() -> TestApp {
+@@start@@
+}
+
+fn registration(email: &str, password: &str) -> RegisterRequest {
+    RegisterRequest {
+        email: email.to_owned(),
+        password: password.to_owned(),
+    }
+}
+
+fn credentials(email: &str, password: &str) -> LoginRequest {
+    LoginRequest {
+        email: email.to_owned(),
+        password: password.to_owned(),
+    }
+}
+
+async fn signed_in(app: &TestApp) -> TokenPair {
+    signed_in_as(app, "ann@example.com").await
+}
+
+async fn signed_in_as(app: &TestApp, email: &str) -> TokenPair {
+    let res = app.call::<Register>(registration(email, PASSWORD)).await;
+    assert_eq!(res.status(), 201);
+    app.call::<Login>(credentials(email, PASSWORD)).await.body()
+}
+
+// `POST /auth/password` with the access token of `pair`.
+async fn changes_password(app: &TestApp, pair: &TokenPair, current: &str, new: &str) -> StatusCode {
+    let res = app
+        .request(Method::POST, "/auth/password")
+        .header("authorization", format!("Bearer {}", pair.access_token))
+        .json(&json!({ "current_password": current, "new_password": new }))
+        .send()
+        .await;
+    res.status()
+}
+
+fn renewal(pair: &TokenPair) -> TokenRequest {
+    TokenRequest {
+        user_id: pair.user_id.clone(),
+        refresh_token: pair.refresh_token.clone(),
+    }
+}
+
+// Whether the refresh token of `pair` still gets a new one.
+async fn renews(app: &TestApp, pair: &TokenPair) -> bool {
+    app.call::<RefreshToken>(renewal(pair)).await.status() == 200
+}
+
+// Signs out as a client that sends the access token `access` along.
+async fn sign_out(app: &TestApp, access: &str, body: &TokenRequest) {
+    let res = app
+        .request(Method::POST, "/auth/logout")
+        .header("authorization", format!("Bearer {access}"))
+        .json(&json!({ "user_id": body.user_id, "refresh_token": body.refresh_token }))
+        .send()
+        .await;
+    assert_eq!(res.status(), 204);
+}
+
+#[tokio::test]
+async fn an_account_registers_signs_in_and_reads_itself() {
+    let app = start().await;
+
+    let res = app
+        .call::<Register>(registration("  Ann@Example.com ", PASSWORD))
+        .await;
+    assert_eq!(res.status(), 201);
+    let id = res.body().id;
+    assert_eq!(res.body().email, "ann@example.com");
+
+    let res = app
+        .call::<Register>(registration("ANN@example.com", PASSWORD))
+        .await;
+    assert_eq!(res.status(), 409);
+    assert!(res.problem().errors.contains_key("email"));
+
+    let res = app
+        .call::<Register>(registration("ben@example.com", "short"))
+        .await;
+    assert_eq!(res.status(), 400);
+    assert!(res.problem().errors.contains_key("password"));
+
+    let pair = app
+        .call::<Login>(credentials("Ann@EXAMPLE.com", PASSWORD))
+        .await
+        .body();
+    assert_eq!(pair.access_expires_in, 15 * 60);
+    assert_eq!(pair.refresh_expires_in, 7 * 24 * 60 * 60);
+
+    let res = app
+        .request(Method::GET, "/auth/me")
+        .header("authorization", format!("Bearer {}", pair.access_token))
+        .send()
+        .await;
+    assert_eq!(
+        res.json(),
+        json!({ "id": id, "email": "ann@example.com", "role": "user" })
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_address_and_a_wrong_password_get_the_same_answer() {
+    let app = start().await;
+    signed_in(&app).await;
+
+    let wrong = app
+        .call::<Login>(credentials("ann@example.com", "a wrong password"))
+        .await;
+    let unknown = app
+        .call::<Login>(credentials("eve@example.com", PASSWORD))
+        .await;
+
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(unknown.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(wrong.headers(), unknown.headers());
+    assert_eq!(wrong.bytes(), unknown.bytes());
+}
+
+#[tokio::test]
+async fn a_refresh_token_works_once_and_signing_out_ends_it() {
+    let app = start().await;
+    let first = signed_in(&app).await;
+
+    let second = app.call::<RefreshToken>(renewal(&first)).await.body();
+    assert_ne!(second.refresh_token, first.refresh_token);
+    let res = app.call::<RefreshToken>(renewal(&first)).await;
+    assert_eq!(res.status(), 400);
+
+    let res = app.call::<Logout>(renewal(&second)).await;
+    assert_eq!(res.status(), 204);
+    let res = app.call::<RefreshToken>(renewal(&second)).await;
+    assert_eq!(res.status(), 400);
+}
+
+// The answer is 204 whatever the token, so that it tells nobody anything.
+#[tokio::test]
+async fn a_wrong_refresh_token_alone_signs_nobody_out() {
+    let app = start().await;
+    let first = signed_in(&app).await;
+    let second = app.call::<RefreshToken>(renewal(&first)).await.body();
+    let guess = TokenRequest {
+        user_id: first.user_id.clone(),
+        refresh_token: "0".repeat(64),
+    };
+    let not_theirs = TokenRequest {
+        user_id: "0".to_owned(),
+        refresh_token: second.refresh_token.clone(),
+    };
+
+    for wrong in [guess, renewal(&first), not_theirs] {
+        assert_eq!(app.call::<Logout>(wrong).await.status(), 204);
+    }
+
+    assert!(renews(&app, &second).await);
+}
+
+#[tokio::test]
+async fn an_expired_access_token_and_the_refresh_token_end_every_session() {
+    let app = start().await;
+    let first = signed_in(&app).await;
+    let who = Principal::new(&first.user_id);
+    let elsewhere = app.service::<Tokens>().issue(&who).await.unwrap();
+    let expired = app.service::<Jwt>().issue(&who, Duration::ZERO).unwrap();
+    sleep(Duration::from_millis(1100)).await;
+    let res = app
+        .request(Method::GET, "/auth/me")
+        .header("authorization", format!("Bearer {expired}"))
+        .send()
+        .await;
+    assert_eq!(res.status(), 401);
+
+    sign_out(&app, &expired, &renewal(&first)).await;
+
+    for ended in [&first, &elsewhere] {
+        assert!(!renews(&app, ended).await);
+    }
+}
+
+// Whoever took a refresh token and used it first holds its successor.
+#[tokio::test]
+async fn an_access_token_ends_every_session_also_of_a_token_refreshed_already() {
+    let app = start().await;
+    let first = signed_in(&app).await;
+    let who = Principal::new(&first.user_id);
+    let elsewhere = app.service::<Tokens>().issue(&who).await.unwrap();
+    let thiefs = app.call::<RefreshToken>(renewal(&first)).await.body();
+
+    sign_out(&app, &first.access_token, &renewal(&first)).await;
+
+    for ended in [&thiefs, &elsewhere] {
+        assert!(!renews(&app, ended).await);
+    }
+}
+
+#[tokio::test]
+async fn an_access_token_ends_the_sessions_of_its_own_user_alone() {
+    let app = start().await;
+    let ann = signed_in(&app).await;
+    let ben = signed_in_as(&app, "ben@example.com").await;
+    let guess = TokenRequest {
+        user_id: ben.user_id.clone(),
+        refresh_token: "0".repeat(64),
+    };
+
+    sign_out(&app, &ann.access_token, &guess).await;
+    assert!(!renews(&app, &ann).await);
+    let ben = app.call::<RefreshToken>(renewal(&ben)).await.body();
+
+    // Ben's own refresh token signs Ben out, whoever else's access token comes along.
+    let login = app.call::<Login>(credentials("ann@example.com", PASSWORD));
+    let ann = login.await.body();
+    sign_out(&app, &ann.access_token, &renewal(&ben)).await;
+    assert!(!renews(&app, &ann).await);
+    assert!(!renews(&app, &ben).await);
+}
+
+// A sign-out while a refresh runs ends the new token too: by the access token with that very
+// refresh token, and by the refresh token of another session alone. The new pair has to come from
+// the `Renewal` for this.
+#[tokio::test]
+async fn signing_out_during_a_refresh_ends_the_new_token_as_well() {
+    let app = start().await;
+    let first = signed_in(&app).await;
+    let tokens = app.service::<Tokens>();
+    let who = Principal::new(&first.user_id);
+
+    // The sign-out starts a little later each time, to fall on every step of the refresh.
+    for round in 0..50 {
+        for with_access_token in [true, false] {
+            let one = tokens.issue(&who).await.unwrap();
+            let other = tokens.issue(&who).await.unwrap();
+            let client = app.from_address([10, 0, 0, round].into());
+
+            let (refreshed, ()) =
+                tokio::join!(client.call::<RefreshToken>(renewal(&one)), async {
+                    for _ in 0..round {
+                        yield_now().await;
+                    }
+                    if with_access_token {
+                        sign_out(&client, &one.access_token, &renewal(&one)).await;
+                    } else {
+                        let res = client.call::<Logout>(renewal(&other)).await;
+                        assert_eq!(res.status(), 204);
+                    }
+                });
+
+            if refreshed.status() == 200 {
+                let outlived = renews(&client, &refreshed.body()).await;
+                assert!(!outlived, "({round}, {with_access_token})");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_address_or_a_password_that_cannot_be_used_is_refused() {
+    let app = start().await;
+    let label = "b".repeat(63);
+    let address = format!("{}@{label}.{label}.{label}.example.com", "a".repeat(64));
+    let longest = "x".repeat(128);
+    let too_long = "x".repeat(129);
+
+    for (email, password, field) in [
+        (address.as_str(), PASSWORD, "email"),
+        ("ann@example.com", too_long.as_str(), "password"),
+    ] {
+        let res = app.call::<Register>(registration(email, password)).await;
+        assert_eq!(res.status(), 400);
+        assert!(res.problem().errors.contains_key(field), "{field}");
+        let res = app.call::<Login>(credentials(email, password)).await;
+        assert_eq!(res.status(), 400);
+        assert!(res.problem().errors.contains_key(field), "{field}");
+    }
+
+    let broken = [
+        "an\rn@example.com",
+        "an\nn@example.com",
+        "ann<@example.com",
+        "ann>@example.com",
+        "\"ann\"@example.com",
+        "an\0n@example.com",
+    ];
+    for (caller, email) in (1..).zip(broken) {
+        let client = app.from_address([198, 51, 100, caller].into());
+        let res = client.call::<Register>(registration(email, PASSWORD)).await;
+        assert_eq!(res.status(), 400, "{email:?}");
+        let res = client.call::<Login>(credentials(email, PASSWORD)).await;
+        assert_eq!(res.status(), 400, "{email:?}");
+    }
+
+    let res = app
+        .call::<Register>(registration("ann@example.com", &longest))
+        .await;
+    assert_eq!(res.status(), 201);
+}
+
+#[tokio::test]
+async fn of_two_registrations_of_one_address_at_once_one_is_refused() {
+    let app = start().await;
+
+    let (first, second) = tokio::join!(
+        app.call::<Register>(registration("ann@example.com", PASSWORD)),
+        app.call::<Register>(registration("ann@example.com", PASSWORD)),
+    );
+
+    let mut statuses = [first.status().as_u16(), second.status().as_u16()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [201, 409]);
+}
+
+#[tokio::test]
+async fn an_account_without_a_password_cannot_sign_in_with_one() {
+    let app = start().await;
+    signed_in(&app).await;
+    let db = app.services().get::<Db>().unwrap();
+    let none = user::ActiveModel {
+        password_hash: Set(None),
+        ..Default::default()
+    };
+    user::Entity::update_many()
+        .set(none)
+        .exec(&db)
+        .await
+        .unwrap();
+
+    let res = app
+        .call::<Login>(credentials("ann@example.com", PASSWORD))
+        .await;
+
+    assert_eq!(res.status(), 401);
+}
+
+#[tokio::test]
+async fn me_and_the_password_need_a_token() {
+    let app = start().await;
+
+    assert_eq!(app.call::<Me>(()).await.status(), 401);
+    let request = ChangePasswordRequest {
+        current_password: PASSWORD.to_owned(),
+        new_password: NEXT_PASSWORD.to_owned(),
+    };
+    assert_eq!(app.call::<ChangePassword>(request).await.status(), 401);
+}
+
+#[tokio::test]
+async fn a_new_password_ends_every_session_and_is_the_one_from_then_on() {
+    let app = start().await;
+    let first = signed_in(&app).await;
+    let second = app.call::<Login>(credentials("ann@example.com", PASSWORD));
+    let second = second.await.body();
+
+    let status = changes_password(&app, &first, PASSWORD, NEXT_PASSWORD).await;
+    assert_eq!(status, 204);
+
+    for ended in [&first, &second] {
+        assert!(!renews(&app, ended).await);
+    }
+    let old = app.call::<Login>(credentials("ann@example.com", PASSWORD));
+    assert_eq!(old.await.status(), 401);
+    let new = app.call::<Login>(credentials("ann@example.com", NEXT_PASSWORD));
+    assert_eq!(new.await.status(), 200);
+}
+
+#[tokio::test]
+async fn a_password_changes_only_with_the_current_one_and_8_to_128_characters() {
+    let app = start().await;
+    let pair = signed_in(&app).await;
+    let too_long = "x".repeat(129);
+
+    for (current, new) in [
+        ("a wrong password", NEXT_PASSWORD),
+        (PASSWORD, "short"),
+        (PASSWORD, too_long.as_str()),
+    ] {
+        assert_eq!(changes_password(&app, &pair, current, new).await, 400);
+    }
+
+    assert!(renews(&app, &pair).await);
+    let old = app.call::<Login>(credentials("ann@example.com", PASSWORD));
+    assert_eq!(old.await.status(), 200);
+    // 5 in a minute from one address.
+    for _ in 0..2 {
+        let status = changes_password(&app, &pair, "a wrong password", NEXT_PASSWORD).await;
+        assert_eq!(status, 400);
+    }
+    let status = changes_password(&app, &pair, PASSWORD, NEXT_PASSWORD).await;
+    assert_eq!(status, 429);
+}
+
+#[tokio::test]
+async fn a_disabled_account_neither_signs_in_nor_refreshes() {
+    let app = start().await;
+    let pair = signed_in(&app).await;
+    let users = Users::from_services(app.services()).unwrap();
+    let ann = users.find_by_email("ann@example.com").await.unwrap();
+
+    users.disable(&ann.expect("an account")).await.unwrap();
+
+    assert!(!renews(&app, &pair).await);
+    let res = app
+        .call::<Login>(credentials("ann@example.com", PASSWORD))
+        .await;
+    assert_eq!(res.status(), 401);
+    // Nor does an access token that has not expired: `.users::<..>()` in `app()` sees to it.
+    let res = app
+        .request(Method::GET, "/auth/me")
+        .header("authorization", format!("Bearer {}", pair.access_token))
+        .send()
+        .await;
+    assert_eq!(res.status(), 401);
+}
+
+#[tokio::test]
+async fn an_account_that_is_gone_is_not_signed_in() {
+    let app = start().await;
+    let pair = signed_in(&app).await;
+    let db = app.services().get::<Db>().unwrap();
+    user::Entity::delete_many().exec(&db).await.unwrap();
+
+    let res = app.call::<RefreshToken>(renewal(&pair)).await;
+    assert_eq!(res.status(), 401);
+    let res = app
+        .as_user(Principal::new(&pair.user_id))
+        .call::<Me>(())
+        .await;
+    assert_eq!(res.status(), 401);
+}
+
+#[tokio::test]
+async fn the_open_endpoints_are_throttled() {
+    let app = start().await;
+    let guess = || TokenRequest {
+        user_id: "1".to_owned(),
+        refresh_token: "0".repeat(64),
+    };
+
+    // In a minute from one address: 5 registrations, 10 sign-ins, 60 refreshes and sign-outs.
+    for round in 0..60 {
+        let res = app.call::<RefreshToken>(guess()).await;
+        assert_eq!(res.status(), 400);
+        let res = app.call::<Logout>(guess()).await;
+        assert_eq!(res.status(), 204);
+        if round < 5 {
+            let res = app.call::<Register>(registration("no", PASSWORD)).await;
+            assert_eq!(res.status(), 400);
+        }
+        if round < 10 {
+            let res = app.call::<Login>(credentials("eve@example.com", "")).await;
+            assert_eq!(res.status(), 400);
+        }
+    }
+
+    let res = app
+        .call::<Register>(registration("ann@example.com", PASSWORD))
+        .await;
+    assert_eq!(res.status(), 429);
+    let res = app
+        .call::<Login>(credentials("ann@example.com", PASSWORD))
+        .await;
+    assert_eq!(res.status(), 429);
+    assert_eq!(app.call::<RefreshToken>(guess()).await.status(), 429);
+    assert_eq!(app.call::<Logout>(guess()).await.status(), 429);
+}
+
+#[tokio::test]
+async fn no_answer_holds_a_password_or_its_hash_and_the_role_is_not_chosen() {
+    let app = start().await;
+
+    let registered = app
+        .from_address([192, 0, 2, 1].into())
+        .request(Method::POST, "/auth/register")
+        .json(&json!({ "email": "ann@example.com", "password": PASSWORD, "role": "admin" }))
+        .send()
+        .await;
+    assert_eq!(registered.status(), 201);
+    let login = app
+        .call::<Login>(credentials("ann@example.com", PASSWORD))
+        .await;
+    let pair = login.body();
+    let refreshed = app.call::<RefreshToken>(renewal(&pair)).await;
+    let renewed = refreshed.body();
+    let access = format!("Bearer {}", renewed.access_token);
+    let me = app
+        .request(Method::GET, "/auth/me")
+        .header("authorization", &access)
+        .send()
+        .await;
+    assert_eq!(me.json()["role"], "user");
+    let logout = app.call::<Logout>(renewal(&renewed)).await;
+
+    let db = app.services().get::<Db>().unwrap();
+    let stored = user::Entity::find().one(&db).await.unwrap().unwrap();
+    assert_eq!(stored.role, "user");
+    let hash = stored.password_hash.clone().unwrap();
+    assert!(hash.as_str().starts_with("$argon2id$"));
+    assert!(!format!("{stored:?}").contains(hash.as_str()));
+    for text in [
+        registered.text(),
+        login.text(),
+        refreshed.text(),
+        me.text(),
+        logout.text(),
+    ] {
+        assert!(!text.contains(PASSWORD), "{text}");
+        assert!(!text.contains("argon2"), "{text}");
+    }
+}

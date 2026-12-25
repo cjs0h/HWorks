@@ -1,0 +1,35 @@
+error: a rule on a field that serde skips never runs, as the client cannot send it: remove one of the two
+ --> tests/ui/rules_that_never_run.rs:7:5
+  |
+7 |     #[validate(range(min = 1))]
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: a rule on a field that serde skips never runs, as the client cannot send it: remove one of the two
+  --> tests/ui/rules_that_never_run.rs:14:5
+   |
+14 |     #[validate(email)]
+   |     ^^^^^^^^^^^^^^^^^^
+
+error: a type read `from` or `try_from` another takes no #[validate] rules: check the value in the conversion
+  --> tests/ui/rules_that_never_run.rs:21:5
+   |
+21 |     #[validate(range(max = 1))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: a type read `from` or `try_from` another takes no #[validate] rules: check the value in the conversion
+  --> tests/ui/rules_that_never_run.rs:29:5
+   |
+29 |     #[validate(range(max = 1))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: a rule here never runs, as `serde(remote = ..)` makes the other crate's type: put the rule on the field that uses it
+  --> tests/ui/rules_that_never_run.rs:50:5
+   |
+50 |     #[validate(range(max = 60))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: a rule on a field that serde skips never runs, as the client cannot send it: remove one of the two
+  --> tests/ui/rules_that_never_run.rs:65:5
+   |
+65 |     #[validate(email)]
+   |     ^^^^^^^^^^^^^^^^^^

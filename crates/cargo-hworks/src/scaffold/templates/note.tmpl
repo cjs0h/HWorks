@@ -1,0 +1,13 @@
+use hworks::sea_orm;
+use hworks::sea_orm::entity::prelude::*;
+
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(table_name = "note")]
+pub struct Model {
+    #[sea_orm(primary_key)]
+    pub id: i32,
+    pub text: String,
+}
+
+impl ActiveModelBehavior for ActiveModel {}

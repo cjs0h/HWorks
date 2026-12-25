@@ -1,0 +1,27 @@
+[package]
+name = "cargo-hworks"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+description = "The cargo hworks command"
+license = "MIT"
+publish = false
+
+[dependencies]
+heck = "0.5"
+clap = { version = "4.6", features = ["derive"] }
+serde_json = "1.0"
+matchit.workspace = true
+proc-macro2 = { workspace = true, features = ["span-locations"] }
+quote.workspace = true
+syn.workspace = true
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+
+[dev-dependencies]
+hworks = { workspace = true, features = ["chrono", "uuid", "rust_decimal"] }
+futures-util.workspace = true
+sea-orm = { workspace = true, features = ["sqlx-sqlite", "sqlx-postgres", "sqlx-mysql"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true

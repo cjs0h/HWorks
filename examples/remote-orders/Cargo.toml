@@ -1,0 +1,31 @@
+# The two services together: what they do to each other is tested here.
+[package]
+name = "example-remote-orders"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+example-orders = { path = "orders" }
+example-shop = { path = "shop" }
+hworks = { workspace = true, features = ["sqlite", "remote"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+example-orders-contracts = { path = "contracts" }
+# The tests also run the two services on PostgreSQL.
+hworks = { workspace = true, features = ["postgres"] }
+reqwest.workspace = true
+tokio = { version = "1", features = ["time"] }
+
+# The two `main.rs` again, so that the tests here can start the services as processes.
+[[bin]]
+name = "shop-process"
+path = "shop/src/main.rs"
+test = false
+
+[[bin]]
+name = "orders-process"
+path = "orders/src/main.rs"
+test = false

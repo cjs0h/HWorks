@@ -1,0 +1,305 @@
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use sea_orm::sea_query::{Expr, ExprTrait, Query};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    QuerySelect, RuntimeErr, Select,
+};
+
+use super::store::{BATCH, IN_FLIGHT, PER_USER, TokenHash, TokenStore, full, millis};
+use crate::database::Db;
+use crate::database::clock::now_millis;
+use crate::errors::ApiError;
+
+pub(super) mod entity {
+    use sea_orm::entity::prelude::*;
+
+    // The key is a number of its own: with the hash as the key, `replace` would move the row,
+    // and a `revoke` running beside it can miss it on MySQL.
+    //
+    // The user id is kept as bytes, so that every server compares it exactly: MySQL's text
+    // comparison takes "Ann", "ann" and "Änn" for one user.
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "hworks_refresh_tokens")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i64,
+        #[sea_orm(unique, column_type = "VarBinary(StringLen::N(32))")]
+        pub hash: Vec<u8>,
+        #[sea_orm(indexed, column_type = "VarBinary(StringLen::N(255))")]
+        pub user_id: Vec<u8>,
+        #[sea_orm(indexed)]
+        pub expires_at: i64,
+        pub redeeming_since: Option<i64>,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+use entity::{Column, Entity};
+
+const ATTEMPTS: usize = 10;
+
+// MySQL, MariaDB and PostgreSQL break a deadlock by undoing one of the statements, which then
+// has to be run again. `replace` and `revoke` can deadlock: one locks the hash index first,
+// the other the row.
+async fn retried<T, F>(mut statement: impl FnMut() -> F) -> Result<T, DbErr>
+where
+    F: Future<Output = Result<T, DbErr>>,
+{
+    for _ in 1..ATTEMPTS {
+        match statement().await {
+            Err(error) if deadlocked(&error) => {}
+            done => return done,
+        }
+    }
+    statement().await
+}
+
+fn deadlocked(error: &DbErr) -> bool {
+    let (DbErr::Exec(RuntimeErr::SqlxError(cause)) | DbErr::Query(RuntimeErr::SqlxError(cause))) =
+        error
+    else {
+        return false;
+    };
+    cause
+        .as_database_error()
+        .and_then(|error| error.code())
+        .is_some_and(|code| code == "40001" || code == "40P01")
+}
+
+pub(super) struct DatabaseStore(pub(super) Db);
+
+// A record to drop: its hash, and whether it was redeeming when read.
+pub(super) type Victim = (Vec<u8>, bool);
+
+impl DatabaseStore {
+    // The server's time as the statement runs.
+    fn now(&self) -> Expr {
+        now_millis(self.0.get_database_backend())
+    }
+
+    // How many of the user's records are refreshes in flight.
+    async fn flying(&self, user_id: &str) -> Result<u64, ApiError> {
+        Ok(Entity::find()
+            .filter(Column::UserId.eq(user_id.as_bytes()))
+            .filter(Expr::col(Column::RedeemingSince).gte(self.now().sub(IN_FLIGHT)))
+            .count(&self.0)
+            .await?)
+    }
+
+    // The user id of the first record found.
+    async fn user_of(&self, records: Select<Entity>) -> Result<Option<String>, ApiError> {
+        let stored: Option<Vec<u8>> = records
+            .select_only()
+            .column(Column::UserId)
+            .into_tuple()
+            .one(&self.0)
+            .await?;
+        stored
+            .map(|id| String::from_utf8(id).map_err(ApiError::internal))
+            .transpose()
+    }
+
+    // What the cap drops among the user's records other than `saved`, in the order
+    // `TokenStore::save` gives.
+    pub(super) async fn victims(
+        &self,
+        user_id: &str,
+        saved: TokenHash,
+    ) -> Result<Vec<Victim>, ApiError> {
+        let not_in_flight = Column::RedeemingSince
+            .is_null()
+            .or(Expr::col(Column::RedeemingSince).lt(self.now().sub(IN_FLIGHT)));
+        let rank = Expr::case(Expr::col(Column::ExpiresAt).lte(self.now()), 0)
+            .case(Column::RedeemingSince.is_not_null(), 1)
+            .finally(2);
+        // How many go comes from the same read as which: logins at the same moment then choose
+        // the same ones, not each the next ones along.
+        let evictable: Vec<(Vec<u8>, Option<i64>)> = Entity::find()
+            .select_only()
+            .columns([Column::Hash, Column::RedeemingSince])
+            .filter(Column::UserId.eq(user_id.as_bytes()))
+            .filter(Column::Hash.ne(saved.as_slice()))
+            .filter(not_in_flight)
+            .order_by_asc(Expr::Case(Box::new(rank)))
+            .order_by_asc(Column::ExpiresAt)
+            .order_by_asc(Column::Id)
+            .into_tuple()
+            .all(&self.0)
+            .await?;
+        let flying = self.flying(user_id).await?;
+        let over = (evictable.len() + 1).saturating_sub(PER_USER.saturating_sub(flying as usize));
+        Ok(evictable
+            .into_iter()
+            .take(over)
+            .map(|(hash, since)| (hash, since.is_some()))
+            .collect())
+    }
+
+    // Leaves a record that has been renewed or begun since it was read: its hash or its state
+    // is no longer what it was.
+    pub(super) async fn evict(&self, victims: Vec<Victim>) -> Result<(), ApiError> {
+        for (redeeming, state) in [
+            (false, Column::RedeemingSince.is_null()),
+            (true, Column::RedeemingSince.is_not_null()),
+        ] {
+            let hashes: Vec<&Vec<u8>> = victims
+                .iter()
+                .filter(|victim| victim.1 == redeeming)
+                .map(|victim| &victim.0)
+                .collect();
+            // A statement takes only so many parameters.
+            for batch in hashes.chunks(BATCH) {
+                retried(|| {
+                    Entity::delete_many()
+                        .filter(Column::Hash.is_in(batch.iter().map(|hash| hash.to_vec())))
+                        .filter(state.clone())
+                        .exec(&self.0)
+                })
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    // At most `BATCH` of them.
+    pub(super) async fn expired(&self) -> Result<Vec<i64>, ApiError> {
+        Ok(Entity::find()
+            .select_only()
+            .column(Column::Id)
+            .filter(Expr::col(Column::ExpiresAt).lte(self.now()))
+            .limit(BATCH as u64)
+            .into_tuple()
+            .all(&self.0)
+            .await?)
+    }
+
+    pub(super) async fn remove_expired(&self, ids: &[i64]) -> Result<(), ApiError> {
+        retried(|| {
+            Entity::delete_many()
+                .filter(Column::Id.is_in(ids.iter().copied()))
+                // Not one renewed since it was read.
+                .filter(Expr::col(Column::ExpiresAt).lte(self.now()))
+                .exec(&self.0)
+        })
+        .await?;
+        Ok(())
+    }
+}
+
+impl TokenStore for DatabaseStore {
+    fn save<'a>(
+        &'a self,
+        hash: TokenHash,
+        user_id: &'a str,
+        lifetime: Duration,
+    ) -> BoxFuture<'a, Result<(), ApiError>> {
+        Box::pin(async move {
+            if self.flying(user_id).await? >= PER_USER as u64 {
+                return Err(full());
+            }
+            let insert = Query::insert()
+                .into_table(Entity)
+                .columns([Column::Hash, Column::UserId, Column::ExpiresAt])
+                .values_panic([
+                    Expr::value(hash.to_vec()),
+                    Expr::value(user_id.as_bytes().to_vec()),
+                    self.now().add(millis(lifetime)),
+                ])
+                .to_owned();
+            retried(|| self.0.execute(&insert)).await?;
+            let victims = self.victims(user_id, hash).await?;
+            self.evict(victims).await
+        })
+    }
+
+    fn begin<'a>(
+        &'a self,
+        hash: TokenHash,
+        user_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, ApiError>> {
+        Box::pin(async move {
+            let marked = retried(|| {
+                Entity::update_many()
+                    .col_expr(Column::RedeemingSince, self.now())
+                    .filter(Column::Hash.eq(hash.as_slice()))
+                    .filter(Column::UserId.eq(user_id.as_bytes()))
+                    .filter(Column::RedeemingSince.is_null())
+                    .filter(Expr::col(Column::ExpiresAt).gt(self.now()))
+                    .exec(&self.0)
+            })
+            .await?;
+            if marked.rows_affected != 1 {
+                return Ok(None);
+            }
+            // MySQL cannot return the row from the update. Gone by now means revoked.
+            self.user_of(Entity::find().filter(Column::Hash.eq(hash.as_slice())))
+                .await
+        })
+    }
+
+    fn find<'a>(
+        &'a self,
+        hash: TokenHash,
+        user_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, ApiError>> {
+        Box::pin(async move {
+            let live = Entity::find()
+                .filter(Column::Hash.eq(hash.as_slice()))
+                .filter(Column::UserId.eq(user_id.as_bytes()))
+                .filter(Expr::col(Column::ExpiresAt).gt(self.now()));
+            self.user_of(live).await
+        })
+    }
+
+    fn replace<'a>(
+        &'a self,
+        old: TokenHash,
+        new: TokenHash,
+        lifetime: Duration,
+    ) -> BoxFuture<'a, Result<bool, ApiError>> {
+        Box::pin(async move {
+            let replaced = retried(|| {
+                Entity::update_many()
+                    .col_expr(Column::Hash, Expr::value(new.to_vec()))
+                    .col_expr(Column::ExpiresAt, self.now().add(millis(lifetime)))
+                    .col_expr(Column::RedeemingSince, Expr::value(None::<i64>))
+                    .filter(Column::Hash.eq(old.as_slice()))
+                    .filter(Column::RedeemingSince.is_not_null())
+                    .exec(&self.0)
+            })
+            .await?;
+            Ok(replaced.rows_affected == 1)
+        })
+    }
+
+    fn revoke<'a>(&'a self, user_id: &'a str) -> BoxFuture<'a, Result<(), ApiError>> {
+        Box::pin(async move {
+            retried(|| {
+                Entity::delete_many()
+                    .filter(Column::UserId.eq(user_id.as_bytes()))
+                    .exec(&self.0)
+            })
+            .await?;
+            Ok(())
+        })
+    }
+
+    // A batch for each statement, so that no lock is held for long.
+    fn sweep(&self) -> BoxFuture<'_, Result<(), ApiError>> {
+        Box::pin(async move {
+            loop {
+                let expired = self.expired().await?;
+                if !expired.is_empty() {
+                    self.remove_expired(&expired).await?;
+                }
+                if expired.len() < BATCH {
+                    return Ok(());
+                }
+            }
+        })
+    }
+}

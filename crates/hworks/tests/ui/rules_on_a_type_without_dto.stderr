@@ -1,0 +1,155 @@
+error[E0277]: HWorks cannot validate `Custom`, which is inside a request or a dto
+  --> tests/ui/rules_on_a_type_without_dto.rs:43:17
+   |
+11 | macro_rules! forgotten {
+...
+43 |     pub custom: Custom,
+   |                 ^^^^^^ HWorks cannot validate `Custom`
+   |
+help: the trait `Validate` is not implemented for `Custom`
+  --> tests/ui/rules_on_a_type_without_dto.rs:16:9
+   |
+16 |           pub struct $name { $($body)* }
+   |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+20 | / forgotten!(Custom {
+21 | |     #[validate(custom(function = known))]
+22 | |     pub code: String,
+23 | | });
+   | |__- in this macro invocation
+   = note: if `Custom` is your type, add #[dto] to it
+   = note: for a type from `chrono`, `uuid`, `rust_decimal`, `bigdecimal` or `time`, turn on the HWorks feature of that name
+   = note: for your own type that checks itself as it is read, write `impl hworks::Validate for Custom {}`; otherwise put #[validate(skip)] on the field. With either of these, nothing inside `Custom` is validated
+   = help: the following other types implement trait `Validate`:
+             &T
+             (A,)
+             (A, B)
+             (A, B, C)
+             (A, B, C, D)
+             (A, B, C, D, E)
+             (A, B, C, D, E, F)
+             (A, B, C, D, E, F, G)
+           and $N others
+note: required by a bound in `hworks::__private::checked`
+  --> src/validation/mod.rs
+   |
+   | pub fn checked<T: Validate>(value: &T) -> &dyn Descend {
+   |                   ^^^^^^^^ required by this bound in `checked`
+
+error[E0277]: HWorks cannot validate `Required`, which is inside a request or a dto
+  --> tests/ui/rules_on_a_type_without_dto.rs:44:19
+   |
+11 | macro_rules! forgotten {
+...
+44 |     pub required: Option<Required>,
+   |                   ^^^^^^^^^^^^^^^^ HWorks cannot validate `Required`
+   |
+help: the trait `Validate` is not implemented for `Required`
+  --> tests/ui/rules_on_a_type_without_dto.rs:16:9
+   |
+16 |           pub struct $name { $($body)* }
+   |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+25 | / forgotten!(Required {
+26 | |     #[validate(required)]
+27 | |     pub code: Option<String>,
+28 | | });
+   | |__- in this macro invocation
+   = note: if `Required` is your type, add #[dto] to it
+   = note: for a type from `chrono`, `uuid`, `rust_decimal`, `bigdecimal` or `time`, turn on the HWorks feature of that name
+   = note: for your own type that checks itself as it is read, write `impl hworks::Validate for Required {}`; otherwise put #[validate(skip)] on the field. With either of these, nothing inside `Required` is validated
+   = help: the following other types implement trait `Validate`:
+             &T
+             (A,)
+             (A, B)
+             (A, B, C)
+             (A, B, C, D)
+             (A, B, C, D, E)
+             (A, B, C, D, E, F)
+             (A, B, C, D, E, F, G)
+           and $N others
+   = note: required for `std::option::Option<Required>` to implement `Validate`
+note: required by a bound in `hworks::__private::checked`
+  --> src/validation/mod.rs
+   |
+   | pub fn checked<T: Validate>(value: &T) -> &dyn Descend {
+   |                   ^^^^^^^^ required by this bound in `checked`
+
+error[E0277]: HWorks cannot validate `MustMatch`, which is inside a request or a dto
+  --> tests/ui/rules_on_a_type_without_dto.rs:45:20
+   |
+11 | macro_rules! forgotten {
+...
+45 |     pub passwords: Vec<MustMatch>,
+   |                    ^^^^^^^^^^^^^^ HWorks cannot validate `MustMatch`
+   |
+help: the trait `Validate` is not implemented for `MustMatch`
+  --> tests/ui/rules_on_a_type_without_dto.rs:16:9
+   |
+16 |           pub struct $name { $($body)* }
+   |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+30 | / forgotten!(MustMatch {
+31 | |     pub password: String,
+32 | |     #[validate(must_match(other = password))]
+33 | |     pub again: String,
+34 | | });
+   | |__- in this macro invocation
+   = note: if `MustMatch` is your type, add #[dto] to it
+   = note: for a type from `chrono`, `uuid`, `rust_decimal`, `bigdecimal` or `time`, turn on the HWorks feature of that name
+   = note: for your own type that checks itself as it is read, write `impl hworks::Validate for MustMatch {}`; otherwise put #[validate(skip)] on the field. With either of these, nothing inside `MustMatch` is validated
+   = help: the following other types implement trait `Validate`:
+             &T
+             (A,)
+             (A, B)
+             (A, B, C)
+             (A, B, C, D)
+             (A, B, C, D, E)
+             (A, B, C, D, E, F)
+             (A, B, C, D, E, F, G)
+           and $N others
+   = note: required for `Vec<MustMatch>` to implement `Validate`
+note: required by a bound in `hworks::__private::checked`
+  --> src/validation/mod.rs
+   |
+   | pub fn checked<T: Validate>(value: &T) -> &dyn Descend {
+   |                   ^^^^^^^^ required by this bound in `checked`
+
+error[E0277]: HWorks cannot validate `Card`, which is inside a request or a dto
+  --> tests/ui/rules_on_a_type_without_dto.rs:46:16
+   |
+11 | macro_rules! forgotten {
+...
+46 |     pub cards: Box<Card>,
+   |                ^^^^^^^^^ HWorks cannot validate `Card`
+   |
+help: the trait `Validate` is not implemented for `Card`
+  --> tests/ui/rules_on_a_type_without_dto.rs:16:9
+   |
+16 |           pub struct $name { $($body)* }
+   |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+36 | / forgotten!(Card {
+37 | |     #[validate(credit_card)]
+38 | |     pub number: String,
+39 | | });
+   | |__- in this macro invocation
+   = note: if `Card` is your type, add #[dto] to it
+   = note: for a type from `chrono`, `uuid`, `rust_decimal`, `bigdecimal` or `time`, turn on the HWorks feature of that name
+   = note: for your own type that checks itself as it is read, write `impl hworks::Validate for Card {}`; otherwise put #[validate(skip)] on the field. With either of these, nothing inside `Card` is validated
+   = help: the following other types implement trait `Validate`:
+             &T
+             (A,)
+             (A, B)
+             (A, B, C)
+             (A, B, C, D)
+             (A, B, C, D, E)
+             (A, B, C, D, E, F)
+             (A, B, C, D, E, F, G)
+           and $N others
+   = note: required for `Box<Card>` to implement `Validate`
+note: required by a bound in `hworks::__private::checked`
+  --> src/validation/mod.rs
+   |
+   | pub fn checked<T: Validate>(value: &T) -> &dyn Descend {
+   |                   ^^^^^^^^ required by this bound in `checked`
