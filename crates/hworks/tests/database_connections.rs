@@ -402,15 +402,19 @@ async fn self_db_inside_a_transaction_in_memory_says_why_it_waited() {
 async fn a_sqlite_file_has_a_write_ahead_log_and_a_pool() {
     databases::run(Engine::Sqlite, |url| async move {
         let db = database_of(&serve(app(&url)).await.unwrap());
+        let one = db.begin().await.unwrap();
+        let read = "SELECT name FROM sqlite_master";
+        one.execute_unprepared(read).await.unwrap();
         for (pragma, value) in [("journal_mode", "wal"), ("busy_timeout", "5000")] {
             let statement = Statement::from_string(DbBackend::Sqlite, format!("PRAGMA {pragma}"));
-            let row = db.query_one_raw(statement).await.unwrap().unwrap();
+            let row = one.query_one_raw(statement).await.unwrap().unwrap();
             let found = row
                 .try_get_by_index::<String>(0)
                 .or_else(|_| row.try_get_by_index::<i64>(0).map(|n| n.to_string()))
                 .unwrap();
             assert_eq!(found, value, "{pragma}");
         }
+        one.commit().await.unwrap();
         let options = db.get_sqlite_connection_pool().options();
         assert_eq!(options.get_max_connections(), 10);
         assert_eq!(options.get_acquire_timeout(), Duration::from_secs(5));
