@@ -1,10 +1,13 @@
 [package]
 name = "hworks-macros"
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+description = "The attributes of the hworks web framework; use them through the hworks crate"
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+include = ["/src", "/LICENSE"]
 
 [lib]
 proc-macro = true

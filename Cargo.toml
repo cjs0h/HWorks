@@ -15,10 +15,13 @@ edition = "2024"
 rust-version = "1.98"
 publish = false
 license = "MIT"
+repository = "https://github.com/cjs0h/HWorks"
+homepage = "https://hworks.dev/"
 
 [workspace.dependencies]
-hworks = { path = "crates/hworks" }
-hworks-macros = { path = "crates/hworks-macros" }
+hworks = { path = "crates/hworks", version = "0.1.0" }
+# Exactly this one: what the macros write calls private parts of hworks.
+hworks-macros = { path = "crates/hworks-macros", version = "=0.1.0" }
 
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "getrandom", "password-hash"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }

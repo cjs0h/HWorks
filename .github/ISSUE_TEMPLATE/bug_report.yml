@@ -24,10 +24,10 @@ body:
     validations:
       required: true
   - type: input
-    id: commit
+    id: version
     attributes:
-      label: Commit of HWorks
-      description: The output of `git rev-parse HEAD` in your clone, or the revision in your `Cargo.lock`.
+      label: Version of HWorks
+      description: The version of `hworks` in your `Cargo.lock`, and the output of `cargo hworks --version` if it is about the command. A commit, if you use a clone.
     validations:
       required: true
   - type: input

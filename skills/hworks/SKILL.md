@@ -26,7 +26,7 @@ Start each file with `use hworks::prelude::*;`, which brings the framework types
 
 ## Commands
 
-Generate first, then edit. Run `cargo hworks` in the folder that has `Cargo.toml`. If the command is missing, run `cargo install --path crates/cargo-hworks` in a clone of the HWorks repository; it is not on crates.io.
+Generate first, then edit. Run `cargo hworks` in the folder that has `Cargo.toml`. If the command is missing, run `cargo install cargo-hworks`.
 
 | Command | Writes |
 |---|---|

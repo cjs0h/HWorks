@@ -8,7 +8,7 @@ Open the **Security** tab of this repository and choose **Report a vulnerability
 
 Include:
 
-- the commit of HWorks you used, and the features and database you turned on,
+- the version or commit of HWorks you used, and the features and database you turned on,
 - a minimal request or program that shows the problem,
 - the effect, and what an attacker needs for it: no account, an ordinary account, a certain setting.
 
@@ -25,7 +25,7 @@ Please keep the details private until the fix is published.
 
 ## Supported versions
 
-HWorks is at version 0.1.0 and has no releases yet. Fixes go to the `master` branch only. To get one, update your clone, or the git revision your project depends on.
+Before 1.0, only the latest version of each crate on crates.io gets fixes. To get one, run `cargo update` in your project, and `cargo install cargo-hworks` for the command. If the fix is in a new minor version, change the version in your `Cargo.toml` too.
 
 Code that `cargo hworks` has already written into your project is yours, and updating HWorks does not change it. When a fix concerns generated code, the advisory says what to change by hand.
 

@@ -236,12 +236,16 @@ fn left_over(folder: &Path, prefix: &str, changes: &mut Changes) -> Result<bool,
 }
 
 // The dependency as the manifest writes it, and the line that says which one it is.
+// The release of hworks that a new project asks the registry for. This command has a version of its
+// own.
+const HWORKS_VERSION: &str = "0.1.0";
+
 fn hworks_source(given: Option<&Path>, beside: &Path) -> Result<(String, String), String> {
     let folder = match given {
         Some(folder) => folder,
         None if beside.join("Cargo.toml").is_file() => beside,
         None => {
-            let version = env!("CARGO_PKG_VERSION");
+            let version = HWORKS_VERSION;
             return Ok((
                 format!("version = \"{version}\""),
                 format!("using hworks {version} from the registry"),
@@ -280,9 +284,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn without_the_crate_beside_it_the_version_of_this_tool_is_used() {
+    fn without_the_crate_beside_it_the_released_version_is_used() {
         let nowhere = Path::new(env!("CARGO_MANIFEST_DIR")).join("no-such-crate");
-        let version = env!("CARGO_PKG_VERSION");
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../hworks/Cargo.toml");
+        let manifest: toml::Table = std::fs::read_to_string(manifest).unwrap().parse().unwrap();
+        let version = manifest["package"]["version"].as_str().unwrap();
 
         let (dependency, used) = hworks_source(None, &nowhere).unwrap();
 

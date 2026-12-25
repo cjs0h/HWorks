@@ -1,11 +1,17 @@
 [package]
 name = "cargo-hworks"
 version = "0.1.0"
-edition = "2024"
-rust-version = "1.98"
-description = "The cargo hworks command"
-license = "MIT"
-publish = false
+edition.workspace = true
+rust-version.workspace = true
+description = "The cargo hworks command: creates projects for the hworks web framework and writes their code"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://hworks.dev/docs/cli/"
+readme = "../../docs/cli.md"
+keywords = ["cargo", "hworks", "generator", "scaffold", "cli"]
+categories = ["development-tools::cargo-plugins", "web-programming"]
+include = ["/src", "/LICENSE"]
 
 [dependencies]
 heck = "0.5"

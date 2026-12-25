@@ -4,7 +4,7 @@ HWorks is a web framework for Rust, built on axum and tokio. Every endpoint is o
 
 **Website and documentation: [hworks.dev](https://hworks.dev/)**. New here? [Get started](https://hworks.dev/docs/get-started/), or follow the [tutorial](https://hworks.dev/docs/tutorial/).
 
-Status: version 0.1.0, not yet on crates.io, so a project depends on it by path or by git. Requires Rust 1.98 or newer.
+Status: version 0.1, on [crates.io](https://crates.io/crates/hworks). Before 1.0, a new minor version can change the API. Requires Rust 1.98 or newer.
 
 ## A first endpoint
 
@@ -81,11 +81,11 @@ async fn main() -> Result<(), hworks::StartupError> {
 }
 ```
 
-The dependencies, with the path to your clone of HWorks:
+The dependencies:
 
 ```toml
 [dependencies]
-hworks = { path = "../hworks/crates/hworks" }
+hworks = "0.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -97,13 +97,13 @@ There is no route table to add the endpoint to, no extractors, no OpenAPI entry 
 
 ## Getting started
 
-Install the `cargo hworks` command from a clone of this repository:
+Install the `cargo hworks` command:
 
 ```sh
-cargo install --path crates/cargo-hworks
+cargo install cargo-hworks
 ```
 
-Then, in a folder outside the clone, create a project, test it and run it:
+Then create a project, test it and run it:
 
 ```sh
 cargo hworks new shelf
@@ -112,7 +112,7 @@ cargo test
 cargo run
 ```
 
-`new` writes a project that uses SQLite (`--db postgres` or `--db mysql` for another database), with one entity, one open endpoint (`GET /notes`) and its test. Its `Cargo.toml` depends on the framework by the absolute path of your clone, so keep the clone, or edit that line if you move it. `cargo run` serves on `127.0.0.1:3000` and creates `app.db` in the project folder:
+`new` writes a project that uses SQLite (`--db postgres` or `--db mysql` for another database), with one entity, one open endpoint (`GET /notes`) and its test. `cargo run` serves on `127.0.0.1:3000` and creates `app.db` in the project folder:
 
 ```sh
 curl http://127.0.0.1:3000/notes

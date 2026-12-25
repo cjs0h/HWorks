@@ -1,10 +1,20 @@
 [package]
 name = "hworks"
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+description = "A web framework on axum and tokio where every endpoint is one type with its own request and response"
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://hworks.dev/docs/introduction/"
+readme = "../../README.md"
+keywords = ["web", "framework", "api", "openapi", "axum"]
+categories = ["web-programming::http-server", "asynchronous"]
+include = ["/src", "/LICENSE"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
 hworks-macros.workspace = true

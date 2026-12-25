@@ -33,15 +33,15 @@
 
 ## Installing and invoking
 
-You need Rust 1.98 or newer. HWorks is not on crates.io, so install the command from a clone:
+You need Rust 1.98 or newer. Install the command from crates.io:
 
 ```sh
-cargo install --path crates/cargo-hworks
+cargo install cargo-hworks
 ```
 
 Run it as `cargo hworks <command>`. `cargo hworks <command> --help` lists the arguments of each command, and `cargo hworks --version` prints the version.
 
-A new project depends on the `hworks` crate of your clone by path, so keep the clone where it is, or point the project somewhere else with `--hworks-path`.
+A new project depends on the `hworks` crate from crates.io. To work with a clone of HWorks instead, run `cargo install --path crates/cargo-hworks` in the clone. A new project then depends on the `hworks` crate of that clone by path, so keep the clone where it is, or name another folder with `--hworks-path`.
 
 ## Walkthrough
 
@@ -57,7 +57,7 @@ cargo test
 
 ```text
 created blog
-using hworks from "/path/to/clone/crates/hworks"
+using hworks 0.1.0 from the registry
 ```
 
 The project has an entity (`note`), an endpoint that lists notes, and a test for it. `cargo test` runs that one test.
@@ -394,7 +394,7 @@ cargo hworks new [OPTIONS] <NAME>
 |---|---|---|
 | `NAME` | | Folder and package name. |
 | `--db <DB>` | `sqlite` | `sqlite`, `postgres` or `mysql` (use `mysql` for MariaDB too). |
-| `--hworks-path <dir>` | the crate in your clone | Depend on the `hworks` crate in this folder. |
+| `--hworks-path <dir>` | the release on crates.io, or the crate in the clone the command was installed from | Depend on the `hworks` crate in this folder. |
 | `--auth` | off | Also do what [make auth](#make-auth) does. |
 
 Writes `Cargo.toml`, `.gitignore`, `src/main.rs`, `src/entities/{mod,note}.rs`, `src/features/mod.rs` and `src/features/notes/{mod,list}.rs`. It does not run `git init`.
@@ -958,11 +958,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Keep `app()` as it is: a function that returns the application, apart from `main`. The tests and the generators build on it.
 
-The framework is a path dependency until the crate is published:
+The framework comes from crates.io:
 
 ```toml
 [dependencies]
-hworks = { path = "/path/to/clone/crates/hworks", features = ["sqlite"] }
+hworks = { version = "0.1.0", features = ["sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
