@@ -238,7 +238,7 @@ fn left_over(folder: &Path, prefix: &str, changes: &mut Changes) -> Result<bool,
 // The dependency as the manifest writes it, and the line that says which one it is.
 // The release of hworks that a new project asks the registry for. This command has a version of its
 // own.
-const HWORKS_VERSION: &str = "0.1.0";
+const HWORKS_VERSION: &str = "0.1.1";
 
 fn hworks_source(given: Option<&Path>, beside: &Path) -> Result<(String, String), String> {
     let folder = match given {
