@@ -2,6 +2,8 @@
 
 HWorks is a web framework for Rust, built on axum and tokio. Every endpoint is one type with its own request and response (the REPR pattern: request, endpoint, response). It is inspired by [FastEndpoints](https://fast-endpoints.com/) for .NET. It includes validation, authentication, a database layer, job queues, OpenAPI and a test helper.
 
+**Website and documentation: [hworks.dev](https://hworks.dev/)**. New here? [Get started](https://hworks.dev/docs/get-started/), or follow the [tutorial](https://hworks.dev/docs/tutorial/).
+
 Status: version 0.1.0, not yet on crates.io, so a project depends on it by path or by git. Requires Rust 1.98 or newer.
 
 ## A first endpoint
