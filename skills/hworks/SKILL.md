@@ -293,7 +293,7 @@ A new project does not depend on `serde_json`, `tracing`, `chrono` or `uuid`: re
 
 `#[response]` marks an output struct, `#[dto]` a type used in both directions. `type Response` is one of them, a `Vec` of them, `Created<T>` (201; `Created::at(location, body)` adds `Location`), `Accepted<T>` (202), `NoContent` (204), `FileResponse`, `EventStream<T>` or `Raw` (an axum response).
 
-Errors are `ApiError`, sent as problem details: `bad_request(message)`, `invalid(field, message)`, `unauthorized()`, `forbidden()`, `not_found()`, `conflict(message)`, `internal(cause)`, `new(StatusCode, message)`. `?` turns any other error into a 500 whose cause is logged and not sent. Map an error type to a status once, with `.map_error(..)` in `app()`.
+Errors are `ApiError`, sent as problem details: `bad_request(message)`, `invalid(field, message)`, `unauthorized()`, `forbidden()`, `not_found()`, `conflict(message)`, `internal(cause)`, `new(StatusCode, message)`. `?` turns any other error into a 500 whose cause is logged and not sent, or a 503 when there was no database connection. Map an error type to a status once, with `.map_error(..)` in `app()`.
 
 ## Injected values
 
@@ -378,6 +378,7 @@ In tests give the secret to the app and call protected endpoints with `as_user`,
 | `users.delete(&user)` | 409 while other rows point to the account |
 
 - The calls from `change_password` down end the user's refresh tokens. With `.users::<..>()` a new role, `disable` and `delete` also count for the access tokens and sign-in cookies already issued. A new password, a new address and a sign-out do not end those: they stay valid until they expire. Go on with the row a call returns.
+- A refresh token works once: the client keeps the one from the latest answer. When a used one comes back, its sign-in ends, and the account's others stay. For ten seconds after its renewal the token used last is only refused, so two refreshes sent at once do not sign anyone out.
 - After `verify` always call `users.issue`, and for a refresh `users.refresh`. Never call `tokens.issue` or `tokens.redeem` for this. `issue` answers 401 when the password, role or address has changed, or the account was disabled, since the user was read, so no session of the old state is left. `refresh` checks that the account may still sign in and takes its role as it is now.
 - Addresses are stored trimmed and lower-case. Put `#[serde(deserialize_with = "hworks::trimmed_lowercase")]` on the field of a request.
 - For passwords of something that is not a user table, declare `passwords: Passwords`. `hash(password).await?` gives a `PasswordHash` (8 to 128 characters). `verify(password, hash.as_ref()).await?` gives a `bool`; pass `None` when there is no account, so that it takes as long.
@@ -505,7 +506,7 @@ Once the project uses migrations, `make entity`, `make resource` and `make auth`
 
 To add a field, edit the `Model` in `src/entities/<name>.rs`, then:
 
-- Schema sync (`.sync_schema(..)` in `app()`, the default): the next start adds missing tables, columns and keys. It changes and drops nothing. SQLite gets no foreign key on a table that exists.
+- Schema sync (`.sync_schema(..)` in `app()`, the default): the next start adds missing tables, columns and keys. It changes and drops nothing. Call it once for each module or crate that holds entities. SQLite gets no foreign key on a table that exists.
 - Migrations: `cargo hworks make migration add_stock_to_product`, read the file, `cargo hworks migrate`. A start does not sync while a migration is pending. The first run of `make migration` writes one `create_<table>` migration for each entity instead of the named one, so run it before changing an entity. Migrations only add tables and columns; for a rename, drop or type change use `--empty` and write it. `.migrate_on_start()` applies them at start. `TestApp` applies them too.
 
 A required column added to a table that has rows stops the start (`Cannot add a NOT NULL column with default value NULL`), and `make migration` refuses it. Make the field `Option<T>` or give it `#[sea_orm(default_value = 0)]`. An added reference has to be an `Option` without a default.

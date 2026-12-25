@@ -42,6 +42,8 @@ pub use state::RequestState;
 pub(crate) struct Runtime {
     pub(crate) services: Services,
     pub(crate) authenticators: Vec<Arc<dyn DynAuthenticator>>,
+    // What a 401 says in `WWW-Authenticate`.
+    pub(crate) challenges: Vec<HeaderValue>,
     pub(crate) accounts: Option<Arc<dyn Accounts>>,
     pub(crate) error_maps: ErrorMaps,
     pub(crate) pre_before: Vec<Arc<dyn ErasedGlobalPre>>,
@@ -108,12 +110,10 @@ pub(crate) async fn serve(state: Arc<EndpointState>, request: Request) -> Respon
 
     if reply.status() == StatusCode::UNAUTHORIZED && !reply.headers().contains_key(WWW_AUTHENTICATE)
     {
-        for authenticator in &state.runtime.authenticators {
-            if let Some(challenge) = authenticator.challenge() {
-                reply
-                    .headers_mut()
-                    .append(WWW_AUTHENTICATE, HeaderValue::from_static(challenge));
-            }
+        for challenge in &state.runtime.challenges {
+            reply
+                .headers_mut()
+                .append(WWW_AUTHENTICATE, challenge.clone());
         }
     }
     reply.into_response()

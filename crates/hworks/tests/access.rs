@@ -488,6 +488,53 @@ async fn sign_in_can_work_without_tokens() {
     assert_eq!(res.status(), 200);
 }
 
+struct Challenging(&'static str);
+
+impl Authenticator for Challenging {
+    fn scheme(&self) -> SignInScheme {
+        SignInScheme::Custom("shop-key".into())
+    }
+
+    fn applies(&self, _: &RequestHead) -> bool {
+        false
+    }
+
+    async fn authenticate(&self, _: &RequestHead) -> Result<Option<Principal>> {
+        Ok(None)
+    }
+
+    fn challenge(&self) -> Option<&'static str> {
+        Some(self.0)
+    }
+}
+
+#[tokio::test]
+async fn a_challenge_is_sent_with_a_401_and_checked_at_start() {
+    let app = |challenge| {
+        App::new()
+            .without_discovery()
+            .endpoint::<Me>()
+            .jwt(Jwt::hs256(SECRET))
+            .authenticator(Challenging(challenge))
+    };
+    let test = TestApp::new(app("Key realm=\"shop\"")).await;
+    let res = test.request(Method::GET, "/me").send().await;
+    assert_eq!(res.status(), 401);
+    let sent: Vec<_> = res.headers().get_all("www-authenticate").iter().collect();
+    assert_eq!(sent, ["Bearer", "Key realm=\"shop\""]);
+
+    for wrong in ["Key realm=\"caf\u{e9}\"", "Key\r\nset-cookie: a=b"] {
+        let error = app(wrong).into_router().await.err().unwrap();
+        assert_eq!(
+            error.problems(),
+            [format!(
+                "App::authenticator: the challenge {wrong:?} of `Custom(\"shop-key\")` cannot be \
+                 sent in a header: use printable ASCII characters only"
+            )]
+        );
+    }
+}
+
 #[tokio::test]
 async fn secrets_are_read_at_start_and_never_printed() {
     let plain = Jwt::hs256(SECRET);

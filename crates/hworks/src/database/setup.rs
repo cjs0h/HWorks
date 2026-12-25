@@ -18,7 +18,8 @@ const SCHEMA_TIMEOUT: Duration = Duration::from_secs(300);
 #[derive(Default)]
 pub(super) struct Settings {
     pub(super) source: Option<DatabaseSource>,
-    pub(super) sync: Option<String>,
+    // The patterns of every `sync_schema`.
+    pub(super) sync: Vec<String>,
     pub(super) migrations: Option<Migrations>,
     migrate_on_start: bool,
     pub(super) tables: Vec<OwnTable>,
@@ -62,9 +63,10 @@ impl App {
     }
 
     /// Creates the missing tables, columns and keys of the entities in these modules at start,
-    /// for example `"users_api::entities::*"`. Nothing is dropped.
+    /// for example `"users_api::entities::*"`. Nothing is dropped. Call it again for entities
+    /// elsewhere, such as in another crate; the order does not matter.
     pub fn sync_schema(mut self, entities: impl Into<String>) -> Self {
-        self.database_settings().sync = Some(entities.into());
+        self.database_settings().sync.push(entities.into());
         self
     }
 
@@ -130,7 +132,7 @@ async fn prepare(startup: Startup) -> Result<(), BoxError> {
         // Migrations run at start only when asked for, and always in a `TestApp`.
         if startup.is_testing() || settings.migrate_on_start {
             tables::bring_up_to_date(&db, model).await
-        } else if settings.sync.is_some() {
+        } else if !settings.sync.is_empty() {
             tables::sync_unless_pending(&db, model).await
         } else {
             tables::require(&db, model).await
@@ -154,7 +156,7 @@ fn check(model: &Model, problems: &mut Vec<String>) {
     };
     if settings.source.is_none() {
         for (set, name) in [
-            (settings.sync.is_some(), "App::sync_schema"),
+            (!settings.sync.is_empty(), "App::sync_schema"),
             (settings.migrations.is_some(), "App::migrations"),
             (settings.migrate_on_start, "App::migrate_on_start"),
         ] {
@@ -165,9 +167,7 @@ fn check(model: &Model, problems: &mut Vec<String>) {
             }
         }
     }
-    if let Some(entities) = &settings.sync
-        && !names_an_entity(entities)
-    {
+    for entities in settings.sync.iter().filter(|of| !names_an_entity(of)) {
         problems.push(format!(
             "App::sync_schema: no entity is in `{entities}`: give the entities' module from the \
              crate's name, such as \"my_app::entities::*\""

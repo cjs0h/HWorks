@@ -1,5 +1,8 @@
 # HWorks
 
+[![Build status](https://github.com/cjs0h/HWorks/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/cjs0h/HWorks/actions/workflows/ci.yml?query=branch%3Amaster)
+[![GitHub stars](https://img.shields.io/github/stars/cjs0h/HWorks)](https://github.com/cjs0h/HWorks)
+
 HWorks is a web framework for Rust, built on axum and tokio. Every endpoint is one type with its own request and response (the REPR pattern: request, endpoint, response). It is inspired by [FastEndpoints](https://fast-endpoints.com/) for .NET. It includes validation, authentication, a database layer, job queues, OpenAPI and a test helper.
 
 **Website and documentation: [hworks.dev](https://hworks.dev/)**. New here? [Get started](https://hworks.dev/docs/get-started/), or follow the [tutorial](https://hworks.dev/docs/tutorial/).
@@ -503,6 +506,7 @@ The `Cache` service also keeps values of your own, with `get`, `set`, `get_or_se
 - A JWT secret shorter than 32 bytes is refused. The sign-in cookie is encrypted, `HttpOnly`, `Secure` and `SameSite=Lax`.
 - `Users` stores passwords as argon2id hashes. `Users::verify` gives one answer for an unknown address, a wrong password and a disabled account, and checks a password in each case.
 - A change of password, role or address through `Users`, and disabling or deleting an account, ends the account's refresh tokens.
+- A refresh token works once. When a used one comes back, the sign-in it belongs to ends, and the account's others stay. For ten seconds after its renewal the token used last is only refused, because a client may send a refresh twice.
 - With `App::users`, which `make auth` sets up, the caller's account is read for every request with a token or sign-in cookie. Disabling or deleting an account, or changing its role, counts from the next request on.
 - CORS is off until `App::cors` is called. It has to name an origin or call `allow_any_origin()`, and credentials cannot be allowed for any origin.
 - A stored response is given only to the caller it was made for, unless the endpoint says `shared()`. Callers who are not signed in share one. Sign-in, the access check, rate limits, validation and pre-processors run on a hit too.

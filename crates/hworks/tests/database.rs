@@ -262,6 +262,39 @@ async fn one_entity_is_created_written_and_read(url: String) {
 }
 on_every_database!(one_entity_is_created_written_and_read);
 
+async fn no_connection_is_a_503_unless_a_mapping_gives_another_answer(url: String) {
+    let handed_back = |error: DbErr| match error.sql_err() {
+        Some(SqlErr::UniqueConstraintViolation(_)) => ApiError::conflict("already registered"),
+        _ => ApiError::internal(error),
+    };
+    let answered = |status| {
+        move |error: DbErr| match error {
+            DbErr::ConnectionAcquire(_) | DbErr::Conn(_) => ApiError::new(status, "come back"),
+            error => ApiError::internal(error),
+        }
+    };
+    for (what, app, status) in [
+        ("no mapping", users(&url), 503),
+        ("handed back", users(&url).map_error(handed_back), 503),
+        (
+            "a 502",
+            users(&url).map_error(answered(StatusCode::BAD_GATEWAY)),
+            502,
+        ),
+        (
+            "a 500",
+            users(&url).map_error(answered(StatusCode::INTERNAL_SERVER_ERROR)),
+            500,
+        ),
+    ] {
+        let test = TestApp::new(app).await;
+        test.service::<Db>().close_by_ref().await.unwrap();
+        let answer = test.call::<FindUser>(by_email("ann@example.com")).await;
+        assert_eq!(answer.status(), status, "{what}: {}", answer.text());
+    }
+}
+on_every_database!(no_connection_is_a_503_unless_a_mapping_gives_another_answer);
+
 async fn add_ann(db: &impl ConnectionTrait) -> std::result::Result<(), DbErr> {
     user::ActiveModel {
         name: Set("Ann".to_owned()),

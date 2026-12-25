@@ -3,11 +3,13 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use sea_orm::sea_query::{Expr, ExprTrait, Query};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect, RuntimeErr, Select,
+    ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, RuntimeErr, Select,
 };
 
-use super::store::{BATCH, IN_FLIGHT, PER_USER, TokenHash, TokenStore, full, millis};
+use super::store::{
+    BATCH, GRACE, Hashes, IN_FLIGHT, PER_USER, TokenHash, TokenStore, full, millis,
+};
 use crate::database::Db;
 use crate::database::clock::now_millis;
 use crate::errors::ApiError;
@@ -33,6 +35,13 @@ pub(super) mod entity {
         #[sea_orm(indexed)]
         pub expires_at: i64,
         pub redeeming_since: Option<i64>,
+        // Empty in what 0.1.0 wrote, until the token is replaced.
+        #[sea_orm(indexed, column_type = "VarBinary(StringLen::N(32))")]
+        pub family: Option<Vec<u8>>,
+        // The token this one replaced, and when.
+        #[sea_orm(column_type = "VarBinary(StringLen::N(32))")]
+        pub previous: Option<Vec<u8>>,
+        pub replaced_at: Option<i64>,
     }
 
     impl ActiveModelBehavior for ActiveModel {}
@@ -193,7 +202,7 @@ impl DatabaseStore {
 impl TokenStore for DatabaseStore {
     fn save<'a>(
         &'a self,
-        hash: TokenHash,
+        new: Hashes,
         user_id: &'a str,
         lifetime: Duration,
     ) -> BoxFuture<'a, Result<(), ApiError>> {
@@ -203,15 +212,21 @@ impl TokenStore for DatabaseStore {
             }
             let insert = Query::insert()
                 .into_table(Entity)
-                .columns([Column::Hash, Column::UserId, Column::ExpiresAt])
+                .columns([
+                    Column::Hash,
+                    Column::Family,
+                    Column::UserId,
+                    Column::ExpiresAt,
+                ])
                 .values_panic([
-                    Expr::value(hash.to_vec()),
+                    Expr::value(new.token.to_vec()),
+                    Expr::value(new.family.to_vec()),
                     Expr::value(user_id.as_bytes().to_vec()),
                     self.now().add(millis(lifetime)),
                 ])
                 .to_owned();
             retried(|| self.0.execute(&insert)).await?;
-            let victims = self.victims(user_id, hash).await?;
+            let victims = self.victims(user_id, new.token).await?;
             self.evict(victims).await
         })
     }
@@ -258,13 +273,16 @@ impl TokenStore for DatabaseStore {
     fn replace<'a>(
         &'a self,
         old: TokenHash,
-        new: TokenHash,
+        new: Hashes,
         lifetime: Duration,
     ) -> BoxFuture<'a, Result<bool, ApiError>> {
         Box::pin(async move {
             let replaced = retried(|| {
                 Entity::update_many()
-                    .col_expr(Column::Hash, Expr::value(new.to_vec()))
+                    .col_expr(Column::Hash, Expr::value(new.token.to_vec()))
+                    .col_expr(Column::Family, Expr::value(new.family.to_vec()))
+                    .col_expr(Column::Previous, Expr::value(old.to_vec()))
+                    .col_expr(Column::ReplacedAt, self.now())
                     .col_expr(Column::ExpiresAt, self.now().add(millis(lifetime)))
                     .col_expr(Column::RedeemingSince, Expr::value(None::<i64>))
                     .filter(Column::Hash.eq(old.as_slice()))
@@ -273,6 +291,40 @@ impl TokenStore for DatabaseStore {
             })
             .await?;
             Ok(replaced.rows_affected == 1)
+        })
+    }
+
+    fn end_if_used<'a>(
+        &'a self,
+        used: Hashes,
+        user_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, ApiError>> {
+        Box::pin(async move {
+            let token = used.token.as_slice();
+            let long_ago = |column| Expr::col(column).lt(self.now().sub(GRACE));
+            let its_own = Condition::all()
+                .add(Column::Hash.eq(token))
+                .add(long_ago(Column::RedeemingSince));
+            let older = Condition::all().add(Column::Hash.ne(token)).add(
+                Condition::any()
+                    .add(Column::Previous.ne(token))
+                    .add(long_ago(Column::ReplacedAt)),
+            );
+            let record: Option<i64> = Entity::find()
+                .select_only()
+                .column(Column::Id)
+                .filter(Column::Family.eq(used.family.as_slice()))
+                .filter(Column::UserId.eq(user_id.as_bytes()))
+                .filter(Condition::any().add(its_own).add(older))
+                .into_tuple()
+                .one(&self.0)
+                .await?;
+            let Some(id) = record else {
+                return Ok(false);
+            };
+            // By its key: one replaced since it was read is of the same sign-in still.
+            retried(|| Entity::delete_by_id(id).exec(&self.0)).await?;
+            Ok(true)
         })
     }
 

@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::Request;
+use axum::http::HeaderValue;
 use axum::routing::{MethodFilter, on};
 
 use super::listen::Limits;
 use super::{Assembled, Model, Queued, StartStep, Wrapper, command, with_method_fallback};
-use crate::auth::{DynAuthenticator, Jwt};
+use crate::auth::{DynAuthenticator, Jwt, SignInScheme};
 use crate::binding::FieldKind;
 use crate::cors::Cors;
 use crate::errors::StartupError;
@@ -146,6 +147,21 @@ async fn run_step(step: Queued, startup: &Startup) -> Result<(), StartupError> {
     run(step.run, startup, &what).await
 }
 
+fn challenge(
+    scheme: &SignInScheme,
+    authenticator: &dyn DynAuthenticator,
+) -> Result<Option<HeaderValue>, StartupError> {
+    let Some(text) = authenticator.challenge() else {
+        return Ok(None);
+    };
+    HeaderValue::from_str(text).map(Some).map_err(|_| {
+        StartupError::new(format!(
+            "App::authenticator: the challenge {text:?} of `{scheme:?}` cannot be sent in a \
+             header: use printable ASCII characters only"
+        ))
+    })
+}
+
 async fn build(
     (_, name, factory): (TypeId, &'static str, StartStep),
     startup: &Startup,
@@ -240,11 +256,15 @@ impl Assembled {
         }
 
         let mut authenticators: Vec<Arc<dyn DynAuthenticator>> = Vec::new();
+        let mut challenges = Vec::new();
         if let Some(jwt) = jwt {
+            challenges.extend(challenge(&SignInScheme::Bearer, &jwt)?);
             authenticators.push(Arc::new(jwt));
         }
-        for (_, make) in app.authenticators {
-            authenticators.push(make(&startup)?);
+        for (scheme, make) in app.authenticators {
+            let authenticator = make(&startup)?;
+            challenges.extend(challenge(&scheme, &*authenticator)?);
+            authenticators.push(authenticator);
         }
 
         #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
@@ -265,6 +285,7 @@ impl Assembled {
         let runtime = Arc::new(Runtime {
             services: startup.services(),
             authenticators,
+            challenges,
             accounts,
             error_maps: app.error_maps,
             pre_before,

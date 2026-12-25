@@ -58,11 +58,11 @@ struct IgnoresCase(MemoryStore);
 impl TokenStore for IgnoresCase {
     fn save<'a>(
         &'a self,
-        hash: TokenHash,
+        new: Hashes,
         user_id: &'a str,
         lifetime: Duration,
     ) -> BoxFuture<'a, Result<(), ApiError>> {
-        self.0.save(hash, user_id, lifetime)
+        self.0.save(new, user_id, lifetime)
     }
 
     fn begin<'a>(
@@ -84,10 +84,18 @@ impl TokenStore for IgnoresCase {
     fn replace<'a>(
         &'a self,
         old: TokenHash,
-        new: TokenHash,
+        new: Hashes,
         lifetime: Duration,
     ) -> BoxFuture<'a, Result<bool, ApiError>> {
         self.0.replace(old, new, lifetime)
+    }
+
+    fn end_if_used<'a>(
+        &'a self,
+        used: Hashes,
+        user_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, ApiError>> {
+        Box::pin(async move { self.0.end_if_used(used, &user_id.to_lowercase()).await })
     }
 
     fn revoke<'a>(&'a self, user_id: &'a str) -> BoxFuture<'a, Result<(), ApiError>> {
@@ -176,8 +184,16 @@ fn numbered(n: usize) -> TokenHash {
     hash
 }
 
+fn of_family(n: usize, family: usize) -> Hashes {
+    Hashes {
+        token: numbered(n),
+        family: numbered(family),
+    }
+}
+
+// The first token of a sign-in, whose family goes by its number.
 async fn save(store: &dyn TokenStore, user: &str, n: usize, lifetime: Duration) {
-    store.save(numbered(n), user, lifetime).await.unwrap();
+    store.save(of_family(n, n), user, lifetime).await.unwrap();
 }
 
 async fn begin(store: &dyn TokenStore, user: &str, n: usize) -> bool {
@@ -187,7 +203,7 @@ async fn begin(store: &dyn TokenStore, user: &str, n: usize) -> bool {
 
 async fn replace(store: &dyn TokenStore, old: usize, new: usize) -> bool {
     store
-        .replace(numbered(old), numbered(new), HOUR)
+        .replace(numbered(old), of_family(new, old), HOUR)
         .await
         .unwrap()
 }
@@ -250,7 +266,10 @@ async fn refuses_over_flights(store: &impl Aging) {
     assert!(begin(store, "dot", 4500).await);
 
     store.age(secs(50)).await;
-    let refused = store.save(numbered(4501), "dot", HOUR).await.unwrap_err();
+    let refused = store
+        .save(of_family(4501, 4501), "dot", HOUR)
+        .await
+        .unwrap_err();
     assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(!begin(store, "dot", 4501).await, "not written");
     assert!(replace(store, 4001, 4502).await, "still there");
@@ -304,6 +323,55 @@ async fn finds_live_records(store: &impl Aging) {
     assert_eq!(find(store, "hal", 6001).await, None, "expired");
 }
 
+// The seconds on either side of the ten are spelled out, to pin their number.
+async fn ends_a_sign_in_whose_used_token_comes_back(store: &impl Aging) {
+    let comes_back = async |n: usize, family: usize| {
+        let ended = store.end_if_used(of_family(n, family), "ivy").await;
+        ended.unwrap()
+    };
+    let renew = async |old: usize, new: usize, family: usize| {
+        assert!(begin(store, "ivy", old).await);
+        let new = of_family(new, family);
+        assert!(store.replace(numbered(old), new, HOUR).await.unwrap());
+    };
+    save(store, "ivy", 7900, HOUR).await;
+
+    // The last one used, which has the ten seconds from when it was replaced.
+    save(store, "ivy", 7000, HOUR).await;
+    assert!(!comes_back(7000, 7000).await, "not used yet");
+    assert!(!comes_back(7999, 7000).await, "never issued");
+    store.age(secs(11)).await;
+    renew(7000, 7001, 7000).await;
+    store.age(secs(8)).await;
+    assert!(!comes_back(7000, 7000).await, "used a moment ago");
+    store.age(secs(3)).await;
+    assert!(!comes_back(7001, 7000).await, "not used yet");
+    assert!(comes_back(7000, 7000).await);
+    assert!(!begin(store, "ivy", 7001).await, "ended");
+    assert!(!comes_back(7000, 7000).await, "already ended");
+
+    // One that is being redeemed.
+    save(store, "ivy", 7100, HOUR).await;
+    assert!(begin(store, "ivy", 7100).await);
+    store.age(secs(8)).await;
+    assert!(!comes_back(7100, 7100).await, "used a moment ago");
+    store.age(secs(3)).await;
+    assert!(comes_back(7100, 7100).await);
+    assert!(!replace(store, 7100, 7101).await, "ended");
+
+    // An older one, which has no such time.
+    save(store, "ivy", 7200, HOUR).await;
+    renew(7200, 7201, 7200).await;
+    renew(7201, 7202, 7200).await;
+    let as_another = store.end_if_used(of_family(7200, 7200), "IVY").await;
+    assert!(!as_another.unwrap());
+    assert!(!comes_back(7201, 7200).await, "used a moment ago");
+    assert!(comes_back(7200, 7200).await);
+    assert!(!begin(store, "ivy", 7202).await, "ended");
+
+    assert!(begin(store, "ivy", 7900).await, "another sign-in");
+}
+
 async fn keeps_the_contract(store: &impl Aging) {
     save(store, "eve", 1, HOUR).await;
     assert!(!replace(store, 1, 2).await, "not begun");
@@ -319,6 +387,30 @@ async fn keeps_the_contract(store: &impl Aging) {
     refuses_over_flights(store).await;
     keeps_records_for_their_lifetime(store).await;
     finds_live_records(store).await;
+    ends_a_sign_in_whose_used_token_comes_back(store).await;
+}
+
+#[tokio::test]
+async fn the_tokens_of_one_sign_in_share_their_first_half_and_no_more() {
+    let app = TestApp::new(app(Duration::from_secs(60))).await;
+    let tokens = app.services().get::<Tokens>().unwrap();
+    let ann = Principal::new("ann");
+    let mut seen = vec![tokens.issue(&ann).await.unwrap().refresh_token];
+    for _ in 0..8 {
+        let request = TokenRequest {
+            user_id: "ann".into(),
+            refresh_token: seen.last().unwrap().clone(),
+        };
+        let renewal = tokens.redeem(&request).await.unwrap();
+        seen.push(renewal.issue(&ann).await.unwrap().refresh_token);
+    }
+    let elsewhere = tokens.issue(&ann).await.unwrap().refresh_token;
+    assert_ne!(elsewhere[..32], seen[0][..32]);
+    for (at, token) in seen.iter().enumerate() {
+        assert_eq!(token.len(), 64);
+        assert_eq!(token[..32], seen[0][..32]);
+        assert!(seen[..at].iter().all(|other| other[32..] != token[32..]));
+    }
 }
 
 #[tokio::test]
@@ -342,7 +434,7 @@ async fn a_user_id_over_255_bytes_is_refused_before_anything_is_written() {
         assert!(memory.hashes().is_empty());
 
         // Refused even where a store holds such a record.
-        memory.save(hash("planted"), &id, HOUR).await.unwrap();
+        memory.save(hashes("planted"), &id, HOUR).await.unwrap();
         let request = TokenRequest {
             user_id: id,
             refresh_token: "planted".into(),
@@ -355,7 +447,7 @@ async fn a_user_id_over_255_bytes_is_refused_before_anything_is_written() {
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 mod in_a_database {
     use sea_orm::sea_query::{Expr, ExprTrait};
-    use sea_orm::{EntityTrait, PaginatorTrait, Set};
+    use sea_orm::{ConnectionTrait, EntityTrait, PaginatorTrait, Set};
 
     use super::super::database::DatabaseStore;
     use super::super::database::entity::{ActiveModel, Column, Entity};
@@ -370,6 +462,7 @@ mod in_a_database {
             Entity::update_many()
                 .col_expr(Column::ExpiresAt, back(Column::ExpiresAt))
                 .col_expr(Column::RedeemingSince, back(Column::RedeemingSince))
+                .col_expr(Column::ReplacedAt, back(Column::ReplacedAt))
                 .exec(&self.0)
                 .await
                 .unwrap();
@@ -387,6 +480,72 @@ mod in_a_database {
         keeps_the_contract(&store).await;
     }
     super::databases::on_every_database!(the_database_store_keeps_the_contract);
+
+    // The table as 0.1.0 made it.
+    mod released {
+        use sea_orm::entity::prelude::*;
+
+        #[sea_orm::model]
+        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+        #[sea_orm(table_name = "hworks_refresh_tokens")]
+        pub struct Model {
+            #[sea_orm(primary_key)]
+            pub id: i64,
+            #[sea_orm(unique, column_type = "VarBinary(StringLen::N(32))")]
+            pub hash: Vec<u8>,
+            #[sea_orm(indexed, column_type = "VarBinary(StringLen::N(255))")]
+            pub user_id: Vec<u8>,
+            #[sea_orm(indexed)]
+            pub expires_at: i64,
+            pub redeeming_since: Option<i64>,
+        }
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
+
+    async fn the_table_and_tokens_of_0_1_0_go_on_working(url: String) {
+        let db = sea_orm::Database::connect(url.as_str()).await.unwrap();
+        let schema = sea_orm::Schema::new(db.get_database_backend());
+        let table = schema.create_table_from_entity(released::Entity);
+        db.execute(&table).await.unwrap();
+        for index in schema.create_index_from_entity(released::Entity) {
+            db.execute(&index).await.unwrap();
+        }
+        let old = "5a".repeat(32);
+        let record = released::ActiveModel {
+            hash: Set(hash(&old).to_vec()),
+            user_id: Set("ann".into()),
+            expires_at: Set(i64::MAX / 2),
+            ..Default::default()
+        };
+        released::Entity::insert(record).exec(&db).await.unwrap();
+
+        // As `serve` starts it.
+        let start = |app: App| {
+            app.assemble().start(StartOptions {
+                background: false,
+                testing: false,
+            })
+        };
+        let app = || app(HOUR).database(url.as_str());
+        let error = start(app()).await.err().unwrap().to_string();
+        assert!(error.contains("cargo hworks migrate"), "{error}");
+        let running = start(app().migrate_on_start()).await.unwrap();
+        let tokens = running.services().get::<Tokens>().unwrap();
+        let store = DatabaseStore(running.services().get::<Db>().unwrap());
+
+        let ann = Principal::new("ann");
+        let holding = |token: &str| TokenRequest {
+            user_id: "ann".into(),
+            refresh_token: token.into(),
+        };
+        let renewal = tokens.redeem(&holding(&old)).await.unwrap();
+        let new = renewal.issue(&ann).await.unwrap().refresh_token;
+        store.age(secs(11)).await;
+        assert!(tokens.redeem(&holding(&old)).await.is_err());
+        assert!(tokens.redeem(&holding(&new)).await.is_err(), "ended");
+    }
+    super::databases::on_every_database!(the_table_and_tokens_of_0_1_0_go_on_working);
 
     async fn the_cap_leaves_a_record_renewed_after_it_was_chosen(url: String) {
         let (_app, store) = table(url).await;

@@ -1092,6 +1092,25 @@ async fn migrations_run_before_the_sync(url: String) {
 }
 on_every_database!(migrations_run_before_the_sync);
 
+// `book` has keys to the other two, which all but SQLite want to be there first.
+async fn every_sync_schema_counts_in_any_order(url: String) {
+    let app = || {
+        app(&url)
+            .sync_schema("database_schema::linked::book")
+            .sync_schema("database_schema::linked::author")
+            .sync_schema("database_schema::linked::slot")
+            .sync_schema("database_schema::racing::*")
+    };
+    let db = database_of(&serve(app()).await.unwrap());
+    for table in ["book", "author", "slot", "item", "label"] {
+        assert!(has_table(&db, table).await, "{table}");
+    }
+    let (logs, _logging) = Logs::capture();
+    serve(app()).await.unwrap();
+    assert_eq!(logs.lines_with("App::sync_schema"), [""; 0]);
+}
+on_every_database!(every_sync_schema_counts_in_any_order);
+
 async fn pending_migrations_keep_the_sync_from_running(url: String) {
     let (logs, _logging) = Logs::capture();
     let app = || {

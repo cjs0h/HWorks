@@ -284,9 +284,10 @@ async fn compare(
             status.pending.join("`, `")
         )));
     }
-    let sync = match settings.sync {
-        Some(_) => ", so App::sync_schema does not run",
-        None => "",
+    let sync = if settings.sync.is_empty() {
+        ""
+    } else {
+        ", so App::sync_schema does not run"
     };
     log::warn(&format!("{unknown}{sync}"));
     Ok(status)
@@ -355,12 +356,17 @@ async fn update(
     entities: bool,
 ) -> Result<(), StartupError> {
     let progress = &settings.progress;
-    if let Some(path) = settings.sync.as_ref().filter(|_| entities) {
+    if entities && !settings.sync.is_empty() {
         let what = "App::sync_schema";
         progress.set("running App::sync_schema");
-        sync::sync(db, what, || db.get_schema_registry(path))
+        let patterns = sync::in_order(db, &settings.sync)
             .await
             .map_err(|error| failed(model, what, &error))?;
+        for pattern in patterns {
+            sync::sync(db, what, || db.get_schema_registry(pattern))
+                .await
+                .map_err(|error| failed(model, what, &error))?;
+        }
     }
     if needed(settings, model).next().is_some() {
         let what = "HWorks' own tables";
@@ -418,13 +424,16 @@ pub(crate) fn steps(model: &Model) -> Vec<String> {
     if settings.migrations.is_some() {
         steps.push("App::migrations: every migration is applied".to_owned());
     }
-    if let Some(entities) = &settings.sync {
+    if !settings.sync.is_empty() {
         steps.push(if settings.progress.ahead.load(Ordering::Relaxed) {
             "App::sync_schema did not run: the database has migrations that this application \
              does not"
                 .to_owned()
         } else {
-            format!("App::sync_schema: the tables of `{entities}` are up to date")
+            format!(
+                "App::sync_schema: the tables of `{}` are up to date",
+                settings.sync.join("`, `")
+            )
         });
     }
     let own: Vec<_> = needed(settings, model)

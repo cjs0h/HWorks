@@ -264,6 +264,39 @@ async fn a_refresh_token_works_once(app: App) {
 }
 on_every_store!(a_refresh_token_works_once);
 
+// Whoever uses a stolen token first is signed out when its owner comes with it, and the reverse.
+async fn a_used_token_that_comes_back_ends_its_sign_in_and_no_other(app: App) {
+    let app = TestApp::new(app).await;
+    let tokens = app.services().get::<Tokens>().unwrap();
+    let elsewhere = login(&app, "ann").await.refresh_token;
+    for signing_out in [false, true] {
+        let first = login(&app, "ann").await.refresh_token;
+        let second = refresh(&app, "ann", &first).await.body().refresh_token;
+        let third = refresh(&app, "ann", &second).await.body().refresh_token;
+
+        // Used a moment ago, someone else's, or never issued.
+        for (user, token) in [
+            ("ann", second.as_str()),
+            ("ben", &first),
+            ("ann", &"0".repeat(64)),
+        ] {
+            assert_refused(refresh(&app, user, token).await);
+            assert!(!tokens.sign_out(&held_by(user, token)).await.unwrap());
+        }
+        let fourth = refresh(&app, "ann", &third).await.body().refresh_token;
+
+        if signing_out {
+            assert!(!tokens.sign_out(&held_by("ann", &first)).await.unwrap());
+        } else {
+            assert_refused(refresh(&app, "ann", &first).await);
+        }
+        assert_refused(refresh(&app, "ann", &fourth).await);
+    }
+    let response = refresh(&app, "ann", &elsewhere).await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+on_every_store!(a_used_token_that_comes_back_ends_its_sign_in_and_no_other);
+
 // Sends `token` from 64 tasks at once, shared out among `apps`: one must win.
 async fn redeem_at_once(apps: &[&TestApp], token: &str) {
     const CALLS: usize = 64;

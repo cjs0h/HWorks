@@ -10,6 +10,13 @@ use crate::errors::ApiError;
 // SHA-256 of a refresh token. A store never sees the token itself.
 pub(crate) type TokenHash = [u8; 32];
 
+#[derive(Clone, Copy)]
+pub(crate) struct Hashes {
+    pub(crate) token: TokenHash,
+    // Of the part of the token that all tokens of one sign-in have in common.
+    pub(crate) family: TokenHash,
+}
+
 // A record is active until `begin` marks it as redeeming, and only a redeeming record can be
 // replaced. User ids are at most `MAX_USER_ID` bytes: `Tokens` refuses longer ones. Each change
 // is one atomic step, so that in SQL it is one statement with a row count. Only the store says
@@ -22,7 +29,7 @@ pub(crate) trait TokenStore: Send + Sync {
     // such, writes nothing and fails with `full`.
     fn save<'a>(
         &'a self,
-        hash: TokenHash,
+        new: Hashes,
         user_id: &'a str,
         lifetime: Duration,
     ) -> BoxFuture<'a, Result<(), ApiError>>;
@@ -45,12 +52,21 @@ pub(crate) trait TokenStore: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<String>, ApiError>>;
 
     // Turns the redeeming record `old` into an active one for `new` that expires `lifetime`
-    // from now. False if there is none, as after `revoke`.
+    // from now, and remembers `old` as used now. False if there is none, as after `revoke`.
     fn replace<'a>(
         &'a self,
         old: TokenHash,
-        new: TokenHash,
+        new: Hashes,
         lifetime: Duration,
+    ) -> BoxFuture<'a, Result<bool, ApiError>>;
+
+    // Deletes the user's record of the family of `used` if that token was used before, unless
+    // it was the last one used and that is no longer than `GRACE` ago. A record that was never
+    // replaced knows of no other token than its own. True if there was such a record.
+    fn end_if_used<'a>(
+        &'a self,
+        used: Hashes,
+        user_id: &'a str,
     ) -> BoxFuture<'a, Result<bool, ApiError>>;
 
     // Deletes the user's records, active and redeeming.
@@ -64,6 +80,11 @@ pub(crate) const PER_USER: usize = 100;
 
 // A record that has been redeeming for no longer than this belongs to a refresh in flight.
 pub(super) const IN_FLIGHT: i64 = 60_000;
+
+// A token that comes back this soon is one its client sent twice, as two requests at once do.
+// That holds only for the last one used: were it so for the older ones, who renews every few
+// seconds would never be found out.
+pub(super) const GRACE: i64 = 10_000;
 
 pub(super) fn full() -> ApiError {
     ApiError::new(
@@ -113,20 +134,18 @@ struct Record {
     user_id: String,
     expires_at: i64,
     redeeming_since: Option<i64>,
+    family: TokenHash,
+    // The token this one replaced, and when.
+    previous: Option<(TokenHash, i64)>,
 }
 
 impl Held {
-    fn insert(&mut self, hash: TokenHash, user_id: String, expires_at: i64) {
+    fn insert(&mut self, hash: TokenHash, record: Record) {
         self.users
-            .entry(user_id.clone())
+            .entry(record.user_id.clone())
             .or_default()
             .push_back(hash);
-        self.expiries.insert((expires_at, hash));
-        let record = Record {
-            user_id,
-            expires_at,
-            redeeming_since: None,
-        };
+        self.expiries.insert((record.expires_at, hash));
         self.records.insert(hash, record);
     }
 
@@ -215,7 +234,7 @@ impl MemoryStore {
 impl TokenStore for MemoryStore {
     fn save<'a>(
         &'a self,
-        hash: TokenHash,
+        new: Hashes,
         user_id: &'a str,
         lifetime: Duration,
     ) -> BoxFuture<'a, Result<(), ApiError>> {
@@ -223,7 +242,14 @@ impl TokenStore for MemoryStore {
             let (mut held, now) = self.held();
             held.drop_expired(now);
             held.make_room(user_id, now)?;
-            held.insert(hash, user_id.to_owned(), now + millis(lifetime));
+            let record = Record {
+                user_id: user_id.to_owned(),
+                expires_at: now + millis(lifetime),
+                redeeming_since: None,
+                family: new.family,
+                previous: None,
+            };
+            held.insert(new.token, record);
             Ok(())
         })
     }
@@ -269,7 +295,7 @@ impl TokenStore for MemoryStore {
     fn replace<'a>(
         &'a self,
         old: TokenHash,
-        new: TokenHash,
+        new: Hashes,
         lifetime: Duration,
     ) -> BoxFuture<'a, Result<bool, ApiError>> {
         Box::pin(async move {
@@ -279,8 +305,43 @@ impl TokenStore for MemoryStore {
                 return Ok(false);
             }
             if let Some(record) = held.remove(&old) {
-                held.insert(new, record.user_id, now + millis(lifetime));
+                let record = Record {
+                    user_id: record.user_id,
+                    expires_at: now + millis(lifetime),
+                    redeeming_since: None,
+                    family: new.family,
+                    previous: Some((old, now)),
+                };
+                held.insert(new.token, record);
             }
+            Ok(true)
+        })
+    }
+
+    fn end_if_used<'a>(
+        &'a self,
+        used: Hashes,
+        user_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, ApiError>> {
+        Box::pin(async move {
+            let (mut held, now) = self.held();
+            let long_ago = |at: i64| now - at > GRACE;
+            let ended = held.users.get(user_id).into_iter().flatten().find(|hash| {
+                held.records.get(*hash).is_some_and(|record| {
+                    record.family == used.family
+                        && if **hash == used.token {
+                            record.redeeming_since.is_some_and(long_ago)
+                        } else {
+                            record
+                                .previous
+                                .is_some_and(|(hash, at)| hash != used.token || long_ago(at))
+                        }
+                })
+            });
+            let Some(ended) = ended.copied() else {
+                return Ok(false);
+            };
+            held.remove(&ended);
             Ok(true)
         })
     }
@@ -332,6 +393,13 @@ mod tests {
         hash
     }
 
+    fn alone(token: TokenHash) -> Hashes {
+        Hashes {
+            token,
+            family: token,
+        }
+    }
+
     const HOUR: Duration = Duration::from_secs(3600);
 
     fn secs(seconds: u64) -> Duration {
@@ -351,7 +419,7 @@ mod tests {
         let store = MemoryStore::default();
         let barrier = Barrier::new(THREADS);
         for round in 0..50 {
-            now_of(store.save(numbered(round), "ann", HOUR));
+            now_of(store.save(alone(numbered(round)), "ann", HOUR));
             let winners: usize = std::thread::scope(|scope| {
                 let threads: Vec<_> = (0..THREADS)
                     .map(|_| {
@@ -374,20 +442,23 @@ mod tests {
     #[test]
     fn nothing_is_kept_for_a_record_that_expired_was_replaced_or_was_revoked() {
         let store = MemoryStore::default();
-        now_of(store.save([1; 32], "ann", secs(10)));
-        now_of(store.save([2; 32], "ben", secs(30)));
-        now_of(store.save([3; 32], "cat", secs(30)));
+        now_of(store.save(alone([1; 32]), "ann", secs(10)));
+        now_of(store.save(alone([2; 32]), "ben", secs(30)));
+        now_of(store.save(alone([3; 32]), "cat", secs(30)));
 
         store.pass(secs(10));
-        now_of(store.save([4; 32], "dan", secs(30)));
+        now_of(store.save(alone([4; 32]), "dan", secs(30)));
         assert!(!store.held().0.users.contains_key("ann"));
         assert_eq!(store.held().0.expiries.len(), 3);
 
         assert!(now_of(store.begin([2; 32], "ben")).is_some());
-        assert!(now_of(store.replace([2; 32], [5; 32], secs(30))));
+        assert!(now_of(store.replace([2; 32], alone([5; 32]), secs(30))));
         assert_eq!(store.held().0.records.len(), 3);
-        assert!(!now_of(store.replace([2; 32], [6; 32], HOUR)));
-        assert!(!now_of(store.replace([3; 32], [6; 32], HOUR)), "not begun");
+        assert!(!now_of(store.replace([2; 32], alone([6; 32]), HOUR)));
+        assert!(
+            !now_of(store.replace([3; 32], alone([6; 32]), HOUR)),
+            "not begun"
+        );
 
         now_of(store.revoke("cat"));
         now_of(store.revoke("ben"));
@@ -402,7 +473,7 @@ mod tests {
         let store = MemoryStore::default();
         for n in 0..3 * BATCH {
             let user = n.to_string();
-            now_of(store.save(numbered(n), &user, HOUR));
+            now_of(store.save(alone(numbered(n)), &user, HOUR));
         }
         store.pass(HOUR);
         store.sweep().await.unwrap();

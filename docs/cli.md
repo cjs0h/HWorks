@@ -415,7 +415,7 @@ error: "/work/shop" exists and is not an empty folder
 error: "/nonexistent" is not the folder of a crate
 ```
 
-If you create a project inside a Cargo workspace, the command tells you to add it to the workspace's `members`. If it cannot find the `hworks` crate, it writes a version dependency, which does not resolve while the crate is unpublished: pass `--hworks-path`.
+If you create a project inside a Cargo workspace, the command tells you to add it to the workspace's `members`.
 
 ### add, make endpoint
 
@@ -781,6 +781,8 @@ A new account has the role `user`; `UserEntity::principal` can add permissions a
 
 `POST /auth/password` answers 204 and ends every session of the account, the caller's too: sign in again with the new password. Access tokens issued before stay valid until they expire, also after a sign-out.
 
+A refresh token works once. When a used one comes back, to `/auth/refresh` or `/auth/logout`, somebody else may hold the tokens of that sign-in, so it ends: its user signs in again, and the account's other sign-ins stay. For ten seconds after its renewal the token used last is only refused, because a client may send a refresh twice.
+
 Behind a reverse proxy, all callers share one address, and so one limit. The command prints what to do about it.
 
 - Guesses of a password are limited for each client address, not for each account.
@@ -966,7 +968,7 @@ hworks = { version = "0.1.0", features = ["sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-The path is absolute. Change it, or use a git dependency, before others build the project.
+With `--hworks-path`, or when the command was installed from a clone of HWorks, the dependency is an absolute `path` instead. Change it to a version before others build the project.
 
 | Variable | Default | Read for |
 |---|---|---|
@@ -993,7 +995,7 @@ With SQLite, the `.gitignore` of a new project covers `app.db` and the lock file
 
 ## Migrations and the database
 
-A new project uses schema sync. `.sync_schema(..)` creates the missing tables, columns and keys of the entities when the application starts. It drops and changes nothing. That is enough while you shape the data, with two limits.
+A new project uses schema sync. `.sync_schema(..)` creates the missing tables, columns and keys of the entities when the application starts. It drops and changes nothing. Call it once for each module or crate that holds entities, in any order. That is enough while you shape the data, with two limits.
 
 A required field added to the entity of a table that has rows stops the start. On SQLite:
 

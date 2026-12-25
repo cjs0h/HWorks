@@ -29,13 +29,7 @@ pub(super) async fn sync(
     what: &str,
     schema: impl Fn() -> SchemaBuilder,
 ) -> Result<(), DbErr> {
-    let wanted = Recorder {
-        db,
-        statements: Mutex::default(),
-    };
-    schema().apply(&wanted).await?;
-    let wanted = wanted.statements.into_inner();
-    let wanted = wanted.unwrap_or_else(PoisonError::into_inner);
+    let wanted = wanted(db, schema()).await?;
     let types = add_enum_values(db, what, &wanted).await?;
     let adding = AddOnly { db, what, types };
     schema()
@@ -43,6 +37,56 @@ pub(super) async fn sync(
         .with_subscriber(Unrepeated::new())
         .await?;
     report(db, what, &wanted).await
+}
+
+// The statements that would create the tables of `schema`.
+async fn wanted(db: &Db, schema: SchemaBuilder) -> Result<Vec<String>, DbErr> {
+    let recorder = Recorder {
+        db,
+        statements: Mutex::default(),
+    };
+    schema.apply(&recorder).await?;
+    let statements = recorder.statements.into_inner();
+    Ok(statements.unwrap_or_else(PoisonError::into_inner))
+}
+
+/// The patterns in the order to sync them in. SeaORM orders the tables of one pattern only, and
+/// all but SQLite refuse a key to a table that is not there.
+pub(super) async fn in_order<'a>(db: &Db, patterns: &'a [String]) -> Result<Vec<&'a str>, String> {
+    if let [only] = patterns {
+        return Ok(vec![only]);
+    }
+    let mut tables = Vec::new();
+    for pattern in patterns {
+        let statements = wanted(db, db.get_schema_registry(pattern)).await;
+        let statements = statements.map_err(|error| error.to_string())?;
+        let declared = statements.iter().filter_map(|sql| declared(&words(sql)));
+        tables.push((pattern.as_str(), declared.collect()));
+    }
+    referred_to_first(tables)
+}
+
+fn referred_to_first(mut left: Vec<(&str, Vec<Table>)>) -> Result<Vec<&str>, String> {
+    let has = |tables: &[Table], name: &str| tables.iter().any(|table| table.name == name);
+    let mut ordered = Vec::new();
+    while !left.is_empty() {
+        let next = left.iter().position(|(_, own)| {
+            let mut keys = own.iter().flat_map(|table| &table.foreign);
+            keys.all(|key| {
+                has(own, &key.table) || !left.iter().any(|(_, other)| has(other, &key.table))
+            })
+        });
+        let Some(next) = next else {
+            let patterns: Vec<&str> = left.iter().map(|(pattern, _)| *pattern).collect();
+            return Err(format!(
+                "the entities of `{}` refer to each other: give them to one call, by a module \
+                 that holds them all",
+                patterns.join("`, `")
+            ));
+        };
+        ordered.push(left.remove(next).0);
+    }
+    Ok(ordered)
 }
 
 // SeaORM's sync warns of each column whose type it reads back under another name than the
@@ -772,4 +816,56 @@ fn words(sql: &str) -> Vec<&str> {
     }
     words.extend(start.map(|start| &sql[start..]));
     words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A table with a key to each of `others`.
+    fn table(name: &str, others: &[&str]) -> Table {
+        let keys: String = others
+            .iter()
+            .map(|other| format!(r#", FOREIGN KEY ("of") REFERENCES "{other}" ("id")"#))
+            .collect();
+        let sql = format!(r#"CREATE TABLE "{name}" ( "id" integer PRIMARY KEY{keys} )"#);
+        declared(&words(&sql)).unwrap()
+    }
+
+    #[test]
+    fn a_pattern_comes_after_those_its_tables_refer_to() {
+        let ordered = referred_to_first(vec![
+            (
+                "shop::*",
+                vec![table("order", &["user", "order", "elsewhere"])],
+            ),
+            ("users::*", vec![table("user", &["tenant"])]),
+            ("tenants::*", vec![table("tenant", &[])]),
+        ]);
+        assert_eq!(ordered.unwrap(), ["tenants::*", "users::*", "shop::*"]);
+
+        // One within another does not wait for the tables they share.
+        let ordered = referred_to_first(vec![
+            ("app::users", vec![table("user", &["order"])]),
+            (
+                "app::*",
+                vec![table("user", &["order"]), table("order", &["user"])],
+            ),
+        ]);
+        assert_eq!(ordered.unwrap(), ["app::*", "app::users"]);
+
+        let crossed = referred_to_first(vec![
+            ("tenants::*", vec![table("tenant", &[])]),
+            (
+                "a::*",
+                vec![table("egg", &["hen"]), table("nest", &["tenant"])],
+            ),
+            ("b::*", vec![table("hen", &[]), table("perch", &["nest"])]),
+        ]);
+        assert_eq!(
+            crossed.unwrap_err(),
+            "the entities of `a::*`, `b::*` refer to each other: give them to one call, by a \
+             module that holds them all"
+        );
+    }
 }

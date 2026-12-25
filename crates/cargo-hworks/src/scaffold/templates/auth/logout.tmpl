@@ -19,8 +19,9 @@ impl Endpoint for Logout {
     }
 
     // A valid access token ends every session of its user, whatever has become of the refresh
-    // token. Once it has expired, the refresh token alone says who signs out, and if someone else
-    // has refreshed that one already, nothing ends: signing in and out again ends everything.
+    // token. Once it has expired, the refresh token alone says who signs out. If someone else has
+    // refreshed that one already, only the sign-in it is of ends, ten seconds after they did:
+    // signing in and out again ends everything.
     // Access tokens stay valid until they expire: they are not stored.
     async fn handle(&self, req: TokenRequest) -> Result<NoContent> {
         if let Some(caller) = &self.caller {

@@ -24,7 +24,7 @@ use crate::response::{Reply, Respond, ResponseDoc};
 use crate::services::Startup;
 use crate::services::inject::{Dependency, Provide, Scope};
 use hworks_macros::request;
-use store::{MemoryStore, TokenHash, TokenStore};
+use store::{Hashes, MemoryStore, TokenHash, TokenStore};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RefreshTokens {
@@ -167,38 +167,41 @@ fn check_id(user_id: &str) -> Result<(), ApiError> {
 impl Tokens {
     pub async fn issue(&self, principal: &Principal) -> Result<TokenPair, ApiError> {
         check_id(principal.id())?;
-        let (pair, hash) = self.pair(principal)?;
-        self.store.save(hash, principal.id(), self.refresh).await?;
+        let (pair, new) = self.pair(principal, "")?;
+        self.store.save(new, principal.id(), self.refresh).await?;
         Ok(pair)
     }
 
     // Spends the token. The new pair comes from the `Renewal`, so that `revoke` also ends a
-    // refresh that is under way.
+    // refresh that is under way. A token that was used before is refused and, ten seconds on,
+    // ends the sign-in it is of: two hold its tokens, and nothing tells which is the user.
     pub async fn redeem(&self, request: &TokenRequest) -> Result<Renewal, ApiError> {
         if request.user_id.len() > MAX_USER_ID {
             return Err(refused());
         }
         let old = hash(&request.refresh_token);
-        let user_id = self
-            .store
-            .begin(old, &request.user_id)
-            .await?
-            .ok_or_else(refused)?;
+        let Some(user_id) = self.store.begin(old, &request.user_id).await? else {
+            self.end_if_used(request).await?;
+            return Err(refused());
+        };
         Ok(Renewal {
             tokens: self.clone(),
             old,
+            family: family(&request.refresh_token).to_owned(),
             user_id,
         })
     }
 
     // Revokes the user's tokens if the request holds one of them that has not expired, being
-    // redeemed or not. False, with nothing changed, for any other token.
+    // redeemed or not. False for any other token, which changes nothing, except that a used one
+    // ends its sign-in as in `redeem`.
     pub async fn sign_out(&self, request: &TokenRequest) -> Result<bool, ApiError> {
         if request.user_id.len() > MAX_USER_ID {
             return Ok(false);
         }
         let token = hash(&request.refresh_token);
         let Some(user_id) = self.store.find(token, &request.user_id).await? else {
+            self.end_if_used(request).await?;
             return Ok(false);
         };
         // No transaction: a refresh or sign-in in between adds only this user's records, gone too.
@@ -211,12 +214,22 @@ impl Tokens {
         self.store.revoke(user_id).await
     }
 
-    fn pair(&self, principal: &Principal) -> Result<(TokenPair, TokenHash), ApiError> {
+    async fn end_if_used(&self, request: &TokenRequest) -> Result<(), ApiError> {
+        let used = hashes(&request.refresh_token);
+        if self.store.end_if_used(used, &request.user_id).await? {
+            log::warn("a refresh token was used again, so the sign-in it is of was ended");
+        }
+        Ok(())
+    }
+
+    // `family` is that of the token this one replaces, and empty at a sign-in.
+    fn pair(&self, principal: &Principal, family: &str) -> Result<(TokenPair, Hashes), ApiError> {
         let access_token = self.jwt.issue(principal, self.access)?;
         let mut random = [0u8; 32];
         rand::fill(&mut random).map_err(ApiError::internal)?;
-        let refresh_token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        let hash = hash(&refresh_token);
+        let mut refresh_token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        refresh_token.replace_range(..family.len(), family);
+        let hashes = hashes(&refresh_token);
         let pair = TokenPair {
             user_id: principal.id().to_owned(),
             access_token,
@@ -224,7 +237,7 @@ impl Tokens {
             access_expires_in: self.access.as_secs(),
             refresh_expires_in: self.refresh.as_secs(),
         };
-        Ok((pair, hash))
+        Ok((pair, hashes))
     }
 }
 
@@ -234,6 +247,7 @@ impl Tokens {
 pub struct Renewal {
     tokens: Tokens,
     old: TokenHash,
+    family: String,
     user_id: String,
 }
 
@@ -248,7 +262,7 @@ impl Renewal {
                 "Renewal::issue was given a principal whose id is not renewal.user_id()",
             ));
         }
-        let (pair, new) = self.tokens.pair(principal)?;
+        let (pair, new) = self.tokens.pair(principal, &self.family)?;
         let lifetime = self.tokens.refresh;
         if self.tokens.store.replace(self.old, new, lifetime).await? {
             Ok(pair)
@@ -284,6 +298,19 @@ impl Provide for Tokens {
 impl fmt::Debug for Tokens {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Tokens(..)")
+    }
+}
+
+// The first half of a token, which it hands on to the one that replaces it. Only who holds a
+// token of the sign-in knows it. The other half is random each time.
+fn family(token: &str) -> &str {
+    token.get(..32).unwrap_or_default()
+}
+
+fn hashes(token: &str) -> Hashes {
+    Hashes {
+        token: hash(token),
+        family: hash(family(token)),
     }
 }
 
