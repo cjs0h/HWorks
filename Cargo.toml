@@ -19,7 +19,7 @@ repository = "https://github.com/cjs0h/HWorks"
 homepage = "https://hworks.dev/"
 
 [workspace.dependencies]
-hworks = { path = "crates/hworks", version = "0.2.0" }
+hworks = { path = "crates/hworks", version = "0.2.1" }
 # Exactly this one: what the macros write calls private parts of hworks.
 hworks-macros = { path = "crates/hworks-macros", version = "=0.1.1" }
 
