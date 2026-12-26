@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use super::changes::Changes;
 use super::fields::{Field, Kind};
-use super::reader::Entity;
+use super::reader::{Entity, Maker};
 use super::{chain, entity, manifest, migration, modules, render};
 
 pub(super) const EXAMPLE: &str = "Example: cargo hworks make auth";
@@ -43,14 +43,10 @@ const FILES: &[(&[&str], &str)] = &[
 pub(super) fn plan(changes: &mut Changes) -> Result<(), String> {
     let calls = check(changes)?;
     // MySQL's `TIMESTAMP` would drop the fraction of a second and end in 2038.
-    let created_at = if manifest::uses_mysql(changes)? {
-        format!(
-            "    #[sea_orm(column_type = \"custom(\\\"{}\\\")\")]\n",
-            entity::MYSQL_DATETIME
-        )
-    } else {
-        String::new()
-    };
+    let created_at = entity::stamp("created_at")
+        .column_attribute(manifest::uses_mysql(changes)?)
+        .map(|attribute| format!("    {attribute}\n"))
+        .unwrap_or_default();
     let user = render(USER, &[("created_at", &created_at)]);
     modules::add(changes, &["entities", "user"], user)?;
     modules::add_folder(changes, &["features", "auth"], FOLDER.to_owned())?;
@@ -71,7 +67,7 @@ pub(super) fn plan(changes: &mut Changes) -> Result<(), String> {
     )?;
     chain::add_call(changes, ".users::<crate::entities::user::Entity>()")?;
     // After the calls above: the tests build on `app()` as it will be.
-    let start = function_body(&chain::test_app(changes, None, true)?);
+    let start = function_body(&chain::test_app(changes, &[], true)?);
     let tests = render(TESTS, &[("start", &start)]);
     modules::add(changes, &["features", "auth", "tests"], tests)?;
 
@@ -104,11 +100,6 @@ pub(super) fn plan(changes: &mut Changes) -> Result<(), String> {
 fn table() -> Entity {
     let column = Field::new;
     Entity {
-        module: "user".to_owned(),
-        table: "user".to_owned(),
-        big_id: false,
-        id_column: "id".to_owned(),
-        stamps: Entity::stamp_columns(),
         fields: vec![
             column("email", Kind::String, false, true),
             column("password_hash", Kind::String, true, false),
@@ -116,12 +107,11 @@ fn table() -> Entity {
             column("disabled", Kind::Bool, false, false),
             column("created_at", Kind::Datetime, false, false),
         ],
-        timestamps: false,
-        server: Vec::new(),
-        hooked: None,
-        unknown: Vec::new(),
-        hidden: Vec::new(),
-        lines: std::collections::BTreeMap::new(),
+        ..Entity::new(
+            "user",
+            column("id", Kind::Int, false, false),
+            Maker::Database,
+        )
     }
 }
 
@@ -402,10 +392,7 @@ mod tests {
 
             // Each field of the entity has its column.
             let entity = reader::read(&changes, "user").unwrap();
-            let fields = entity.fields.iter().map(Field::column);
-            let names: Vec<String> = fields
-                .chain(entity.unknown.into_iter().map(|field| field.name))
-                .collect();
+            let names: Vec<String> = entity.fields.iter().map(Field::column).collect();
             assert_eq!(names.len(), table().fields.len(), "{names:?}");
             for name in names {
                 assert!(migration.contains(&format!("\"{name}\"")), "{name}");

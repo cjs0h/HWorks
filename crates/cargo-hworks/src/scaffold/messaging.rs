@@ -3,13 +3,13 @@
 use std::fs;
 
 use clap::Args;
-use syn::{Fields, Item, ItemStruct, Type, Visibility};
+use syn::{Fields, Item, ItemStruct, Visibility};
 
 use super::changes::Changes;
-use super::entity::require_database;
-use super::fields::{self, Field, Kind};
+use super::entity::{self, require_database};
+use super::fields::{self, Field};
 use super::names::{self, Name};
-use super::{chain, modules, render};
+use super::{chain, modules, render, types};
 
 pub(super) const COMMAND_EXAMPLE: &str =
     "Example: cargo hworks make command SumOrder order_id:bigint note:string? --result decimal";
@@ -144,36 +144,26 @@ pub(super) fn by_hand(changes: &Changes) -> Result<bool, String> {
 fn message_fields(changes: &Changes, given: &[String]) -> Result<Vec<Field>, String> {
     let mut fields = fields::parse(given)?;
     for field in &mut fields {
-        let refused = |why: String| Err(format!("field `{}`: {why}", field.name));
+        let name = field.name.clone();
+        let refused = |why: String| format!("field `{name}`: {why}");
         if field.unique {
-            return refused("only a column of an entity can be `:unique`".to_owned());
+            return Err(refused(
+                "only a column of an entity can be `:unique`".to_owned(),
+            ));
         }
         if field.import().is_some() {
-            require_database(changes, &format!("field `{}`", field.name))?;
+            require_database(changes, &format!("field `{name}`"))?;
         }
-        if let Kind::Ref { entity, big } = &mut field.kind {
-            let file = format!("src/entities/{entity}.rs");
-            if !changes.exists(&file)? {
-                return refused(format!("there is no entity `{entity}`: {file} is missing"));
-            }
-            let (_, parsed) = changes.parse(&file)?;
-            *big = parsed.items.iter().any(|item| {
-                matches!(item, Item::Struct(model) if model.ident == "Model"
-                && model.fields.iter().any(|field| {
-                    field.ident.as_ref().is_some_and(|ident| ident == "id")
-                        && type_name(&field.ty).as_deref() == Some("i64")
-                }))
-            });
+        entity::point(changes, field)?;
+        entity::require_feature(changes, field).map_err(refused)?;
+        if !field.optional && field.sample(1).is_none() {
+            return Err(refused(format!(
+                "no value for a test can be told for `{}`: write this one by hand",
+                field.rust_type()
+            )));
         }
     }
     Ok(fields)
-}
-
-fn type_name(kind: &Type) -> Option<String> {
-    match kind {
-        Type::Path(path) => Some(path.path.segments.last()?.ident.to_string()),
-        _ => None,
-    }
 }
 
 // `use` lines for a file that names the types of `fields`.
@@ -222,11 +212,8 @@ fn value(fields: &[Field]) -> String {
     let lines: String = fields
         .iter()
         .map(|field| {
-            let value = if field.optional {
-                "None".to_owned()
-            } else {
-                field.sample(1)
-            };
+            let value = field.sample(1).filter(|_| !field.optional);
+            let value = value.unwrap_or_else(|| "None".to_owned());
             format!("            {}: {value},\n", field.column())
         })
         .collect();
@@ -391,7 +378,7 @@ fn handled(
     let (declaration, value) = (declaration(&fields), value(&fields));
     used.extend(fields);
     let own = [format!(".command_handler::<{command}Handler>()")];
-    let app = chain::test_app(changes, Some(&own), false)?;
+    let app = chain::test_app(changes, &own, false)?;
     let content = render(
         COMMAND,
         &[
@@ -537,7 +524,8 @@ fn event_value(event: &ItemStruct) -> Result<String, String> {
                 if !matches!(field.vis, Visibility::Public(_)) {
                     return Err(format!("its field `{name}` is not `pub`"));
                 }
-                if !type_name(&field.ty).is_some_and(|kind| DEFAULT.contains(&kind.as_str())) {
+                let kind = types::parts(&field.ty).map(|(kind, _)| kind);
+                if !kind.is_some_and(|kind| DEFAULT.contains(&kind.as_str())) {
                     return Err(format!(
                         "a value for its field `{name}` cannot be made here"
                     ));
@@ -578,7 +566,7 @@ pub(super) fn handler(args: &HandlerArgs, changes: &mut Changes) -> Result<(), S
     let tests = match event_value(&found) {
         Ok(value) => {
             let own = [format!(".event_handler::<{}>()", name.pascal)];
-            let app = chain::test_app(changes, Some(&own), false)?;
+            let app = chain::test_app(changes, &own, false)?;
             render(
                 HANDLER_TEST,
                 &[("app", &app), ("event", &event.pascal), ("value", &value)],

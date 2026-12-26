@@ -103,13 +103,21 @@ async fn a_hash_of_little_cost_gives_no_address_away() {
     let little = Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password(b"correct horse")
         .unwrap();
-    let little = PasswordHash::from_existing(little.to_string());
-    user::Entity::update_many()
-        .col_expr(user::Column::PasswordHash, Expr::value(little))
-        .exec(&app.service::<Db>())
-        .await
-        .unwrap();
+    let bcrypt = "$2b$04$abcdefghijklmnopqrstuujydOTSfIH/d5oUHpsygqV5X9xJLQc6e";
+    for little in [little.to_string(), bcrypt.to_owned()] {
+        user::Entity::update_many()
+            .col_expr(
+                user::Column::PasswordHash,
+                Expr::value(PasswordHash::from_existing(little)),
+            )
+            .exec(&app.service::<Db>())
+            .await
+            .unwrap();
+        no_address_is_answered_sooner(&users).await;
+    }
+}
 
+async fn no_address_is_answered_sooner(users: &Users<user::Entity>) {
     let cases = [
         ("eve@example.com", "a wrong password"),
         ("ann@example.com", "a wrong password"),

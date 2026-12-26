@@ -49,6 +49,11 @@ impl TestApp {
             background: false,
             testing: true,
         };
+        #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+        let app = match app.on_test_database().await {
+            Ok(app) => app,
+            Err(error) => panic!("{error}"),
+        };
         let running = match app.launch(options).await {
             Ok(running) => running,
             Err(error) => panic!("{error}"),

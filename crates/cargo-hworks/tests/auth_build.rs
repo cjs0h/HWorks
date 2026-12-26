@@ -43,6 +43,7 @@ fn command(program: &str, folder: &Path, variables: &[(&str, &str)]) -> Command 
         .env_remove("DATABASE_URL")
         .env_remove("JWT_SECRET")
         .env("CARGO_TARGET_DIR", target())
+        .env("TEST_DATABASE_URL", "sqlite::memory:")
         .envs(variables.iter().copied());
     command
 }

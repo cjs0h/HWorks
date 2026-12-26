@@ -410,6 +410,15 @@ leaves!(uuid::Uuid);
 leaves!(rust_decimal::Decimal);
 #[cfg(feature = "bigdecimal")]
 leaves!(bigdecimal::BigDecimal);
+#[cfg(feature = "ipnetwork")]
+leaves!(ipnetwork::IpNetwork);
+#[cfg(feature = "mac_address")]
+leaves!(mac_address::MacAddress);
+#[cfg(all(
+    feature = "pgvector",
+    any(feature = "sqlite", feature = "postgres", feature = "mysql")
+))]
+leaves!(sea_orm::entity::prelude::PgVector);
 #[cfg(feature = "chrono")]
 leaves!(chrono::NaiveDate);
 #[cfg(feature = "time")]

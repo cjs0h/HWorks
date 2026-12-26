@@ -75,9 +75,17 @@ fn cargo(project: &Path, arguments: &str) -> String {
     succeeds(command)
 }
 
-// The project's tests, with a database in memory, its lints and its format.
-fn is_clean(project: &Path) {
-    let out = cargo(project, "test");
+// The project's tests on the server in `variable`, or else with a database in memory, its lints
+// and its format.
+fn is_clean(project: &Path, variable: Option<&str>) {
+    let mut tests = command(env!("CARGO"), project, None);
+    let server = variable.map(|variable| std::env::var(variable).unwrap());
+    tests.env(
+        "TEST_DATABASE_URL",
+        server.unwrap_or_else(|| "sqlite::memory:".to_owned()),
+    );
+    tests.arg("test");
+    let out = succeeds(tests);
     assert!(out.contains(" 0 failed; "), "{out}");
     cargo(project, "clippy --all-targets -- -D warnings");
     cargo(project, "fmt --check");
@@ -560,9 +568,8 @@ async fn every_type_of_field_migrates_up_down_up_and_keeps_what_it_is_given_on_e
         let main = project.join("src/main.rs");
         let text = fs::read_to_string(&main).unwrap();
         fs::write(&main, text + "\n#[cfg(test)]\nmod there_and_back;\n").unwrap();
-        // The generated tests are the same for both, so run once.
-        if number == 0 {
-            is_clean(&project);
+        for (_, variable) in engines {
+            is_clean(&project, *variable);
         }
 
         for (engine, &database) in engines.iter().enumerate() {
@@ -585,6 +592,253 @@ async fn every_type_of_field_migrates_up_down_up_and_keeps_what_it_is_given_on_e
             database.drop().await;
         }
     }
+}
+
+// Has the tables of a project made by its migrations alone, and nothing left for another one.
+fn by_migrations(project: &Path) {
+    hworks(project, "make migration begin", None);
+    let out = hworks(project, "make migration again", None);
+    assert!(out.contains("nothing was written"), "{out}");
+    let main = project.join("src/main.rs");
+    let text = fs::read_to_string(&main).unwrap();
+    let start = text.find(".sync_schema(").unwrap();
+    let end = start + text[start..].find('\n').unwrap();
+    let text = format!("{}.migrate_on_start(){}", &text[..start], &text[end..]);
+    fs::write(main, text).unwrap();
+}
+
+// A project with every type of id, what points to each, and the types `THING` leaves out.
+async fn every_id_and_type_on(kind: &str, variables: &[Option<&str>]) {
+    let name = format!("ids-on-{kind}");
+    let folder = Folder::new(&name);
+    hworks(&folder.0, &format!("new {name} --db {kind}"), None);
+    let project = folder.0.join(&name);
+    // Each has what the database keeps: SQLite counts no `smallint` and holds 15 digits.
+    let (small, digits, json, more) = match kind {
+        "postgres" => (
+            "smallint",
+            "20,4",
+            "jsonb:unique",
+            "tags:array:string notes:array:text? sizes:array:int days:array:date \
+             rates:array:real net:inet mac:macaddr?",
+        ),
+        "mysql" => ("smallint", "20,4", "jsonb", ""),
+        _ => ("int", "16,4", "jsonb", ""),
+    };
+    // A key can be on more types in one database than in another.
+    let unique = match kind {
+        "postgres" => {
+            "i:jsonb:unique j:array:int:unique k:text?:unique l:bytes:unique \
+             m:array:string?:unique n:decimal:28,10:unique o:array:time:unique"
+        }
+        "mysql" => "i:string:768:unique n:decimal:28,10:unique",
+        _ => "i:json:unique j:jsonb?:unique k:text:unique l:bytes:unique",
+    };
+    if kind == "postgres" {
+        let manifest = project.join("Cargo.toml");
+        let text = fs::read_to_string(&manifest).unwrap();
+        let with = "\"postgres\", \"ipnetwork\", \"mac_address\"";
+        fs::write(manifest, text.replacen("\"postgres\"", with, 1)).unwrap();
+    }
+    for step in [
+        "make resource Owner name:string:40 --id uuid --timestamps --anonymous".to_owned(),
+        "make resource Country name:string --id string --anonymous".to_owned(),
+        format!("make resource Tiny label:string:unique --id {small} --anonymous"),
+        "make resource Big label:string --id bigint --anonymous --timestamps".to_owned(),
+        format!(
+            "make resource Thing name:string code:string:12:unique qty:smallint? ratio:real \
+             at:timestamp day:date clock:time doc:json meta:{json} raw:bytes \
+             price:decimal:{digits} when:datetime? {more} owner:ref:owner country:ref:country? \
+             tiny:ref:tiny big:ref?:big --id uuid --anonymous"
+        ),
+        format!(
+            "make resource Keyed a:time:unique b:timestamp:unique c:real:unique \
+             d:smallint:unique e:decimal:unique f:date?:unique g:string:30?:unique \
+             h:uuid?:unique {unique} --id uuid --anonymous"
+        ),
+        "make resource Passport number:string owner:ref:owner:unique country:ref:country \
+         --id string"
+            .to_owned(),
+        "make command Weigh owner:ref:owner ratio:real clock:time country:ref:country".to_owned(),
+        "make event Weighed owner:ref:owner at:timestamp".to_owned(),
+    ] {
+        hworks(&project, &step, None);
+    }
+
+    is_clean(&project, variables[0]);
+    by_migrations(&project);
+    for variable in variables {
+        is_clean(&project, *variable);
+    }
+}
+
+#[tokio::test]
+#[ignore = "compiles a generated project"]
+async fn every_id_and_type_works_on_sqlite() {
+    every_id_and_type_on("sqlite", &[None]).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a server: set HWORKS_TEST_POSTGRES_URL"]
+async fn every_id_and_type_works_on_postgres() {
+    every_id_and_type_on("postgres", &[DATABASES[1].1]).await;
+}
+
+#[tokio::test]
+#[ignore = "needs servers: set HWORKS_TEST_MYSQL_URL and HWORKS_TEST_MARIADB_URL"]
+async fn every_id_and_type_works_on_mysql_and_mariadb() {
+    every_id_and_type_on("mysql", &[DATABASES[2].1, DATABASES[3].1]).await;
+}
+
+// Types of the project's own: an enum, an id that is a type of its own and JSON with a shape.
+const KINDS: &str = r#"use hworks::prelude::*;
+use hworks::sea_orm;
+use hworks::sea_orm::entity::prelude::*;
+use hworks::serde_json;
+
+#[dto]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
+#[sea_orm(rs_type = "String", db_type = "String(StringLen::N(2))")]
+pub enum Language {
+    #[sea_orm(string_value = "ar")]
+    Ar,
+    #[sea_orm(string_value = "en")]
+    En,
+}
+
+#[dto]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveValueType)]
+pub struct AccountId(pub Uuid);
+
+impl sea_orm::TryFromU64 for AccountId {
+    fn try_from_u64(_: u64) -> Result<Self, DbErr> {
+        Err(DbErr::ConvertFromU64("AccountId"))
+    }
+}
+
+#[dto]
+#[derive(Clone, Debug, PartialEq, Eq, FromJsonQueryResult)]
+pub struct Options {
+    pub a: i32,
+}
+"#;
+
+fn by_hand(name: &str, fields: &str) -> String {
+    format!(
+        r#"use hworks::sea_orm;
+use hworks::sea_orm::entity::prelude::*;
+
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(table_name = "{name}")]
+pub struct Model {{
+{fields}}}
+
+impl ActiveModelBehavior for ActiveModel {{}}
+"#
+    )
+}
+
+const BY_HAND: [(&str, &str); 4] = [
+    (
+        "account",
+        r#"    #[sea_orm(primary_key, auto_increment = false)]
+    pub id: crate::kinds::AccountId,
+    #[sea_orm(unique)]
+    pub name: String,
+"#,
+    ),
+    (
+        "member",
+        r#"    #[sea_orm(primary_key, auto_increment = false)]
+    pub person_id: Uuid,
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub account_id: crate::kinds::AccountId,
+    pub since: Date,
+    #[sea_orm(belongs_to, from = "person_id", to = "id")]
+    pub person: BelongsTo<super::person::Entity>,
+    #[sea_orm(belongs_to, from = "account_id", to = "id", on_delete = "Cascade")]
+    pub account: BelongsTo<super::account::Entity>,
+"#,
+    ),
+    (
+        "person",
+        r#"    #[sea_orm(primary_key, auto_increment = false)]
+    pub id: Uuid,
+    /// hworks:email
+    #[sea_orm(column_type = "String(StringLen::N(254))", unique)]
+    pub email: String,
+    pub language: crate::kinds::Language,
+    pub second: Option<crate::kinds::Language>,
+    pub options: crate::kinds::Options,
+    #[sea_orm(column_type = "Integer")]
+    pub size: u32,
+    pub tags: Vec<String>,
+"#,
+    ),
+    (
+        "visit",
+        r#"    #[sea_orm(primary_key)]
+    pub id: i64,
+    pub person_id: Uuid,
+    #[sea_orm(unique)]
+    pub owner: crate::kinds::AccountId,
+    #[sea_orm(belongs_to, from = "person_id", to = "id")]
+    pub person: BelongsTo<super::person::Entity>,
+    #[sea_orm(belongs_to, from = "owner", to = "id")]
+    pub account: BelongsTo<super::account::Entity>,
+"#,
+    ),
+];
+
+#[tokio::test]
+#[ignore = "needs a server: set HWORKS_TEST_POSTGRES_URL"]
+async fn entities_with_types_of_the_project_get_endpoints_and_migrations_that_work() {
+    let folder = Folder::new("by-hand");
+    hworks(&folder.0, "new by-hand --db postgres", None);
+    let project = folder.0.join("by-hand");
+    let src = project.join("src");
+    fs::write(src.join("kinds.rs"), KINDS).unwrap();
+    let main = fs::read_to_string(src.join("main.rs")).unwrap();
+    let main = main.replacen("mod features;\n", "mod features;\nmod kinds;\n", 1);
+    assert!(main.contains("mod kinds;"));
+    fs::write(src.join("main.rs"), main).unwrap();
+    let listed = src.join("entities/mod.rs");
+    let mut modules: Vec<String> = fs::read_to_string(&listed)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    for (name, fields) in BY_HAND {
+        let entity = src.join(format!("entities/{name}.rs"));
+        fs::write(entity, by_hand(name, fields)).unwrap();
+        modules.push(format!("pub mod {name};"));
+    }
+    modules.sort();
+    fs::write(listed, modules.join("\n") + "\n").unwrap();
+
+    for (resource, group) in [("Person", "people"), ("Visit", "visits")] {
+        let out = hworks(
+            &project,
+            &format!("make resource {resource} --anonymous"),
+            None,
+        );
+        assert!(out.contains("fill in `value_of_person_options`"), "{out}");
+        let rows = src.join(format!("features/{group}/mod.rs"));
+        let text = fs::read_to_string(&rows).unwrap();
+        // What the next step asks the developer for.
+        let start = text.find("fn value_of_person_options(").unwrap();
+        let start = start + text[start..].find("{\n").unwrap() + 2;
+        let end = start + text[start..].find("\n    }\n").unwrap();
+        assert!(text[start..end].contains("panic!("), "{text}");
+        let value = "        crate::kinds::Options { a: n as i32 }";
+        fs::write(rows, format!("{}{value}{}", &text[..start], &text[end..])).unwrap();
+    }
+
+    let server = DATABASES[1].1;
+    is_clean(&project, server);
+    by_migrations(&project);
+    is_clean(&project, server);
 }
 
 // A developer adds fields, starts the application, which syncs them in, and only then makes the
@@ -728,7 +982,7 @@ async fn every_order_of_the_generators_ends_in_a_migration_the_tests_and_a_start
         }
     }
 
-    is_clean(&project);
+    is_clean(&project, None);
     for database in databases {
         let server = Server::start(&project, &database.url).quiet();
         let (status, body) = server.ask("GET", "/authors", &Value::Null);
@@ -834,5 +1088,5 @@ fn every_name_the_generators_take_compiles() {
         );
     }
 
-    is_clean(&project);
+    is_clean(&project, None);
 }

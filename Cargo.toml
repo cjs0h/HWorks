@@ -25,6 +25,7 @@ hworks-macros = { path = "crates/hworks-macros", version = "=0.1.1" }
 
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "getrandom", "password-hash"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+bcrypt = { version = "0.19.3", default-features = false, features = ["alloc"] }
 tokio = { version = "1", default-features = false }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 serde = { version = "1", features = ["derive"] }
@@ -67,10 +68,12 @@ peak_alloc = "0.3"
 indexmap = "2"
 memchr = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
-uuid = { version = "1", default-features = false, features = ["serde", "std", "v4"] }
+uuid = { version = "1", default-features = false, features = ["serde", "std", "v4", "v7"] }
 rust_decimal = { version = "1", default-features = false, features = ["serde", "std"] }
 bigdecimal = { version = "0.4", default-features = false, features = ["serde", "std"] }
 time = { version = "0.3", default-features = false, features = ["serde-human-readable", "std"] }
+ipnetwork = { version = "0.21.1", default-features = false, features = ["serde"] }
+mac_address = { version = "1.1", default-features = false, features = ["serde"] }
 
 sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "entity-registry", "schema-sync", "runtime-tokio"] }
 sea-orm-migration = { version = "2.0.4", default-features = false }

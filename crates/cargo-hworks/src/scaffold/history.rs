@@ -8,6 +8,7 @@ use quote::ToTokens;
 use syn::{Item, ItemEnum};
 
 use super::changes::Changes;
+use super::columns;
 use super::names::snake;
 
 pub(super) const FOLDER: &str = "src/migrations";
@@ -28,36 +29,48 @@ pub(super) struct Definition {
     pub unique: bool,
 }
 
-const FUNCTIONS: &[&str] = &[
-    "big_integer",
-    "big_pk_auto",
-    "boolean",
-    "custom",
-    "date",
-    "decimal_len",
-    "double",
-    "integer",
-    "json",
-    "pk_auto",
-    "string",
-    "string_len",
-    "text",
-    "timestamp_with_time_zone",
-    "uuid",
-];
-
 /// The column an expression defines, when it is written as the generators write it.
 pub(super) fn definition(expression: &str) -> Option<(String, Definition)> {
     let mut code: String = expression.split_whitespace().collect();
-    code = code.replace(",)", ")");
+    // The commas of an expression that takes more than one line.
+    code = code.replace(",)", ")").trim_end_matches(',').to_owned();
     // What SQLite is given with the column is no part of it, and is written last.
     if let Some(start) = code.find(".extra(") {
         code.truncate(start);
     }
     let unique_key = code.contains(".unique_key()");
-    code = code.replace(".unique_key()", "").replace(".take()", "");
+    // Whether it is the primary key is not compared, only what it holds.
+    for said in [
+        ".unique_key()",
+        ".auto_increment()",
+        ".primary_key()",
+        ".take()",
+    ] {
+        code = code.replace(said, "");
+    }
     let (function, rest) = code.split_once("(\"")?;
     let (column, rest) = rest.split_once('"')?;
+    // Written with the type, it is what the function for that type would make.
+    let typed = "ColumnDef::new_with_type";
+    if function == typed {
+        let nullable = !rest.contains(".not_null()");
+        let rest = rest.replace(".not_null()", "").replace(".null()", "");
+        let column_type = columns::between(&rest, ",ColumnType::", ")");
+        if let Some(column_type) = column_type
+            && let (made, _) = columns::made(column_type, column, nullable, false)
+            && !made.starts_with(typed)
+        {
+            let (_, mut definition) = definition(&made)?;
+            definition.unique = unique_key;
+            return Some((column.to_owned(), definition));
+        }
+        let definition = Definition {
+            kind: format!("{typed}{rest}"),
+            nullable,
+            unique: unique_key,
+        };
+        return Some((column.to_owned(), definition));
+    }
     let (function, nullable, uniq) = match (
         function.strip_suffix("_null"),
         function.strip_suffix("_uniq"),
@@ -66,7 +79,13 @@ pub(super) fn definition(expression: &str) -> Option<(String, Definition)> {
         (_, Some(function)) => (function, false, true),
         _ => (function, false, false),
     };
-    if !FUNCTIONS.contains(&function) {
+    let function = match function {
+        "pk_auto" => "integer",
+        "big_pk_auto" => "big_integer",
+        "pk_uuid" => "uuid",
+        other => other,
+    };
+    if !columns::is_function(function) {
         return None;
     }
     // The two ways of saying one type.
@@ -380,6 +399,22 @@ mod tests {
 
     use super::*;
     use crate::scaffold::changes::tests::scratch;
+
+    #[test]
+    fn a_column_reads_the_same_when_it_is_too_long_for_one_line() {
+        for column in [
+            "string_len_null(\"site\", 2048).unique_key().take()",
+            "array_null(\"names\", ColumnType::String(StringLen::None)).unique_key().take()",
+            "ColumnDef::new_with_type(\"bits\", ColumnType::Bit(None)).not_null().take()",
+        ] {
+            let broken = format!("\n    {},\n", column.replace(").", ")\n        ."));
+            let (one, other) = (definition(column).unwrap(), definition(&broken).unwrap());
+            assert_eq!(one.0, other.0);
+            assert_eq!(one.1.kind, other.1.kind, "{column}");
+            assert_eq!(one.1.nullable, other.1.nullable, "{column}");
+            assert_eq!(one.1.unique, other.1.unique, "{column}");
+        }
+    }
 
     #[test]
     fn what_migrations_say_of_a_table_is_read() {

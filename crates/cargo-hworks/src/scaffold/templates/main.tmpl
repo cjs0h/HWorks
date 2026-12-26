@@ -16,7 +16,7 @@ pub fn app() -> App {
 pub async fn test_app() -> TestApp {
     TestApp::new(
         app()
-            .database("sqlite::memory:")
+            @@tests@@
             .jwt(Jwt::hs256("a-test-secret-that-is-long-enough-for-hs256")),
     )
     .await

@@ -927,9 +927,13 @@ async fn a_weaker_hash_is_replaced_at_sign_in(url: String) {
     } = start(&url).await;
     let ann = register(&users, "ann@example.com").await;
 
-    // One older than the rule of 8 characters too.
-    for password in [PASSWORD, "old"] {
-        let weak = weak_hash(password);
+    // One older than the rule of 8 characters too, and one that another application made.
+    let bcrypt = "$2y$05$oj6ynSfRzLTytnQuurZ7ceeKsKalke1Mg1uZj2iImVXSjMCIo7rdG";
+    for (password, weak) in [
+        (PASSWORD, weak_hash(PASSWORD)),
+        ("old", weak_hash("old")),
+        ("correct horse", bcrypt.to_owned()),
+    ] {
         set_hash(&db, ann.id, Some(&weak)).await;
         assert!(!verified(&users, "ann@example.com", OTHER).await);
         assert_eq!(

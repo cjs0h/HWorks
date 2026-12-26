@@ -162,6 +162,14 @@ pub(crate) async fn open(model: &Model) -> Result<Db, StartupError> {
     Ok(db)
 }
 
+// One connection to a server, to create and drop databases with.
+pub(super) async fn open_to_administer(url: &str) -> Result<Db, StartupError> {
+    let (address, mut options) = pool_options(&DatabaseSource::from(url).0)?;
+    options.max_connections(1);
+    let connected = connect(options, true).await;
+    connected.map_err(|error| refused(&address, &error))
+}
+
 async fn connect(options: ConnectOptions, patient: bool) -> Result<Db, DbErr> {
     let since = Instant::now();
     loop {

@@ -130,7 +130,7 @@ pub(super) fn group(args: &GroupArgs, changes: &mut Changes) -> Result<(), Strin
     let app = if by_hand(changes)? {
         chain::isolated(&own, signed)
     } else {
-        chain::test_app(changes, Some(&own), signed)?
+        chain::test_app(changes, &own, signed)?
     };
     let content = render(
         GROUP,

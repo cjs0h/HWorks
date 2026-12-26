@@ -358,7 +358,7 @@ pub(super) fn plan(args: &Endpoint, changes: &mut Changes) -> Result<(), String>
         chain::require_sign_in(changes)?;
     }
     let own = [format!(".endpoint::<{name}>()")];
-    let app = chain::test_app(changes, Some(&own), !access.open)?;
+    let app = chain::test_app(changes, &own, !access.open)?;
     let content = endpoint(args, &name, &route, &params, &access, &app);
     let path: Vec<&str> = ["features"].iter().chain(&segments).copied().collect();
     modules::add(changes, &path, content)?;

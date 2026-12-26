@@ -46,6 +46,7 @@ stacker.workspace = true
 getrandom.workspace = true
 sea-orm = { workspace = true, optional = true }
 argon2 = { workspace = true, optional = true }
+bcrypt = { workspace = true, optional = true }
 sea-orm-migration = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true }
 url = { workspace = true, features = ["serde"] }
@@ -56,6 +57,8 @@ uuid = { workspace = true, optional = true }
 rust_decimal = { workspace = true, optional = true }
 bigdecimal = { workspace = true, optional = true }
 time = { workspace = true, optional = true }
+ipnetwork = { workspace = true, optional = true }
+mac_address = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }
 aws-lc-rs.workspace = true
@@ -97,10 +100,14 @@ uuid = ["dep:uuid", "schemars/uuid1", "sea-orm?/with-uuid"]
 rust_decimal = ["dep:rust_decimal", "schemars/rust_decimal1", "sea-orm?/with-rust_decimal"]
 bigdecimal = ["dep:bigdecimal", "schemars/bigdecimal04", "sea-orm?/with-bigdecimal"]
 time = ["dep:time", "sea-orm?/with-time"]
+# Those of PostgreSQL alone, which no database feature turns on.
+ipnetwork = ["dep:ipnetwork", "sea-orm?/with-ipnetwork"]
+mac_address = ["dep:mac_address", "sea-orm?/with-mac_address"]
+pgvector = ["sea-orm?/postgres-vector"]
 remote = ["dep:reqwest", "dep:subtle"]
-sqlite = ["dep:argon2", "dep:sea-orm", "dep:sea-orm-migration", "dep:sea-schema", "dep:async-trait", "sea-orm/sqlx-sqlite", "sea-orm-migration/sqlx-sqlite", "sea-schema/discovery", "sea-schema/writer", "sea-schema/sqlite", "chrono", "uuid", "rust_decimal", "bigdecimal", "time"]
-postgres = ["dep:argon2", "dep:sea-orm", "dep:sea-orm-migration", "dep:sea-schema", "dep:async-trait", "dep:sqlx", "sea-orm/sqlx-postgres", "sea-orm-migration/sqlx-postgres", "sqlx/tls-rustls-aws-lc-rs", "sea-schema/discovery", "sea-schema/writer", "sea-schema/postgres", "chrono", "uuid", "rust_decimal", "bigdecimal", "time"]
-mysql = ["dep:argon2", "dep:sea-orm", "dep:sea-orm-migration", "dep:sea-schema", "dep:async-trait", "dep:sqlx", "sea-orm/sqlx-mysql", "sea-orm-migration/sqlx-mysql", "sqlx/tls-rustls-aws-lc-rs", "sea-schema/discovery", "sea-schema/writer", "sea-schema/mysql", "chrono", "uuid", "rust_decimal", "bigdecimal", "time"]
+sqlite = ["dep:argon2", "dep:bcrypt", "dep:sea-orm", "dep:sea-orm-migration", "dep:sea-schema", "dep:async-trait", "sea-orm/sqlx-sqlite", "sea-orm-migration/sqlx-sqlite", "sea-schema/discovery", "sea-schema/writer", "sea-schema/sqlite", "chrono", "uuid", "rust_decimal", "bigdecimal", "time"]
+postgres = ["dep:argon2", "dep:bcrypt", "dep:sea-orm", "dep:sea-orm-migration", "dep:sea-schema", "dep:async-trait", "dep:sqlx", "sea-orm/sqlx-postgres", "sea-orm-migration/sqlx-postgres", "sqlx/tls-rustls-aws-lc-rs", "sea-schema/discovery", "sea-schema/writer", "sea-schema/postgres", "chrono", "uuid", "rust_decimal", "bigdecimal", "time"]
+mysql = ["dep:argon2", "dep:bcrypt", "dep:sea-orm", "dep:sea-orm-migration", "dep:sea-schema", "dep:async-trait", "dep:sqlx", "sea-orm/sqlx-mysql", "sea-orm-migration/sqlx-mysql", "sqlx/tls-rustls-aws-lc-rs", "sea-schema/discovery", "sea-schema/writer", "sea-schema/mysql", "chrono", "uuid", "rust_decimal", "bigdecimal", "time"]
 
 # Opening a file without waiting on a pipe put in its place, and the limit on open files.
 [target.'cfg(unix)'.dependencies]

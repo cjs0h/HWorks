@@ -10,22 +10,24 @@ use heck::{
 use quote::ToTokens;
 use syn::ext::IdentExt;
 use syn::{
-    Attribute, Expr, Fields, GenericArgument, ImplItem, ImplItemFn, Item, ItemImpl, ItemStruct,
-    Lit, PathArguments, Type, UnOp, UseTree,
+    Attribute, Expr, Fields, ImplItem, ImplItemFn, Item, ItemImpl, ItemStruct, Lit, Type, UnOp,
 };
 
 use super::changes::Changes;
-use super::fields::{Field, Kind, Stored};
+use super::columns::{self, Engine, Use, between, squeezed};
+use super::fields::{Field, Kind, Reference, Stored};
+use super::types::{self, parts};
 use super::{entity, manifest};
 
 pub(super) struct Entity {
     pub module: String,
     pub table: String,
-    pub big_id: bool,
-    pub id_column: String,
+    /// The columns of the primary key.
+    pub key: Vec<Field>,
+    pub maker: Maker,
     /// The columns of `created_at` and `updated_at`.
     pub stamps: [String; 2],
-    /// Without `id`, and without the timestamps the entity keeps itself.
+    /// Without the primary key, and without the timestamps the entity keeps itself.
     pub fields: Vec<Field>,
     /// Columns a row may leave out, for a `before_save` of the developer's own to fill.
     pub server: Vec<Field>,
@@ -33,37 +35,61 @@ pub(super) struct Entity {
     pub hooked: Option<String>,
     /// Whether the entity sets `created_at` and `updated_at` when it is written.
     pub timestamps: bool,
-    /// Fields a generator cannot make a value of, as they are not of the types of the table.
-    pub unknown: Vec<Unknown>,
-    /// Fields the model keeps out of what it serializes.
+    /// Fields that are not for every caller: the model keeps them out of what it serializes, or
+    /// they hold a hash.
     pub hidden: Vec<String>,
     /// The line of the entity's file that each column is on, for messages.
     pub lines: BTreeMap<String, usize>,
 }
 
-pub(super) struct Unknown {
-    pub name: String,
-    /// Whether a row may leave it out.
-    pub optional: bool,
-    /// What its column is, known for a `DeriveValueType` newtype over a type of the table, and for
-    /// `hworks::PasswordHash`.
-    pub column: Option<Field>,
-    /// What the column is called in the table.
-    pub stored_as: String,
+/// Who gives a new row its primary key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Maker {
+    Database,
+    /// The `before_save` that `--id uuid` writes.
+    Entity,
+    Caller,
 }
 
 impl Entity {
-    pub fn stamp_columns() -> [String; 2] {
-        ["created_at".to_owned(), "updated_at".to_owned()]
+    /// A new one, of the module's name.
+    pub fn new(module: &str, key: Field, maker: Maker) -> Self {
+        Self {
+            module: module.to_owned(),
+            table: module.to_owned(),
+            key: vec![key],
+            maker,
+            stamps: ["created_at".to_owned(), "updated_at".to_owned()],
+            fields: Vec::new(),
+            server: Vec::new(),
+            hooked: None,
+            timestamps: false,
+            hidden: Vec::new(),
+            lines: BTreeMap::new(),
+        }
     }
 
-    /// Every field whose column is known, for the table.
+    /// Every field but the timestamps the entity keeps itself.
     pub fn columns(&self) -> impl Iterator<Item = &Field> {
-        let wrapped = self
-            .unknown
-            .iter()
-            .filter_map(|field| field.column.as_ref());
-        self.fields.iter().chain(wrapped).chain(&self.server)
+        self.key.iter().chain(&self.fields).chain(&self.server)
+    }
+
+    /// The primary key, when it is one column.
+    pub fn id(&self) -> Option<&Field> {
+        match self.key.as_slice() {
+            [id] => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The place of a column in the entity's file.
+    pub fn place(&self, column: &str) -> String {
+        let id = self.key.first().map(Field::table_column);
+        let line = self
+            .lines
+            .get(column)
+            .or_else(|| self.lines.get(&id.unwrap_or_default()));
+        format!("{}:{}", file(&self.module), line.copied().unwrap_or(1))
     }
 }
 
@@ -77,11 +103,18 @@ const CARRIED: &[&str] = &[
     "auto_increment",
     "column_name",
     "column_type",
+    "comment",
+    "default_expr",
     "default_value",
+    "enum_name",
+    "extra",
     "ignore",
     "indexed",
     "nullable",
     "primary_key",
+    "renamed_from",
+    "save_as",
+    "select_as",
     "unique",
     "unique_key",
 ];
@@ -132,24 +165,24 @@ pub(super) fn read(changes: &Changes, module: &str) -> Result<Entity, String> {
     let case = text(&top, "rename_all");
     let relations = relations(model, module).map_err(|(line, why)| at(line, why))?;
     let hook = before_save(&parsed);
-    let kept = hook.is_some_and(entity::stamps);
-    let newtypes = newtypes(&parsed);
+    let does = hook.map(entity::hook);
+    let kept = does.flatten().is_some_and(|does| does.stamps);
+    // One of the developer's own, which may set anything.
+    let own_hook = does == Some(None);
+    let mysql = manifest::uses_mysql(changes)?;
+    let engines = manifest::engines(changes)?;
+    let on_sqlite = engines.contains(&Engine::Sqlite);
     let mut entity = Entity {
-        module: module.to_owned(),
         table: text(&top, "table_name").unwrap_or_else(|| module.to_owned()),
-        big_id: false,
-        id_column: "id".to_owned(),
-        stamps: Entity::stamp_columns(),
-        fields: Vec::new(),
-        server: Vec::new(),
-        hooked: None,
-        timestamps: false,
-        unknown: Vec::new(),
-        hidden: Vec::new(),
-        lines: BTreeMap::new(),
+        key: Vec::new(),
+        ..Entity::new(
+            module,
+            Field::new("id", Kind::Int, false, false),
+            Maker::Caller,
+        )
     };
     plain_name(&entity.table).map_err(|why| at(line, why))?;
-    let mut has_id = false;
+    let mut counted = false;
     let mut stamps = 0;
     for field in &named.named {
         let Some(ident) = &field.ident else { continue };
@@ -168,94 +201,126 @@ pub(super) fn read(changes: &Changes, module: &str) -> Result<Entity, String> {
             entity.hidden.push(name.clone());
         }
         carried(&set, CARRIED).map_err(refused)?;
-        let (rust, optional) = plain_type(&field.ty);
+        let (ty, optional) = required(&field.ty);
         if has(&set, "nullable") && !optional {
             return Err(refused(
                 "`nullable` needs an `Option` to be carried over".to_owned(),
             ));
         }
+        let variant = text(&set, "enum_name");
+        let named_by = variant.as_ref().filter(|_| case.is_none()).unwrap_or(&name);
         let renamed =
-            text(&set, "column_name").unwrap_or_else(|| column_of(&name, case.as_deref()));
+            text(&set, "column_name").unwrap_or_else(|| column_of(named_by, case.as_deref()));
         plain_name(&renamed).map_err(refused)?;
         entity.lines.insert(renamed.clone(), line);
-        if has(&set, "primary_key") {
-            if name != "id" || has_id || optional || !["i32", "i64"].contains(&rust.as_str()) {
-                let why = "the primary key has to be one `id`, an i32 or an i64";
-                return Err(at(line, why.to_owned()));
-            }
-            if set
-                .iter()
-                .any(|(key, value)| key == "auto_increment" && !is_true(value))
-            {
-                return Err(refused(
-                    "an id that does not count itself cannot be carried over".to_owned(),
-                ));
-            }
-            (has_id, entity.big_id, entity.id_column) = (true, rust == "i64", renamed);
-            continue;
+
+        let described = types::describe(changes, &path, ty)?;
+        if described.hash {
+            entity.hidden.push(name.clone());
         }
-        let stored_as = renamed.clone();
-        let mut stored = Stored {
+        let given = text(&set, "column_type").map(|given| squeezed(&given));
+        if let Some(column) = described.column.as_deref().filter(|_| given.is_none())
+            && mysql
+        {
+            exact_on_mysql(column).map_err(refused)?;
+        }
+        let stored = Stored {
             column: (renamed != name).then(|| renamed.clone()),
+            variant,
             index: has(&set, "indexed"),
             unique_key: text(&set, "unique_key"),
             default: default(&set).map_err(refused)?,
+            comment: literal(&set, "comment"),
+            extra: literal(&set, "extra"),
             ..Stored::default()
         };
-        let column_type = text(&set, "column_type").map(|given| given.replace(' ', ""));
-        let string = "String".to_owned();
-        let wrapped = newtypes
-            .get(&rust)
-            .or_else(|| is_password_hash(&field.ty).then_some(&string));
-        let rust = wrapped.unwrap_or(&rust);
-        let relation = relations.get(&name);
-        let mut kind = match relation {
-            Some(relation) => {
-                let named = name.len() > 3 && name.ends_with("_id");
-                if !named || !["i32", "i64"].contains(&rust.as_str()) {
-                    let why = "the column of a relation has to be `<name>_id`, an i32 or an i64";
-                    return Err(refused(why.to_owned()));
-                }
-                stored.skip_key = relation.skip_key;
-                stored.on_delete.clone_from(&relation.on_delete);
-                stored.on_update.clone_from(&relation.on_update);
-                Some(Kind::Ref {
-                    entity: relation.target.clone(),
-                    big: rust == "i64",
-                })
-            }
-            None => kind(changes, rust, column_type.as_deref(), &mut stored).map_err(refused)?,
+        let is_stamp = described.kind == Kind::Datetime && described.own.is_none() && !optional;
+        let mut value = Field {
+            own: described.own,
+            ..Field::new(&name, described.kind, false, false)
         };
         // Only the marker says that a string is an email or a URL.
         if let Some(marked) = marker(&field.attrs) {
-            if kind != Some(Kind::String) {
+            let text = given.as_deref() == Some("Text");
+            if value.kind != Kind::String || value.own.is_some() || text {
                 let why = "an `hworks:` marker belongs to a `String` column";
                 return Err(refused(why.to_owned()));
             }
-            kind = Some(marked);
+            value.kind = marked;
         }
-        let unique = has(&set, "unique");
-        let keyed = unique || stored.index || stored.unique_key.is_some();
-        if matches!(kind, Some(Kind::Text | Kind::Json))
-            && (keyed || stored.default.is_some())
-            && manifest::uses_mysql(changes)?
-        {
-            let why = "MySQL takes no default and no key on a `Text` or `Json` column: make it a \
-                       `String` with a length";
-            return Err(refused(why.to_owned()));
+        settle(&mut value, given.or(described.column), mysql);
+        let mut column = match relations.get(&name) {
+            None => value,
+            Some(relation) => {
+                let plain = name.strip_suffix("_id").filter(|plain| !plain.is_empty());
+                let mut column = Field::new(plain.unwrap_or(&name), Kind::Int, false, false);
+                column.stored.skip_key = relation.skip_key;
+                column.stored.on_delete.clone_from(&relation.on_delete);
+                column.stored.on_update.clone_from(&relation.on_update);
+                column.kind = Kind::Ref(Box::new(Reference {
+                    entity: relation.target.clone(),
+                    column: name.clone(),
+                    to: relation.to.clone(),
+                    id: value,
+                }));
+                column
+            }
+        };
+        (column.optional, column.unique) = (optional, has(&set, "unique"));
+        column.stored = Stored {
+            column_type: column.stored.column_type,
+            length: column.stored.length,
+            digits: column.stored.digits,
+            on_sqlite,
+            skip_key: column.stored.skip_key,
+            on_delete: column.stored.on_delete,
+            on_update: column.stored.on_update,
+            ..stored
+        };
+
+        let is_key = has(&set, "primary_key");
+        let counts = match set.iter().find(|(key, _)| key == "auto_increment") {
+            Some((_, value)) => is_true(value),
+            // As `DeriveEntityModel` has it.
+            None => !["String", "Uuid"]
+                .iter()
+                .any(|kind| parts(ty).is_some_and(|(name, _)| name.ends_with(kind))),
+        };
+        if let Some(column_type) = column.column_type(mysql) {
+            let used = Use {
+                keyed: is_key || column.is_keyed() || column.stored.index,
+                default: column.stored.default.is_some(),
+                counted: is_key && counts,
+            };
+            for &engine in &engines {
+                if let Some(why) = columns::refused(engine, &column_type, used) {
+                    return Err(refused(why));
+                }
+            }
+        }
+        if is_key {
+            if optional {
+                return Err(refused("a primary key cannot be an `Option`".to_owned()));
+            }
+            counted = counts;
+            entity.key.push(column);
+            continue;
         }
         let stamp = ["created_at", "updated_at"]
             .iter()
             .position(|stamp| *stamp == name);
-        if let Some(number) = stamp.filter(|_| kept && rust == "DateTimeUtc" && !optional) {
+        if let Some(number) = stamp.filter(|_| kept && is_stamp) {
             entity.stamps[number] = renamed;
             stamps += 1;
             continue;
         }
         // What a `before_save` of the developer's own fills, a request must not set. Whether it
         // does cannot be read, so a row has to be able to do without.
-        let filled = stamp.is_some() && hook.is_some() && !kept;
-        if filled && !optional && stored.default.is_none() {
+        if stamp.is_none() || !own_hook {
+            entity.fields.push(column);
+        } else if optional || column.stored.default.is_some() {
+            entity.server.push(column);
+        } else {
             entity.hooked.get_or_insert_with(|| {
                 refused(
                     "`before_save` is not the one `--timestamps` writes, so it cannot be told \
@@ -264,33 +329,14 @@ pub(super) fn read(changes: &Changes, module: &str) -> Result<Entity, String> {
                         .to_owned(),
                 )
             });
-        }
-        let column = kind.map(|kind| {
-            // A reference gets its `_id` back from `Field::column`.
-            let plain = match kind {
-                Kind::Ref { .. } => name.trim_end_matches("_id"),
-                _ => name.as_str(),
-            };
-            Field {
-                stored,
-                ..Field::new(plain, kind, optional, unique)
-            }
-        });
-        match column {
-            Some(column) if filled && (optional || column.stored.default.is_some()) => {
-                entity.server.push(column);
-            }
-            Some(column) if wrapped.is_none() => entity.fields.push(column),
-            column => entity.unknown.push(Unknown {
-                name,
-                stored_as,
-                optional,
-                column,
-            }),
+            entity.fields.push(column);
         }
     }
-    if !has_id {
-        return Err(at(line, "there is no primary key `id`".to_owned()));
+    if entity.key.is_empty() {
+        return Err(at(
+            line,
+            "no field of `Model` is the `primary_key`".to_owned(),
+        ));
     }
     if stamps != 0 && stamps != 2 {
         let why = "`before_save` sets the timestamps, but only one of `created_at` and \
@@ -298,88 +344,63 @@ pub(super) fn read(changes: &Changes, module: &str) -> Result<Entity, String> {
         return Err(at(line, why.to_owned()));
     }
     entity.timestamps = stamps == 2;
+    // Of several columns the database counts none.
+    entity.maker = match does.flatten() {
+        _ if entity.key.len() == 1 && counted => Maker::Database,
+        Some(does) if does.id => Maker::Entity,
+        _ => Maker::Caller,
+    };
     Ok(entity)
 }
 
-// The kind of a field of the type `rust`, `None` for a type the generators do not know. What
-// its `column_type` says of a length or of digits goes into `stored`.
-fn kind(
-    changes: &Changes,
-    rust: &str,
-    column_type: Option<&str>,
-    stored: &mut Stored,
-) -> Result<Option<Kind>, String> {
-    let cannot = |given: &str| {
-        Err(format!(
-            "`column_type = {given:?}` cannot be carried over for a `{rust}`"
-        ))
+// MySQL would keep less of some types than they hold, without a word, so there the entity has to
+// say which column it wants.
+fn exact_on_mysql(column: &str) -> Result<(), String> {
+    let (what, column) = match column {
+        "Decimal(None)" => (
+            "a decimal without its digits drops what follows the point",
+            "Decimal(Some((16, 4)))",
+        ),
+        "TimestampWithTimeZone" => (
+            "a date and time without it drops fractions and ends in 2038",
+            "custom(\\\"datetime(6)\\\")",
+        ),
+        "DateTime" => (
+            "a date and time without it drops fractions",
+            "custom(\\\"datetime(6)\\\")",
+        ),
+        "Time" => (
+            "a time without it drops fractions",
+            "custom(\\\"time(6)\\\")",
+        ),
+        _ => return Ok(()),
     };
-    let (kind, usual) = match rust {
-        "String" => {
-            let Some(given) = column_type else {
-                return Ok(Some(Kind::String));
-            };
-            if given == "Text" {
-                return Ok(Some(Kind::Text));
-            }
-            if given == "String(StringLen::None)" {
-                return Ok(Some(Kind::String));
-            }
-            let length = given
-                .strip_prefix("String(StringLen::N(")
-                .and_then(|rest| rest.strip_suffix("))"))
-                .and_then(|length| length.parse().ok())
-                .filter(|&length| length > 0);
-            let Some(length) = length else {
-                return cannot(given);
-            };
-            stored.length = Some(length);
-            return Ok(Some(Kind::String));
+    Err(format!(
+        "on MySQL {what}: give it column_type = \"{column}\""
+    ))
+}
+
+// Gives a field its column: the kind where it says more than the type of Rust, with the length
+// or the digits, and the column itself where it is not the usual one of the kind.
+fn settle(field: &mut Field, column: Option<String>, mysql: bool) {
+    let Some(column) = column else { return };
+    let length = between(&column, "String(StringLen::N(", "))");
+    match &field.kind {
+        Kind::String if column == "Text" => field.kind = Kind::Text,
+        Kind::Json if column == "JsonBinary" => field.kind = Kind::Jsonb,
+        Kind::String | Kind::Email | Kind::Url => {
+            field.stored.length = length.and_then(|length| length.parse().ok());
         }
-        "Decimal" => {
-            let digits = column_type
-                .and_then(|given| given.strip_prefix("Decimal(Some(("))
-                .and_then(|rest| rest.strip_suffix(")))"))
+        Kind::Decimal => {
+            field.stored.digits = between(&column, "Decimal(Some((", ")))")
                 .and_then(|digits| digits.split_once(','))
-                .and_then(|(p, s)| Some((p.parse::<u32>().ok()?, s.parse::<u32>().ok()?)))
-                // SQLite takes no more, and keeps 15 digits.
-                .filter(|&(precision, scale)| {
-                    precision > 0 && precision <= 16 && scale <= precision && scale <= 15
-                });
-            let Some(digits) = digits else {
-                return Err("a `Decimal` needs its digits, at most 16: give it \
-                     column_type = \"Decimal(Some((16, 4)))\""
-                    .to_owned());
-            };
-            stored.digits = Some(digits);
-            return Ok(Some(Kind::Decimal));
+                .and_then(|(all, after)| Some((all.parse().ok()?, after.parse().ok()?)));
         }
-        "DateTimeUtc" => {
-            let exact = column_type == Some("custom(\"datetime(6)\")");
-            if !exact && manifest::uses_mysql(changes)? {
-                return Err(
-                    "on MySQL a date and time without it drops fractions and ends in 2038: give it \
-                     column_type = \"custom(\\\"datetime(6)\\\")\""
-                        .to_owned(),
-                );
-            }
-            if exact {
-                return Ok(Some(Kind::Datetime));
-            }
-            (Kind::Datetime, "TimestampWithTimeZone")
-        }
-        "i32" => (Kind::Int, "Integer"),
-        "i64" => (Kind::Bigint, "BigInteger"),
-        "f64" => (Kind::Float, "Double"),
-        "bool" => (Kind::Bool, "Boolean"),
-        "Uuid" => (Kind::Uuid, "Uuid"),
-        "Date" => (Kind::Date, "Date"),
-        "Json" => (Kind::Json, "Json"),
-        _ => return Ok(None),
-    };
-    match column_type {
-        Some(given) if given != usual => cannot(given),
-        _ => Ok(Some(kind)),
+        _ => {}
+    }
+    let usual = field.column_type(mysql).map(|usual| squeezed(&usual));
+    if usual.as_ref() != Some(&column) {
+        field.stored.column_type = Some(column);
     }
 }
 
@@ -413,8 +434,11 @@ fn carried(settings: &[Setting], known: &[&str]) -> Result<(), String> {
     }
 }
 
-// `default_value` as code, when it is a literal.
+// `default_value` as code, when it is a literal, or the expression of `default_expr`.
 fn default(settings: &[Setting]) -> Result<Option<String>, String> {
+    if let Some(expression) = text(settings, "default_expr") {
+        return Ok(Some(expression));
+    }
     let Some((_, value)) = settings.iter().find(|(key, _)| key == "default_value") else {
         return Ok(None);
     };
@@ -429,6 +453,12 @@ fn default(settings: &[Setting]) -> Result<Option<String>, String> {
         Some(value) if literal => Ok(Some(value.to_token_stream().to_string())),
         _ => Err("`default_value` that is not a literal cannot be carried over".to_owned()),
     }
+}
+
+// The text of a setting as the entity writes it, quotes and all.
+fn literal(settings: &[Setting], key: &str) -> Option<String> {
+    let (_, value) = settings.iter().find(|(name, _)| name == key)?;
+    Some(value.as_ref()?.to_token_stream().to_string())
 }
 
 // A table or a column becomes part of generated code and of file names.
@@ -504,79 +534,6 @@ fn marker(attrs: &[Attribute]) -> Option<Kind> {
     })
 }
 
-// The `struct Name(Type);` newtypes of the file that sea_orm stores as their type, by name, and
-// the names it imports `hworks::PasswordHash` under.
-fn newtypes(file: &syn::File) -> HashMap<String, String> {
-    let derived = |attr: &Attribute| {
-        let mut found = false;
-        if attr.path().is_ident("derive") {
-            // A list this cannot read derives nothing that matters here.
-            let _ = attr.parse_nested_meta(|meta| {
-                let last = meta.path.segments.last();
-                found |= last.is_some_and(|last| last.ident == "DeriveValueType");
-                Ok(())
-            });
-        }
-        found
-    };
-    let imported = file.items.iter().flat_map(|item| match item {
-        Item::Use(import) => password_hashes(&import.tree),
-        _ => Vec::new(),
-    });
-    file.items
-        .iter()
-        .filter_map(|item| {
-            let Item::Struct(newtype) = item else {
-                return None;
-            };
-            let Fields::Unnamed(fields) = &newtype.fields else {
-                return None;
-            };
-            if fields.unnamed.len() != 1 || !newtype.attrs.iter().any(derived) {
-                return None;
-            }
-            let (inner, optional) = plain_type(&fields.unnamed.first()?.ty);
-            (!optional).then(|| (newtype.ident.to_string(), inner))
-        })
-        .chain(imported.map(|name| (name, "String".to_owned())))
-        .collect()
-}
-
-// The names `use hworks::..` gives to `PasswordHash`.
-fn password_hashes(import: &UseTree) -> Vec<String> {
-    let UseTree::Path(path) = import else {
-        return Vec::new();
-    };
-    if path.ident != "hworks" {
-        return Vec::new();
-    }
-    let items = match path.tree.as_ref() {
-        UseTree::Group(group) => group.items.iter().collect(),
-        one => vec![one],
-    };
-    items
-        .into_iter()
-        .filter_map(|item| match item {
-            UseTree::Name(used) if used.ident == "PasswordHash" => Some(used.ident.to_string()),
-            UseTree::Rename(used) if used.ident == "PasswordHash" => Some(used.rename.to_string()),
-            _ => None,
-        })
-        .collect()
-}
-
-// Written out, as `hworks::PasswordHash` or in an `Option`.
-fn is_password_hash(ty: &Type) -> bool {
-    match parts(ty) {
-        Some((name, Some(inner))) if name == "Option" => is_password_hash(inner),
-        _ => matches!(ty, Type::Path(written) if written
-            .path
-            .segments
-            .iter()
-            .map(|segment| segment.ident.to_string())
-            .eq(["hworks", "PasswordHash"])),
-    }
-}
-
 // A setting of `#[sea_orm(..)]`: its key, and its value when it has one.
 type Setting = (String, Option<Expr>);
 
@@ -625,28 +582,11 @@ fn is_true(value: &Option<Expr>) -> bool {
     }
 }
 
-// The last segment of a type's path, and the first of its type arguments.
-fn parts(ty: &Type) -> Option<(String, Option<&Type>)> {
-    let Type::Path(path) = ty else { return None };
-    let last = path.path.segments.last()?;
-    let argument = match &last.arguments {
-        PathArguments::AngleBracketed(given) => given.args.iter().find_map(|a| match a {
-            GenericArgument::Type(ty) => Some(ty),
-            _ => None,
-        }),
-        _ => None,
-    };
-    Some((last.ident.to_string(), argument))
-}
-
-fn plain_type(ty: &Type) -> (String, bool) {
+// The type without an `Option` around it, and whether there is one.
+fn required(ty: &Type) -> (&Type, bool) {
     match parts(ty) {
-        Some((name, Some(inner))) if name == "Option" => match parts(inner) {
-            Some((inner, None)) => (inner, true),
-            _ => (String::new(), true),
-        },
-        Some((name, None)) => (name, false),
-        _ => (String::new(), false),
+        Some((name, Some(inner))) if name == "Option" => (inner, true),
+        _ => (ty, false),
     }
 }
 
@@ -656,6 +596,8 @@ fn relation_type(ty: &Type) -> bool {
 
 struct Relation {
     target: String,
+    // The field it points to.
+    to: String,
     skip_key: bool,
     on_delete: Option<String>,
     on_update: Option<String>,
@@ -699,9 +641,9 @@ fn relations(
             .iter()
             .find(|name| **name == from || name.to_upper_camel_case() == from)
             .ok_or_else(|| why(format!("`from = \"{from}\"` names no field of `Model`")))?;
-        if !matches!(text(&set, "to").as_deref(), Some("id" | "Id")) {
-            return Err(cannot("a `to` that is not `id`"));
-        }
+        let to = text(&set, "to")
+            .filter(|to| !to.contains([',', '(']))
+            .ok_or_else(|| cannot("a `to` that is not one column"))?;
         let action = |key: &str| match text(&set, key) {
             Some(action)
                 if ["Cascade", "NoAction", "Restrict", "SetDefault", "SetNull"]
@@ -715,6 +657,7 @@ fn relations(
         let target = target(&field.ty, module).ok_or_else(|| cannot("its type"))?;
         let relation = Relation {
             target,
+            to: to.to_snake_case(),
             skip_key: has(&set, "skip_fk"),
             on_delete: action("on_delete")?,
             on_update: action("on_update")?,
@@ -781,50 +724,131 @@ mod tests {
 
         let entity = read(&Changes::start(&folder), "item").unwrap();
 
-        assert!(entity.fields.is_empty());
-        let columns: Vec<String> = entity.columns().map(Field::migration_column).collect();
         assert_eq!(
-            columns,
+            made(&entity),
             [
                 "text_null(\"code\").unique_key().take()",
-                "big_integer(\"count\")"
+                "big_integer(\"count\")",
+                // Its column is not to be told, and the others do not stop at that.
+                "",
+                "ColumnDef::new_with_type(\"odd\", ColumnType::VarBinary(StringLen::None))\
+                 .not_null()",
             ]
         );
-        let names: Vec<&str> = entity.unknown.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, ["code", "count", "plain", "odd"]);
+        assert_eq!(entity.place("plain"), "src/entities/item.rs:15");
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    // The columns of a migration, without the primary key.
+    fn made(entity: &Entity) -> Vec<String> {
+        let fields = entity.fields.iter().chain(&entity.server);
+        fields
+            .map(|field| field.migration_column(false).unwrap_or_default())
+            .collect()
     }
 
     const HWORKS: &str = "[package]\nname = \"p\"\n\n[dependencies]\nhworks = \"0.1\"\n";
 
     #[test]
-    fn the_password_hash_of_hworks_is_a_column_of_text() {
-        for (import, written) in [
-            ("use hworks::PasswordHash;\n", "PasswordHash"),
-            ("use ::hworks::{PasswordHash, Principal};\n", "PasswordHash"),
-            ("use hworks::PasswordHash as Hash;\n", "Hash"),
-            ("", "hworks::PasswordHash"),
-            ("", "::hworks::PasswordHash"),
+    fn a_hash_of_hworks_is_a_column_no_caller_sees() {
+        let body = "use hworks::PasswordHash;\n".to_owned()
+            + &model("", "pub password_hash: Option<PasswordHash>,\n");
+        let read = entity(&body, false).unwrap();
+        assert_eq!(made(&read), ["string_null(\"password_hash\")"]);
+        assert_eq!(read.hidden, ["password_hash"]);
+    }
+
+    #[test]
+    fn the_primary_key_is_whatever_the_entity_says() {
+        let hook = "#[async_trait::async_trait]\nimpl ActiveModelBehavior for ActiveModel {\n\
+                    async fn before_save<C>(mut self, _: &C, insert: bool) -> \
+                    Result<Self, DbErr>\nwhere\nC: sea_orm::ConnectionTrait,\n{\n\
+                    if insert && self.id.is_not_set() {\n\
+                    self.id = sea_orm::Set(Uuid::new_v4());\n}\nOk(self)\n}\n}\n";
+        for (key, more, kinds, maker) in [
+            (
+                "#[sea_orm(primary_key)]\npub id: i64,\n",
+                "",
+                &[Kind::Bigint][..],
+                Maker::Database,
+            ),
+            (
+                "#[sea_orm(primary_key, auto_increment = false)]\npub id: i32,\n",
+                "",
+                &[Kind::Int],
+                Maker::Caller,
+            ),
+            (
+                "#[sea_orm(primary_key)]\npub id: Uuid,\n",
+                "",
+                &[Kind::Uuid],
+                Maker::Caller,
+            ),
+            (
+                "#[sea_orm(primary_key, auto_increment = false)]\npub id: Uuid,\n",
+                hook,
+                &[Kind::Uuid],
+                Maker::Entity,
+            ),
+            (
+                "#[sea_orm(primary_key)]\npub code: String,\n",
+                "",
+                &[Kind::String],
+                Maker::Caller,
+            ),
+            // The database counts none of several.
+            (
+                "#[sea_orm(primary_key)]\npub a: i32,\n#[sea_orm(primary_key)]\npub b: Date,\n",
+                "",
+                &[Kind::Int, Kind::Date],
+                Maker::Caller,
+            ),
         ] {
-            let fields = format!("pub password_hash: Option<{written}>,\n");
-            let body = format!("{import}{}", model("", &fields));
-
+            let body = format!("{PLAIN}\npub struct Model {{\n{key}pub size: i32,\n}}\n{more}");
             let read = entity(&body, false).unwrap();
+            let found: Vec<Kind> = read.key.iter().map(|field| field.kind.clone()).collect();
+            assert_eq!(found, kinds, "{key}");
+            assert_eq!(read.maker, maker, "{key}");
+            assert_eq!(read.fields.len(), 1, "{key}");
+        }
+        let none = format!("{PLAIN}\npub struct Model {{\npub size: i32,\n}}\n");
+        assert!(
+            entity(&none, false)
+                .err()
+                .unwrap()
+                .contains("`primary_key`")
+        );
+    }
 
-            let columns: Vec<String> = read.columns().map(Field::migration_column).collect();
-            assert_eq!(columns, ["string_null(\"password_hash\")"], "{written}");
-            // No generator can make a value of one.
-            assert!(read.fields.is_empty(), "{written}");
-        }
-        // The name alone says nothing.
-        for import in ["", "use other::PasswordHash;\n"] {
-            let body = format!(
-                "{import}{}",
-                model("", "pub password_hash: PasswordHash,\n")
-            );
-            let read = entity(&body, false).unwrap();
-            assert_eq!(read.columns().count(), 0, "{import}");
-        }
+    #[test]
+    fn a_column_is_what_the_entity_writes_and_not_only_what_a_command_would_write() {
+        let fields = "#[sea_orm(column_type = \"TinyInteger\")]\npub a: i32,\n\
+                      #[sea_orm(column_type = \"custom(\\\"citext\\\")\", unique)]\npub b: String,\n\
+                      #[sea_orm(column_type = \"Decimal(Some((30, 10)))\")]\npub c: Decimal,\n\
+                      pub d: Decimal,\npub e: u64,\npub f: Vec<u8>,\n\
+                      #[sea_orm(column_type = \"JsonBinary\")]\npub g: Json,\n\
+                      #[sea_orm(default_expr = \"Expr::current_timestamp()\")]\npub h: DateTimeUtc,\n\
+                      #[sea_orm(comment = \"what it is\", extra = \"CHECK (i > 0)\")]\npub i: i32,\n\
+                      #[sea_orm(enum_name = \"Second\")]\npub j: i32,\n";
+
+        let read = entity(&model(PLAIN, fields), false).unwrap();
+
+        assert_eq!(
+            made(&read),
+            [
+                "tiny_integer(\"a\")",
+                "custom(\"b\", \"citext\").unique_key().take()",
+                "decimal_len(\"c\", 30, 10)",
+                "decimal(\"d\")",
+                "big_unsigned(\"e\")",
+                "ColumnDef::new_with_type(\"f\", ColumnType::VarBinary(StringLen::None)).not_null()",
+                "json_binary(\"g\")",
+                "timestamp_with_time_zone(\"h\").default(Expr::current_timestamp()).take()",
+                "integer(\"i\").comment(\"what it is\").extra(\"CHECK (i > 0)\").take()",
+                "integer(\"second\")",
+            ]
+        );
+        assert_eq!(read.fields[9].variant(), "Second");
     }
 
     fn entity(body: &str, mysql: bool) -> Result<Entity, String> {
@@ -864,9 +888,8 @@ mod tests {
         let entity = entity(&body, false).unwrap();
 
         assert_eq!(entity.table, "items");
-        let columns: Vec<String> = entity.columns().map(Field::migration_column).collect();
         assert_eq!(
-            columns,
+            made(&entity),
             [
                 // Nothing is made of a name.
                 "string(\"homeUrl\")",
@@ -892,21 +915,6 @@ mod tests {
         let plain = "#[sea_orm(table_name = \"item\")]";
         for (field, mysql, names) in [
             (
-                "#[sea_orm(comment = \"x\")]\npub a: i32,\n",
-                false,
-                "comment",
-            ),
-            (
-                "#[sea_orm(default_expr = \"x\")]\npub a: i32,\n",
-                false,
-                "default_expr",
-            ),
-            (
-                "#[sea_orm(enum_name = \"B\")]\npub a: i32,\n",
-                false,
-                "enum_name",
-            ),
-            (
                 "#[sea_orm(default_value = X)]\npub a: i32,\n",
                 false,
                 "default_value",
@@ -917,20 +925,15 @@ mod tests {
                 false,
                 "\"a b\"",
             ),
-            (
-                "#[sea_orm(column_type = \"TinyInteger\")]\npub a: i32,\n",
-                false,
-                "TinyInteger",
-            ),
-            ("pub a: Decimal,\n", false, "Decimal(Some((16, 4)))"),
-            (
-                "#[sea_orm(column_type = \"Decimal(Some((30, 10)))\")]\npub a: Decimal,\n",
-                false,
-                "16",
-            ),
+            ("pub a: Decimal,\n", true, "Decimal(Some((16, 4)))"),
             ("pub a: DateTimeUtc,\n", true, "datetime(6)"),
+            ("pub a: DateTime,\n", true, "datetime(6)"),
+            ("pub a: Option<Time>,\n", true, "time(6)"),
+            ("pub a: BigDecimal,\n", true, "Decimal(Some((16, 4)))"),
+            ("pub a: TimeDateTime,\n", true, "datetime(6)"),
+            ("pub a: Vec<i32>,\n", true, "`Array`"),
             (
-                "pub a_id: i32,\n#[sea_orm(belongs_to, from = \"a_id\", to = \"code\")]\n\
+                "pub a_id: i32,\n#[sea_orm(belongs_to, from = \"a_id\", to = \"(a, b)\")]\n\
                  pub a: BelongsTo<super::user::Entity>,\n",
                 false,
                 "`to`",
@@ -955,6 +958,11 @@ mod tests {
             let body = model(attributes, "pub a: i32,\n") + more;
             let error = entity(&body, false).err().unwrap();
             assert!(error.contains(names), "{error}");
+        }
+        // Said, it is what the developer wants.
+        for column in ["DateTime", "custom(\\\"datetime(3)\\\")"] {
+            let field = format!("#[sea_orm(column_type = \"{column}\")]\npub a: DateTimeUtc,\n");
+            assert!(entity(&model(plain, &field), true).is_ok(), "{column}");
         }
         assert!(entity(&model(plain, "pub a: DateTimeUtc,\n"), false).is_ok());
     }
@@ -983,7 +991,7 @@ mod tests {
         let own = behavior("let _ = insert;");
         let read = entity(&(model(PLAIN, stamps) + &own), false).unwrap();
         assert!(!read.timestamps);
-        assert_eq!(read.columns().count(), 2);
+        assert_eq!(read.fields.len(), 2);
         let why = read.hooked.unwrap();
         assert!(
             why.starts_with("src/entities/item.rs:5: field `created_at`"),
@@ -1028,9 +1036,8 @@ mod tests {
                 Kind::Url
             ]
         );
-        let columns: Vec<String> = read.columns().map(Field::migration_column).collect();
         assert_eq!(
-            columns,
+            made(&read),
             [
                 "string_len(\"a\", 254)",
                 "string_len(\"b\", 768)",
@@ -1058,10 +1065,18 @@ mod tests {
                  pub user: BelongsTo<super::user::Entity>,\n"
             )
         };
-        for (from, to) in [("user_id", "id"), ("UserId", "Id")] {
+        for (from, to, wanted) in [
+            ("user_id", "id", "id"),
+            ("UserId", "Id", "id"),
+            // Any column of the other table that a key can point to.
+            ("user_id", "short_code", "short_code"),
+        ] {
             let read = entity(&model(PLAIN, &related(from, to)), false).unwrap();
             assert_eq!(read.fields[0].column(), "user_id", "{from}");
-            assert!(matches!(read.fields[0].kind, Kind::Ref { .. }), "{from}");
+            let Kind::Ref(reference) = &read.fields[0].kind else {
+                panic!("{from} is no reference");
+            };
+            assert_eq!(reference.to, wanted, "{from}");
         }
         let error = entity(&model(PLAIN, &related("Owner", "id")), false)
             .err()

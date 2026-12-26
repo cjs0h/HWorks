@@ -7,6 +7,7 @@ mod add;
 mod auth;
 mod chain;
 mod changes;
+mod columns;
 mod entity;
 mod fields;
 mod files;
@@ -23,6 +24,7 @@ mod parts;
 mod project;
 mod reader;
 mod resource;
+mod types;
 
 pub use add::{Add, add};
 pub use make::{Make, make};

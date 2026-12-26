@@ -11,10 +11,10 @@ use syn::spanned::Spanned;
 use syn::{Expr, ImplItem, Item, Stmt};
 
 use super::changes::Changes;
-use super::fields::{Field, Kind};
+use super::fields::{Field, Kind, Reference};
 use super::history::{self, FOLDER, History, MIGRATOR, stem};
 use super::names::{is_identifier, is_snake_case, snake};
-use super::reader::{self, Entity};
+use super::reader::{self, Entity, Maker};
 use super::{chain, entity, manifest, modules};
 
 pub(super) const EXAMPLE: &str = "It adds the columns that entities have and their migrations do \
@@ -123,7 +123,7 @@ fn targets(
     added: &mut Added,
 ) -> Result<(), String> {
     for field in entity.columns() {
-        if let Kind::Ref { entity: module, .. } = &field.kind {
+        if let Some(module) = field.target() {
             create_missing(changes, module, seen, added)?;
         }
     }
@@ -161,10 +161,17 @@ fn create_missing(
         targets(changes, &target, seen, added)?;
         return extend(changes, &target, added);
     }
-    if target.unknown.iter().any(|field| field.column.is_none()) {
+    let mysql = manifest::uses_mysql(changes)?;
+    let untold: Vec<&Field> = target
+        .columns()
+        .filter(|field| field.column_type(mysql).is_none())
+        .collect();
+    if !untold.is_empty() {
+        for field in untold {
+            changes.next_step(tell(&target, field));
+        }
         changes.next_step(format!(
-            "no migration creates the table `{}`: write one and list it before those that point \
-             to it",
+            "then run this again: until then no migration creates the table `{}`",
             target.table
         ));
         return Ok(());
@@ -172,6 +179,17 @@ fn create_missing(
     targets(changes, &target, seen, added)?;
     let content = table(changes, &target, true)?;
     add(changes, &format!("create_{}", target.table), &content)
+}
+
+// What to write where the type of a field does not say what its column is.
+fn tell(entity: &Entity, field: &Field) -> String {
+    format!(
+        "{}: the column of `{}: {}` is not known: say it with `#[sea_orm(column_type = \"..\")]`, \
+         such as \"Text\" or \"custom(\\\"citext\\\")\"",
+        entity.place(&field.table_column()),
+        field.column(),
+        field.rust_type()
+    )
 }
 
 // The modules of `src/entities` that hold a `Model`.
@@ -267,16 +285,11 @@ fn extend(changes: &mut Changes, entity: &Entity, added: &mut Added) -> Result<(
     let history = history::read(changes, &entity.table)?;
     let mysql = manifest::uses_mysql(changes)?;
     let table = &entity.table;
-    let file = format!("src/entities/{}.rs", entity.module);
-    let line = |column: &str| {
-        let line = entity.lines.get(column).or_else(|| entity.lines.get("id"));
-        format!("{file}:{}", line.copied().unwrap_or(1))
-    };
     let by_hand = |column: &str, why: &str| {
         Err(format!(
             "{}: {why}: write that migration by hand (`cargo hworks make migration \
              change_{table} --empty`)",
-            line(column)
+            entity.place(column)
         ))
     };
 
@@ -285,8 +298,15 @@ fn extend(changes: &mut Changes, entity: &Entity, added: &mut Added) -> Result<(
     let mut missing = Vec::new();
     for &field in &columns {
         let name = field.table_column();
+        let is_key = entity.key.iter().any(|key| key.table_column() == name);
         if !history.named.contains(&name) {
-            missing.push(field);
+            // What the migrations do not say of a key is not taken for a new one.
+            if !is_key {
+                missing.push(field);
+            } else if history.unread.is_none() && !history.named.is_empty() {
+                let why = format!("no migration makes `{name}`, a column of the primary key");
+                return by_hand(&name, &why);
+            }
             continue;
         }
         if history.by_hand.contains(&name) {
@@ -298,7 +318,8 @@ fn extend(changes: &mut Changes, entity: &Entity, added: &mut Added) -> Result<(
             columns.iter().filter(keyed).count() == 1
         });
         if let Some((found, made_by)) = history.defined.get(&name).and_then(|all| all.last())
-            && let Some((_, wanted)) = history::definition(&column(field, mysql))
+            && let Some(wanted) = field.migration_column(mysql)
+            && let Some((_, wanted)) = history::definition(&wanted)
         {
             let unique = found.unique
                 || history
@@ -313,14 +334,9 @@ fn extend(changes: &mut Changes, entity: &Entity, added: &mut Added) -> Result<(
                 return by_hand(&name, &why);
             }
         }
-        let target = match &field.kind {
-            Kind::Ref { entity: module, .. } if !field.stored.skip_key => {
-                Some(target_of(changes, entity, module).0)
-            }
-            _ => None,
-        };
-        let keyed = history.keys.get(&name);
-        if target.is_some_and(|target| keyed != Some(&target)) {
+        let target = keyed(field).map(|reference| target_of(changes, entity, reference).0);
+        let key = history.keys.get(&name);
+        if target.is_some_and(|target| key != Some(&target)) {
             let why = format!("the migrations give `{name}` no foreign key to its table");
             return by_hand(&name, &why);
         }
@@ -332,12 +348,7 @@ fn extend(changes: &mut Changes, entity: &Entity, added: &mut Added) -> Result<(
         }
     }
 
-    let id = &entity.id_column;
-    let kept = |name: &String| {
-        name == id
-            || columns.iter().any(|field| field.table_column() == *name)
-            || entity.unknown.iter().any(|field| field.stored_as == *name)
-    };
+    let kept = |name: &String| columns.iter().any(|field| field.table_column() == *name);
     if let Some((name, all)) = history
         .defined
         .iter()
@@ -347,15 +358,13 @@ fn extend(changes: &mut Changes, entity: &Entity, added: &mut Added) -> Result<(
         let why = format!("`Model` no longer has the column `{name}` that {made_by} made");
         return by_hand(name, &why);
     }
-    for field in &entity.unknown {
-        if field.column.is_none() && !history.named.contains(&field.stored_as) {
-            changes.next_step(format!(
-                "write the migration that adds `{}` to the table `{table}` by hand: {}",
-                field.stored_as,
-                line(&field.stored_as)
-            ));
+    missing.retain(|field| {
+        let told = field.column_type(mysql).is_some();
+        if !told {
+            changes.next_step(tell(entity, field));
         }
-    }
+        told
+    });
     if missing.is_empty() {
         return Ok(());
     }
@@ -372,20 +381,32 @@ fn extend(changes: &mut Changes, entity: &Entity, added: &mut Added) -> Result<(
 // The columns of `created_at` and `updated_at`, when the entity keeps them itself.
 fn stamp_fields(entity: &Entity) -> Vec<Field> {
     let stamps = entity.stamps.iter().filter(|_| entity.timestamps);
-    stamps
-        .map(|name| Field::new(name, Kind::Datetime, false, false))
-        .collect()
+    stamps.map(|name| entity::stamp(name)).collect()
 }
 
-// The table and the id column that a reference to `module` points to.
-fn target_of(changes: &Changes, entity: &Entity, module: &str) -> (String, String) {
-    if module == entity.module {
-        return (entity.table.clone(), entity.id_column.clone());
+// The reference of a field that has a foreign key.
+fn keyed(field: &Field) -> Option<&Reference> {
+    match &field.kind {
+        Kind::Ref(reference) if !field.stored.skip_key => Some(reference),
+        _ => None,
     }
-    reader::read(changes, module).map_or_else(
-        |_| (module.to_owned(), "id".to_owned()),
-        |other| (other.table, other.id_column),
-    )
+}
+
+// The table and the column that a reference points to.
+fn target_of(changes: &Changes, entity: &Entity, reference: &Reference) -> (String, String) {
+    let of = |target: &Entity| {
+        let mut columns = target.columns();
+        let column = columns.find(|field| field.column() == reference.to);
+        let column = column.map_or_else(|| reference.to.clone(), Field::table_column);
+        (target.table.clone(), column)
+    };
+    if reference.entity == entity.module {
+        return of(entity);
+    }
+    match reader::read(changes, &reference.entity) {
+        Ok(target) => of(&target),
+        Err(_) => (reference.entity.clone(), reference.to.clone()),
+    }
 }
 
 // One `alter_table` each, which is all SQLite takes; a unique or other index after its columns.
@@ -412,10 +433,7 @@ fn add_columns(
     wanted.extend(alone);
     for &field in missing {
         let name = field.table_column();
-        let reference = match &field.kind {
-            Kind::Ref { entity: module, .. } if !field.stored.skip_key => Some(module),
-            _ => None,
-        };
+        let reference = keyed(field);
         let why = if !field.optional && field.stored.default.is_none() {
             Some(
                 "rows that are there would have no value: give it a `default_value`, or make it \
@@ -427,14 +445,15 @@ fn add_columns(
             && (field.unique || field.stored.unique_key.is_some())
         {
             Some("rows that are there would all get one value, which cannot be unique")
+        } else if reference.is_some() && field.stored.extra.is_some() {
+            Some("a reference that is added cannot have an `extra`")
         } else {
             None
         };
         if let Some(why) = why {
-            let line = entity.lines.get(&name).copied().unwrap_or(1);
             return Err(format!(
-                "src/entities/{}.rs:{line}: no migration adds the column `{name}`: {why}",
-                entity.module
+                "{}: no migration adds the column `{name}`: {why}",
+                entity.place(&name)
             ));
         }
         // The unique key is an index of its own, which every engine takes afterwards.
@@ -442,14 +461,14 @@ fn add_columns(
             unique: false,
             ..field.clone()
         };
-        let mut definition = column(&plain, mysql);
+        let mut definition = plain.migration_column(mysql).unwrap_or_default();
         let drop = format!(
             "manager\n.alter_table(Table::alter().table(\"{table}\").drop_column(\"{name}\")\
              .to_owned())\n.await?;\n"
         );
         let mut again = String::new();
         let mut key = String::new();
-        if let Some(module) = reference {
+        if let Some(reference) = reference {
             let mut unindex = String::new();
             for (index, columns, _) in &wanted {
                 if columns.contains(&name) {
@@ -471,7 +490,7 @@ fn add_columns(
                  if manager.get_connection().query_one_raw(keyless).await?.is_some() {{\n\
                  {unindex}{drop}}}\n}}\n"
             );
-            let (target, id) = target_of(changes, entity, module);
+            let (target, id) = target_of(changes, entity, reference);
             let mut sql = format!("REFERENCES \\\"{target}\\\" (\\\"{id}\\\")");
             let mut actions = String::new();
             for (method, clause, action) in [
@@ -561,36 +580,30 @@ fn table(changes: &Changes, entity: &Entity, maybe_there: bool) -> Result<String
     let mysql = manifest::uses_mysql(changes)?;
     let table = &entity.table;
     let mut columns = String::new();
-    let key = if entity.big_id {
-        "big_pk_auto"
-    } else {
-        "pk_auto"
-    };
-    let _ = writeln!(columns, ".col({key}(\"{}\"))", entity.id_column);
-    for field in entity.columns() {
-        let _ = writeln!(columns, ".col({})", column(field, mysql));
-    }
-    if entity.timestamps {
-        for name in &entity.stamps {
-            let stamp = Field::new(name, Kind::Datetime, false, false);
-            let _ = writeln!(columns, ".col({})", column(&stamp, mysql));
-        }
-    }
-    for field in entity.columns() {
-        let Kind::Ref { entity: module, .. } = &field.kind else {
-            continue;
-        };
-        if field.stored.skip_key {
-            continue;
-        }
-        let (target, id) = if *module == entity.module {
-            (entity.table.clone(), entity.id_column.clone())
+    let stamps = stamp_fields(entity);
+    let single = entity.key.len() == 1;
+    for (number, field) in entity.columns().chain(&stamps).enumerate() {
+        let made = field.migration_column(mysql).unwrap_or_default();
+        let made = if number == 0 && single {
+            primary(field, made, entity.maker)
         } else {
-            reader::read(changes, module).map_or_else(
-                |_| (module.clone(), "id".to_owned()),
-                |other| (other.table, other.id_column),
-            )
+            made
         };
+        let _ = writeln!(columns, ".col({made})");
+    }
+    if !single {
+        let key: String = entity
+            .key
+            .iter()
+            .map(|field| format!(".col(\"{}\")", field.table_column()))
+            .collect();
+        let _ = writeln!(columns, ".primary_key(Index::create(){key})");
+    }
+    for field in entity.columns() {
+        let Some(reference) = keyed(field) else {
+            continue;
+        };
+        let (target, id) = target_of(changes, entity, reference);
         let mut actions = String::new();
         for (method, action) in [
             ("on_delete", &field.stored.on_delete),
@@ -676,17 +689,22 @@ fn indexes(entity: &Entity) -> Vec<(String, Vec<String>, bool)> {
     indexes
 }
 
-fn column(field: &Field, mysql: bool) -> String {
-    if !(mysql && field.kind == Kind::Datetime) {
-        return field.migration_column();
+// The primary key of one column, `made` as any other column.
+fn primary(field: &Field, made: String, maker: Maker) -> String {
+    let name = field.table_column();
+    let counted = maker == Maker::Database;
+    for (plain, key, counts) in [
+        ("integer", "pk_auto", true),
+        ("big_integer", "big_pk_auto", true),
+        ("uuid", "pk_uuid", false),
+    ] {
+        if counts == counted && made == format!("{plain}(\"{name}\")") {
+            return format!("{key}(\"{name}\")");
+        }
     }
-    let function = if field.optional {
-        "custom_null"
-    } else {
-        "custom"
-    };
-    let (name, kind) = (field.table_column(), entity::MYSQL_DATETIME);
-    field.settled(format!("{function}(\"{name}\", \"{kind}\")"), field.unique)
+    let made = made.trim_end_matches(".take()");
+    let counts = if counted { ".auto_increment()" } else { "" };
+    format!("{made}{counts}.primary_key().take()")
 }
 
 fn source(imports: &str, body: &str) -> String {

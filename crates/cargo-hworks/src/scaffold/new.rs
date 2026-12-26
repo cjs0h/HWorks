@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, ValueEnum};
 
+use super::chain;
 use super::changes::Changes;
 use super::manifest::toml_string;
 use super::names::is_identifier;
@@ -18,6 +19,13 @@ pub struct New {
     db: Database,
     #[arg(
         long,
+        value_enum,
+        value_name = "DB",
+        help = "What the tests run on: the database of --db unless set, or sqlite"
+    )]
+    test_db: Option<Database>,
+    #[arg(
+        long,
         value_name = "dir",
         help = "Depend on the hworks crate in this folder"
     )]
@@ -26,7 +34,7 @@ pub struct New {
     auth: bool,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
 enum Database {
     Sqlite,
     Postgres,
@@ -121,12 +129,37 @@ fn plan(args: &New) -> Result<(Changes, String), String> {
 
     let crate_name = name.replace('-', "_");
     let feature = args.db.feature();
-    // The tests always run on SQLite in memory.
-    let (tests, url) = match args.db {
-        Database::Sqlite => (String::new(), r#".or("sqlite:app.db?mode=rwc")"#),
+    let test_db = args.test_db.unwrap_or(args.db);
+    if test_db != args.db && test_db != Database::Sqlite {
+        return Err(format!(
+            "the tests of a project on {feature} cannot run on {}: --test-db takes {feature}{}",
+            test_db.feature(),
+            if args.db == Database::Sqlite {
+                ""
+            } else {
+                " or sqlite"
+            }
+        ));
+    }
+    let in_memory = r#".or("sqlite::memory:")"#;
+    let (tests, url, test_database) = match args.db {
+        Database::Sqlite => (
+            String::new(),
+            r#".or("sqlite:app.db?mode=rwc")"#,
+            r#".database("sqlite::memory:")"#.to_owned(),
+        ),
+        // SQLite is there in any case, for a run without a server.
         Database::Postgres | Database::Mysql => (
             format!("\n[dev-dependencies]\nhworks = {{ {source}, features = [\"sqlite\"] }}\n"),
             "",
+            format!(
+                r#".test_database(Env("TEST_DATABASE_URL"){})"#,
+                if test_db == Database::Sqlite {
+                    in_memory
+                } else {
+                    ""
+                }
+            ),
         ),
     };
     let manifest = render(
@@ -140,7 +173,12 @@ fn plan(args: &New) -> Result<(Changes, String), String> {
     );
     let main = render(
         MAIN,
-        &[("url", url), ("crate", &crate_name), ("name", name)],
+        &[
+            ("url", url),
+            ("crate", &crate_name),
+            ("name", name),
+            ("tests", &test_database),
+        ],
     );
 
     let files: [(&str, &str); 8] = [
@@ -159,6 +197,9 @@ fn plan(args: &New) -> Result<(Changes, String), String> {
     }
     if args.auth {
         super::auth::plan(&mut changes)?;
+    }
+    if test_db != Database::Sqlite {
+        changes.next_step(chain::server_for_tests(test_db == Database::Mysql));
     }
     check_target(&folder, &mut changes)?;
     Ok((changes, used))

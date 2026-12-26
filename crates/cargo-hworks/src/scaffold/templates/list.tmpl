@@ -45,6 +45,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[cfg_attr(not(feature = "database-tests"), ignore = "database-tests is off")]
     async fn lists_the_notes() {
         let app = crate::test_app().await;
         note::ActiveModel {

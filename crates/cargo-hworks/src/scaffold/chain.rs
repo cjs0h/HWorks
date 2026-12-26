@@ -13,6 +13,14 @@ use super::changes::Changes;
 use super::manifest;
 
 const SECRET: &str = ".jwt(Jwt::hs256(\"a-test-secret-that-is-long-enough-for-hs256\"))";
+// How an application starts that shares nothing with `app()`, its database neither.
+const ISOLATED: &str = ".without_discovery()";
+
+/// The feature of a new project that its tests with a database need.
+const DATABASE_TESTS: &str = "database-tests";
+const TEST: &str = "#[tokio::test]";
+const SWITCH: &str =
+    "#[cfg_attr(not(feature = \"database-tests\"), ignore = \"database-tests is off\")]";
 
 // An `app()` that returns something else, such as an axum router, is not the application.
 fn app_function(file: &syn::File) -> Option<&ItemFn> {
@@ -338,9 +346,11 @@ fn starting_app(changes: &Changes, folder: &str) -> Vec<String> {
 
 /// The statement `let app = ..;` for a test function in `mod tests`, indented as rustfmt leaves
 /// it, without a final newline.
+///
+/// `own` is what an application needs that has only what is tested, for a project without `app()`.
 pub(super) fn test_app(
     changes: &mut Changes,
-    own: Option<&[String]>,
+    own: &[String],
     signed: bool,
 ) -> Result<String, String> {
     let (_, file) = changes.parse(changes.project.root)?;
@@ -348,7 +358,7 @@ pub(super) fn test_app(
         return Ok("        let app = crate::test_app().await;".to_owned());
     }
     let Some(calls) = app_calls(changes)? else {
-        return Ok(isolated(own.unwrap_or_default(), signed));
+        return Ok(isolated(own, signed));
     };
     let mut settings = Vec::new();
     // A setting of several lines goes first, or rustfmt would lay the chain out anew.
@@ -362,18 +372,11 @@ pub(super) fn test_app(
     }
     if calls.contains("database") {
         if manifest::tests_lack_sqlite(changes)? {
-            if let Some(own) = own {
-                changes.next_step(format!(
-                    "the test starts without the database of `app()`, as hworks has no feature \
-                     `sqlite` here: write `#[cfg(test)] pub async fn test_app() -> TestApp` in \
-                     {}, and every test written from then on starts with it",
-                    changes.project.root
-                ));
-                return Ok(isolated(own, signed));
-            }
-            manifest::add_sqlite_to_tests(changes)?;
+            settings.push(".test_database(Env(\"TEST_DATABASE_URL\"))".to_owned());
+            changes.next_step(server_for_tests(manifest::uses_mysql(changes)?));
+        } else {
+            settings.push(".database(\"sqlite::memory:\")".to_owned());
         }
-        settings.push(".database(\"sqlite::memory:\")".to_owned());
     }
     if calls.contains("jwt") || (signed && !calls.contains("cookie_auth")) {
         settings.push(SECRET.to_owned());
@@ -381,8 +384,51 @@ pub(super) fn test_app(
     Ok(statement("crate::app()", &settings))
 }
 
+/// Whether a test that a generator writes runs on SQLite.
+pub(super) fn tests_use_sqlite(changes: &Changes) -> Result<bool, String> {
+    let (_, file) = changes.parse(changes.project.root)?;
+    if let Some(function) = test_function(&file) {
+        return Ok(function.to_token_stream().to_string().contains("\"sqlite:"));
+    }
+    let database = app_calls(changes)?.is_some_and(|calls| calls.contains("database"));
+    Ok(database && !manifest::tests_lack_sqlite(changes)?)
+}
+
+/// What to do before `cargo test` where the tests run on a server.
+pub(super) fn server_for_tests(mysql: bool) -> String {
+    let url = match mysql {
+        true => "mysql://root:password@127.0.0.1/mysql",
+        false => "postgres://postgres:password@127.0.0.1/postgres",
+    };
+    format!(
+        "before `cargo test`, set TEST_DATABASE_URL to the URL of a server on which the tests may \
+         create databases, such as {url}: each test gets a new one, and nothing else on the \
+         server is touched"
+    )
+}
+
+/// `source`, its tests ignored without the feature `database-tests` if they use a database and
+/// the project has the feature.
+pub(super) fn switched(changes: &Changes, source: String) -> Result<String, String> {
+    if !source.contains(TEST)
+        || source.contains(ISOLATED)
+        || !manifest::has_feature(changes, DATABASE_TESTS)?
+        || !app_calls(changes)?.is_some_and(|calls| calls.contains("database"))
+    {
+        return Ok(source);
+    }
+    let switched = source.split_inclusive('\n').map(|line| {
+        if line.trim() == TEST {
+            format!("{line}{}", line.replace(TEST, SWITCH))
+        } else {
+            line.to_owned()
+        }
+    });
+    Ok(switched.collect())
+}
+
 pub(super) fn isolated(own: &[String], signed: bool) -> String {
-    let mut settings = vec![".without_discovery()".to_owned()];
+    let mut settings = vec![ISOLATED.to_owned()];
     settings.extend_from_slice(own);
     if signed {
         settings.push(SECRET.to_owned());

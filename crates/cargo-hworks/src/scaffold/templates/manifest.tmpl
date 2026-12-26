@@ -3,6 +3,11 @@ name = "@@name@@"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["database-tests"]
+# The tests that use a database. To leave them out: cargo test --no-default-features
+database-tests = []
+
 [dependencies]
 hworks = { @@hworks@@, features = ["@@db@@"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

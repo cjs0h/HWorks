@@ -32,6 +32,7 @@ fn run(program: &str, folder: &Path, arguments: &[&str]) -> String {
         .env_remove("DATABASE_URL")
         .env_remove("JWT_SECRET")
         .env_remove("COOKIE_KEY")
+        .env("TEST_DATABASE_URL", "sqlite::memory:")
         .env(
             "CARGO_TARGET_DIR",
             Path::new(env!("CARGO_TARGET_TMPDIR")).join("scaffold"),

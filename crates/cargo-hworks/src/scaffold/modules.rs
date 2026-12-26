@@ -6,11 +6,13 @@ use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 use syn::{Item, ItemMod};
 
+use super::chain;
 use super::changes::Changes;
 
 /// Makes `src/<path>.rs` with `content` and declares every module on the way that is not
 /// declared yet, making the `mod.rs` files that are missing. Fails when the module has a file.
 pub(super) fn add(changes: &mut Changes, path: &[&str], content: String) -> Result<String, String> {
+    let content = chain::switched(changes, content)?;
     walk(changes, path, Leaf::File(content))
 }
 

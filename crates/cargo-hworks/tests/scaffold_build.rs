@@ -58,18 +58,20 @@ fn hworks(folder: &Path, arguments: &[&str]) -> String {
     text(&output)
 }
 
-// Without the variables a generated application reads, unless the caller sets them.
-fn cargo(project: &Path, arguments: &[&str], variables: &[(&str, &str)]) -> Output {
-    Command::new(env!("CARGO"))
+// Without the variables a generated application reads, unless the caller sets them. The tests of
+// a project on a server run without one.
+fn cargo(project: &Path, arguments: &[&str], variables: &[(&str, &str)]) -> Command {
+    let mut command = Command::new(env!("CARGO"));
+    command
         .args(arguments)
         .current_dir(project)
         .env_remove("DATABASE_URL")
         .env_remove("JWT_SECRET")
         .env_remove("COOKIE_KEY")
         .env("CARGO_TARGET_DIR", target())
-        .envs(variables.iter().copied())
-        .output()
-        .unwrap()
+        .env("TEST_DATABASE_URL", "sqlite::memory:")
+        .envs(variables.iter().copied());
+    command
 }
 
 fn text(output: &Output) -> String {
@@ -81,7 +83,7 @@ fn text(output: &Output) -> String {
 }
 
 fn passes(project: &Path, arguments: &[&str], variables: &[(&str, &str)]) -> String {
-    let output = cargo(project, arguments, variables);
+    let output = cargo(project, arguments, variables).output().unwrap();
     assert!(output.status.success(), "{arguments:?}: {}", text(&output));
     text(&output)
 }
@@ -166,6 +168,84 @@ fn a_new_project_builds_and_passes_its_tests_on_every_database() {
             &[],
         );
     }
+}
+
+// The tests of a project run on the server it is for, on SQLite when told to, and not at all when
+// they are switched off.
+async fn tests_run_on(engine: Engine, db: &str) {
+    let name = format!("tested-{engine:?}").to_lowercase();
+    let folder = Folder::new(&name);
+    hworks(&folder.0, &["new", &name, "--db", db, "--auth"]);
+    let project = folder.0.join(&name);
+    let resource = "make resource Post title:string:unique body:text? author:ref:user";
+    hworks(&project, &resource.split(' ').collect::<Vec<_>>());
+    let ran = |out: &str| {
+        let (_, rest) = out.split_once("test result: ").unwrap();
+        let number = |what: &str| {
+            let (before, _) = rest.split_once(what).unwrap();
+            before.rsplit(' ').next().unwrap().parse::<usize>().unwrap()
+        };
+        (number(" passed"), number(" failed"), number(" ignored"))
+    };
+
+    databases::run(engine, |url| async move {
+        let server = [("TEST_DATABASE_URL", url.as_str())];
+        let (passed, failed, ignored) = ran(&passes(&project, &["test"], &server));
+        assert!(passed > 30 && failed == 0 && ignored == 0, "{passed}");
+        // The database that the URL names is left alone.
+        let db = Database::connect(&url).await.unwrap();
+        let tables = "SELECT table_name FROM information_schema.tables \
+                      WHERE table_name IN ('user', 'post', 'note') AND table_schema = ";
+        let schema = match db.get_database_backend() {
+            DbBackend::Postgres => "current_schema()",
+            _ => "DATABASE()",
+        };
+        let tables = Statement::from_string(db.get_database_backend(), format!("{tables}{schema}"));
+        assert!(db.query_all_raw(tables).await.unwrap().is_empty());
+        db.close().await.unwrap();
+
+        let in_memory = passes(&project, &["test"], &[]);
+        assert_eq!(ran(&in_memory), (passed, 0, 0));
+        let off = passes(&project, &["test", "--no-default-features"], &server);
+        assert_eq!(ran(&off), (0, 0, passed));
+        assert!(off.contains("ignored, database-tests is off"), "{off}");
+        let lint = [
+            "clippy",
+            "--all-targets",
+            "--no-default-features",
+            "--",
+            "-D",
+            "warnings",
+        ];
+        passes(&project, &lint, &[]);
+        passes(&project, &["fmt", "--check"], &[]);
+
+        let mut unset = cargo(&project, &["test", "lists_the_notes"], &[]);
+        let output = unset.env_remove("TEST_DATABASE_URL").output().unwrap();
+        assert!(!output.status.success());
+        let said = text(&output);
+        assert!(said.contains("App::test_database: "), "{said}");
+        assert!(said.contains("`TEST_DATABASE_URL`"), "{said}");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "compiles a generated project and needs a PostgreSQL server: set HWORKS_TEST_POSTGRES_URL"]
+async fn the_tests_of_a_project_run_on_postgres() {
+    tests_run_on(Engine::Postgres, "postgres").await;
+}
+
+#[tokio::test]
+#[ignore = "compiles a generated project and needs a MySQL server: set HWORKS_TEST_MYSQL_URL"]
+async fn the_tests_of_a_project_run_on_mysql() {
+    tests_run_on(Engine::Mysql, "mysql").await;
+}
+
+#[tokio::test]
+#[ignore = "compiles a generated project and needs a MariaDB server: set HWORKS_TEST_MARIADB_URL"]
+async fn the_tests_of_a_project_run_on_mariadb() {
+    tests_run_on(Engine::MariaDb, "mysql").await;
 }
 
 // A new project's start makes its table on the server, and the endpoint that reads it answers.
@@ -356,7 +436,7 @@ fn an_endpoint_that_needs_a_user_follows_the_sign_in_of_the_application() {
     // until the secret is there.
     let out = passes(&project, &["test"], &[]);
     assert!(out.contains("test result: ok. 2 passed"), "{out}");
-    let output = cargo(&project, &["run"], &[]);
+    let output = cargo(&project, &["run"], &[]).output().unwrap();
     assert!(!output.status.success(), "{}", text(&output));
     let problem = "the environment variable `JWT_SECRET` is not set";
     assert!(text(&output).contains(problem), "{}", text(&output));
@@ -413,7 +493,18 @@ fn an_endpoint_that_needs_a_user_follows_the_sign_in_of_the_application() {
 
 #[test]
 #[ignore = "compiles generated projects"]
-fn a_project_without_a_test_app_gets_tests_that_run_on_any_database() {
+fn a_project_without_a_test_app_gets_tests_that_run_in_memory() {
+    without_a_test_app("sqlite", &[]);
+}
+
+#[test]
+#[ignore = "compiles a generated project and needs a PostgreSQL server: set HWORKS_TEST_POSTGRES_URL"]
+fn a_project_without_a_test_app_gets_tests_that_run_on_its_own_database() {
+    let server = std::env::var("HWORKS_TEST_POSTGRES_URL").unwrap();
+    without_a_test_app("postgres", &[("TEST_DATABASE_URL", &server)]);
+}
+
+fn without_a_test_app(db: &str, variables: &[(&str, &str)]) {
     let hworks_crate = Path::new(env!("CARGO_MANIFEST_DIR")).join("../hworks");
     let hworks_crate = hworks_crate.canonicalize().unwrap();
     let main = "use hworks::prelude::*;\n\npub fn app() -> App {\n    App::new()\n        \
@@ -421,40 +512,38 @@ fn a_project_without_a_test_app_gets_tests_that_run_on_any_database() {
                 .database(Env(\"DATABASE_URL\"))\n}\n\n\
                 #[tokio::main]\nasync fn main() -> Result<(), Box<dyn std::error::Error>> {\n    \
                 app().serve(\"127.0.0.1:0\").await?;\n    Ok(())\n}\n";
-    for db in ["sqlite", "postgres"] {
-        let folder = Folder::new(&format!("no-test-app-{db}"));
-        let project = folder.0.join(format!("no-test-app-{db}"));
-        fs::create_dir_all(project.join("src")).unwrap();
-        let manifest = format!(
-            "[package]\nname = \"no-test-app-{db}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
-             [dependencies]\nhworks = {{ path = {hworks_crate:?}, features = [{db:?}] }}\n\
-             tokio = {{ version = \"1\", features = [\"macros\", \"rt-multi-thread\"] }}\n"
-        );
-        fs::write(project.join("Cargo.toml"), &manifest).unwrap();
-        fs::write(project.join("src/main.rs"), main).unwrap();
+    let folder = Folder::new(&format!("no-test-app-{db}"));
+    let project = folder.0.join(format!("no-test-app-{db}"));
+    fs::create_dir_all(project.join("src")).unwrap();
+    let manifest = format!(
+        "[package]\nname = \"no-test-app-{db}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [dependencies]\nhworks = {{ path = {hworks_crate:?}, features = [{db:?}] }}\n\
+         tokio = {{ version = \"1\", features = [\"macros\", \"rt-multi-thread\"] }}\n"
+    );
+    fs::write(project.join("Cargo.toml"), &manifest).unwrap();
+    fs::write(project.join("src/main.rs"), main).unwrap();
 
-        hworks(&project, &["add", "users/get", "--anonymous"]);
-        hworks(&project, &["add", "users/create", "--method", "post"]);
-        hworks(&project, &["make", "command", "Ping"]);
-        hworks(&project, &["make", "job", "Sweep"]);
-        hworks(&project, &["make", "event", "Pinged"]);
-        hworks(
-            &project,
-            &["make", "handler", "OnPing", "--event", "Pinged"],
-        );
-        hworks(&project, &["make", "processor", "Stamp", "--global"]);
-        hworks(&project, &["make", "middleware", "Log"]);
-        hworks(&project, &["make", "group", "Admin", "--roles", "admin"]);
-        let now = fs::read_to_string(project.join("Cargo.toml")).unwrap();
-        assert_eq!(now, manifest);
-        tests_pass(&project, 8, &[]);
+    hworks(&project, &["add", "users/get", "--anonymous"]);
+    hworks(&project, &["add", "users/create", "--method", "post"]);
+    hworks(&project, &["make", "command", "Ping"]);
+    hworks(&project, &["make", "job", "Sweep"]);
+    hworks(&project, &["make", "event", "Pinged"]);
+    hworks(
+        &project,
+        &["make", "handler", "OnPing", "--event", "Pinged"],
+    );
+    hworks(&project, &["make", "processor", "Stamp", "--global"]);
+    hworks(&project, &["make", "middleware", "Log"]);
+    hworks(&project, &["make", "group", "Admin", "--roles", "admin"]);
+    let now = fs::read_to_string(project.join("Cargo.toml")).unwrap();
+    assert_eq!(now, manifest);
+    tests_pass(&project, 8, variables);
 
-        hworks(&project, &["make", "service", "Billing"]);
-        tests_pass(&project, 9, &[]);
-        let lint = ["clippy", "--all-targets", "--", "-D", "warnings"];
-        passes(&project, &lint, &[]);
-        passes(&project, &["fmt", "--check"], &[]);
-    }
+    hworks(&project, &["make", "service", "Billing"]);
+    tests_pass(&project, 9, variables);
+    let lint = ["clippy", "--all-targets", "--", "-D", "warnings"];
+    passes(&project, &lint, &[]);
+    passes(&project, &["fmt", "--check"], &[]);
 }
 
 #[test]
@@ -759,7 +848,9 @@ async fn generated_resources_name_the_broken_rule_on_the_three_servers() {
                 &project,
                 &["test", "server::", "--", "--ignored"],
                 &[("SERVER_URL", url.as_str())],
-            );
+            )
+            .output()
+            .unwrap();
             admin
                 .execute_unprepared(&format!("DROP DATABASE {name}"))
                 .await

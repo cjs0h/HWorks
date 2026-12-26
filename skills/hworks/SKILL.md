@@ -31,10 +31,10 @@ Generate first, then edit. Run `cargo hworks` in the folder that has `Cargo.toml
 
 | Command | Writes |
 |---|---|
-| `cargo hworks new <name> [--db sqlite\|postgres\|mysql] [--hworks-path <dir>] [--auth]` | a new project, with a `note` example |
+| `cargo hworks new <name> [--db sqlite\|postgres\|mysql] [--test-db sqlite] [--hworks-path <dir>] [--auth]` | a new project, with a `note` example |
 | `cargo hworks add <feature/action> [--method post] [--route /users/{id}] [--name TypeName] [--anonymous] [--in-group Admin]` | `src/features/<feature>/<action>.rs`, a stub endpoint; `make endpoint` is the same |
-| `cargo hworks make entity <Name> <fields> [--id bigint] [--timestamps]` | `src/entities/<name>.rs` |
-| `cargo hworks make resource <Name> <fields> [--only get,list] [--public-read] [--anonymous] [--timestamps]` | the entity, and create, get, list, update and delete endpoints in `src/features/<plural>/` |
+| `cargo hworks make entity <Name> <fields> [--id bigint\|smallint\|uuid\|string] [--timestamps]` | `src/entities/<name>.rs` |
+| `cargo hworks make resource <Name> <fields> [--id uuid] [--only get,list] [--public-read] [--anonymous] [--timestamps]` | the entity, and create, get, list, update and delete endpoints in `src/features/<plural>/` |
 | `cargo hworks make migration <name> [--empty]` | a migration in `src/migrations/` |
 | `cargo hworks make command <Name> <fields> [--result <type>] [--stream <type>]` | `src/commands/<name>.rs`, the command and its handler |
 | `cargo hworks make job <Name> <fields>` | `src/jobs/<name>.rs`, a command to queue and its handler |
@@ -68,21 +68,28 @@ Write fields as `name:type`, the name in `snake_case`.
 
 | Type | Rust type |
 |---|---|
-| `string`, `text`, `email`, `url` | `String` |
-| `int`, `bigint`, `float`, `bool` | `i32`, `i64`, `f64`, `bool` |
-| `decimal`, `uuid`, `json` | `Decimal`, `Uuid`, `Json` |
-| `datetime`, `date` | `DateTimeUtc`, `Date` |
-| `ref:<entity>` | the id of an entity that exists, as field and column `<name>_id` |
+| `string`, `string:12` (a length), `text`, `email`, `url` | `String` |
+| `smallint`, `int`, `bigint` | `i16`, `i32`, `i64` |
+| `real`, `float`, `bool` | `f32`, `f64`, `bool` |
+| `decimal`, `decimal:20,4` (digits), `uuid` | `Decimal`, `Uuid` |
+| `json`, `jsonb`, `bytes` | `Json`, `Json`, `Vec<u8>` |
+| `datetime`, `timestamp` (no time zone), `date`, `time` | `DateTimeUtc`, `DateTime`, `Date`, `Time` |
+| `array:<type>`, `inet`, `macaddr`, `vector:3`, on PostgreSQL only | `Vec<T>`, `IpNetwork`, `MacAddress`, `PgVector` |
+| `ref:<entity>` | the id of an entity that exists, of its type, as field and column `<name>_id` |
 
-The prelude lacks `Decimal`, `Uuid`, `Json`, `DateTimeUtc` and `Date`: `use hworks::sea_orm::entity::prelude::{Date, DateTimeUtc, Decimal, Json, Uuid};`.
+`inet`, `macaddr` and `vector` need the features `ipnetwork`, `mac_address` and `pgvector` of hworks. The prelude lacks the types of the database: `use hworks::sea_orm::entity::prelude::{Date, DateTime, DateTimeUtc, Decimal, IpNetwork, Json, PgVector, Time, Uuid};`, and `hworks::mac_address::MacAddress`.
 
-`?` after the type makes it optional, then `:unique` unique: `code:string?:unique`, `author:ref:user?`. Quote a field with `?`. Name a reference without `_id`: `category:ref:category`. `:unique` is refused on `bool`, `text`, `json` and on fields of commands, events and jobs. Only `make resource` writes validation rules.
+`--id uuid` makes a UUID v7 in `before_save` of the entity, when none is set. `row.insert(&db)` runs that; `Entity::insert(row)` and `insert_many` do not, so set the id there. With `--id string` you set the id of each row.
+
+For another key or column, write the entity by hand: `make migration` and `make resource` follow it, through enums (`DeriveActiveEnum`), newtypes (`DeriveValueType`) and JSON structs (`FromJsonQueryResult`) of the project. Put `#[dto]` on such a type for `make resource`. When a command says that the column of a type is not known, add `#[sea_orm(column_type = "..")]`. When it says to fill in `value_of_..`, do so: the tests need values of that type.
+
+`?` after the type makes it optional, then `:unique` unique: `code:string?:unique`, `author:ref:user?`. Quote a field with `?`. Name a reference without `_id`: `category:ref:category`. `:unique` is refused on `bool`, on fields of commands, events and jobs, on PostgreSQL on `json` (use `jsonb`), and on MySQL on `json`, `jsonb`, `text` and `bytes`. Only `make resource` writes validation rules.
 
 ### What stops a command
 
 - No `add` or `make` command overwrites an edited file. Once a file that a command wrote has changed, running that command again is refused. Edit the file instead. `openapi` and `client typescript` write over the `--out` file.
 - `make auth` runs once.
-- `make resource` with an entity that exists takes no fields and no `--timestamps`. It is refused when `src/features/<plural>/` exists, when a field is a secret (the name has `password`, `passwd`, `secret` or `token`, is or ends in `hash`, or has `#[serde(..)]`), when the `id` is not an auto-increment `i32` or `i64`, and for names that clash with generated code, such as `update`. Write those endpoints by hand.
+- `make resource` with an entity that exists takes no fields, no `--id` and no `--timestamps`. It is refused when `src/features/<plural>/` exists, when a field is a secret (the name has `password`, `passwd`, `secret` or `token`, is or ends in `hash`, or has `#[serde(..)]`), when the primary key is not one column named `id`, and for names that clash with generated code, such as `update`. Write those endpoints by hand.
 - A field added to an entity does not reach existing endpoints. Edit them, or delete `src/features/<plural>/` and run `make resource <name>` again, which loses edits in that folder.
 - Generated resources let every signed-in user at every row. Narrow them in `configure`. Their tests sign in `Principal::new("u1")`: after adding `roles(..)`, add `.role(..)` there.
 - The test of a stub expects the stub's answer: 200 from `add`, 501 from `make command --result`. Change it with the logic.
@@ -401,6 +408,26 @@ In tests give the secret to the app and call protected endpoints with `as_user`,
 - Addresses are stored trimmed and lower-case. Put `#[serde(deserialize_with = "hworks::trimmed_lowercase")]` on the field of a request.
 - For passwords of something that is not a user table, declare `passwords: Passwords`. `hash(password).await?` gives a `PasswordHash` (8 to 128 characters). `verify(password, hash.as_ref()).await?` gives a `bool`; pass `None` when there is no account, so that it takes as long.
 
+### Tokens of your own
+
+For a session token, an API key or the link in an e-mail use `hworks::{RandomToken, TokenHash}`, not `Passwords`: a password hash is slow on purpose, and no row can be found by it.
+
+```rust
+let token = RandomToken::new();              // 32 random bytes as 43 characters
+let row = session::ActiveModel {
+    token_hash: Set(token.hash()),           // the column: `#[sea_orm(unique)] pub token_hash: TokenHash`
+    ..Default::default()
+};
+// Send `token.as_str()` to the client once. It cannot be read back.
+
+// On a later request:
+session::Entity::find().filter(session::Column::TokenHash.eq(TokenHash::of(sent)))
+```
+
+- `TokenHash::of` takes any text, so a prefix is fine: `format!("key_live_{}", token.as_str())`, stored as `TokenHash::of(&key)`.
+- Never use it for what a person chose, such as a password or a PIN: those can be guessed from it.
+- To sign callers in with one, implement `Authenticator` and call `App::authenticator`.
+
 ### Roles, permissions and claims
 
 A user has one role, in the `role` column. No generated endpoint changes it. Change it with `set_role`, not with an update of the row. For the first administrator, register the account yourself (addresses are not verified), then promote it, for example at start with `.on_start(hworks::Phase::AfterServices, make_admin)`:
@@ -453,7 +480,7 @@ Implement `UserEntity` for its entity by naming the four columns. The table need
 - an address column with a unique key, and `#[sea_orm(unique)]` on its field;
 - a role column, and a boolean `disabled` that is `false` on every row that may sign in;
 - addresses stored trimmed and lower-case: others are not found;
-- Argon2 password hashes (`$argon2id$..`). Other kinds, such as bcrypt, never verify: give those accounts a new password with `set_password`. A weaker Argon2 hash is replaced at sign-in.
+- Argon2 (`$argon2id$..`) or bcrypt (`$2b$..`, also `$2a$`, `$2x$` and `$2y$`) password hashes. A bcrypt hash and a weaker Argon2 one are replaced by a new Argon2id hash when their user signs in. Other kinds, such as scrypt or PBKDF2, never verify: give those accounts a new password with `set_password`.
 
 Type the hash column `Option<PasswordHash>`. To write a hash made elsewhere, as in an import, use `PasswordHash::from_existing(hash)`.
 
@@ -531,7 +558,10 @@ A required column added to a table that has rows stops the start (`Cannot add a 
 
 ## Testing
 
-Start with `crate::test_app().await`, as the test above does. It is in the crate root and gives `app()` its test settings: a database in memory and a test secret. Set another there, once, when `app()` reads one more variable. A project without it: write `#[cfg(test)] pub async fn test_app() -> TestApp { TestApp::new(app().database("sqlite::memory:").jwt(Jwt::hs256("a-test-secret-that-is-long-enough-for-hs256"))).await }`, without `.jwt(..)` if `app()` has none; the generators then use it. `TestApp` runs without a network.
+Start with `crate::test_app().await`, as the test above does. It is in the crate root and gives `app()` its test settings: a database of its own and a test secret. Set another there, once, when `app()` reads one more variable. A project without it: write `#[cfg(test)] pub async fn test_app() -> TestApp { TestApp::new(app().database("sqlite::memory:").jwt(Jwt::hs256("a-test-secret-that-is-long-enough-for-hs256"))).await }`, without `.jwt(..)` if `app()` has none; the generators then use it. `TestApp` runs without a network.
+
+- A project on SQLite tests on `sqlite::memory:`. One on PostgreSQL or MySQL has `.test_database(Env("TEST_DATABASE_URL"))` there: set that variable to a server on which the tests may create databases, such as `postgres://postgres:password@127.0.0.1/postgres`. Each `TestApp` makes an empty database and drops it. Never point it at a server in use, and do not swap in SQLite because a server is missing: say so instead.
+- `cargo test --no-default-features` leaves out the tests that use the database. Put `#[cfg_attr(not(feature = "database-tests"), ignore = "database-tests is off")]` on each test you write that uses it, when the project has that feature.
 
 | Need | Call |
 |---|---|
@@ -558,7 +588,8 @@ Start with `crate::test_app().await`, as the test above does. It is in the crate
 - Do not use a JWT secret under 32 bytes. The application does not start.
 - Do not use `time` crate types in requests and responses; they do not compile (`OffsetDateTime: JsonSchema` is not satisfied). Use `chrono` types, such as `DateTimeUtc` and `Date`.
 - Do not give a PostgreSQL or MySQL URL for another machine without its TLS mode, or the application does not start: `?sslmode=verify-full` for PostgreSQL, `?ssl-mode=VERIFY_IDENTITY` for MySQL and MariaDB (`require` or `REQUIRED` to encrypt without checking the certificate, `disable` or `DISABLED` on a private network only).
-- Do not write password hashing or add `argon2`. Use `Users`, or `Passwords`.
+- Do not write password hashing or add `argon2` or `bcrypt`. Use `Users`, or `Passwords`.
+- Do not hash a session token or an API key with `Passwords`, or a password with `TokenHash`. See [Tokens of your own](#tokens-of-your-own).
 - Do not call `tokens.issue` after `users.verify`, or `tokens.redeem` for a refresh. Use `users.issue` and `users.refresh`.
 - Do not write the password, role, address or `disabled` column with SeaORM: the sessions go on. Use `Users`.
 - Do not leave out `.users::<user::Entity>()` when `app()` has a user table: a disabled or demoted user keeps their access until the token or cookie expires.

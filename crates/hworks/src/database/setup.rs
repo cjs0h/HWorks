@@ -11,6 +11,7 @@ use crate::app::{App, Model, Phase};
 use crate::errors::{ApiError, BoxError, StartupError};
 use crate::services::Startup;
 use crate::services::inject::{Dependency, Provide, Scope};
+use crate::setting::Setting;
 
 // How long the schema work at start may take unless `schema_timeout` says.
 const SCHEMA_TIMEOUT: Duration = Duration::from_secs(300);
@@ -18,6 +19,8 @@ const SCHEMA_TIMEOUT: Duration = Duration::from_secs(300);
 #[derive(Default)]
 pub(super) struct Settings {
     pub(super) source: Option<DatabaseSource>,
+    // The server of `App::test_database`.
+    pub(super) test: Option<Setting>,
     // The patterns of every `sync_schema`.
     pub(super) sync: Vec<String>,
     pub(super) migrations: Option<Migrations>,
@@ -51,7 +54,7 @@ pub(super) fn has_database(model: &Model) -> bool {
 
 impl App {
     // These only store what is set; `install` below acts on it.
-    fn database_settings(&mut self) -> &mut Settings {
+    pub(super) fn database_settings(&mut self) -> &mut Settings {
         self.extensions_mut().get_or_default()
     }
 

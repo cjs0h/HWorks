@@ -154,6 +154,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[cfg_attr(not(feature = "database-tests"), ignore = "database-tests is off")]
     async fn is_handled() {
         let app = crate::test_app().await;
         let command = SendNote {

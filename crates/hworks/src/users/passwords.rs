@@ -47,7 +47,8 @@ const NO_ACCOUNT: &str = "$argon2id$v=19$m=19456,t=2,p=1$YzFZiUiz9KDdpb9jy4D6Hg$
 pub struct PasswordHash(String);
 
 impl PasswordHash {
-    // For a hash made elsewhere, as in an import. A password is not one: see `Passwords::hash`.
+    // For a hash made elsewhere, as in an import: Argon2 or bcrypt. A password is not one: see
+    // `Passwords::hash`.
     pub fn from_existing(hash: impl Into<String>) -> Self {
         Self(hash.into())
     }
@@ -122,8 +123,17 @@ pub(super) fn check_max_length(field: &str, password: &str) -> Result<()> {
     Ok(())
 }
 
-// Whether `hash` was made with less than a new one is, so that a sign-in replaces it.
+// `$2a$`, `$2b$`, `$2x$` or `$2y$`, by the application that made it.
+fn is_bcrypt(hash: &str) -> bool {
+    hash.starts_with("$2")
+}
+
+// Whether `hash` was made with less than a new one is, so that a sign-in replaces it. bcrypt is
+// at every cost: it needs next to no memory, and reads no more than 72 bytes of a password.
 pub(super) fn weak(hash: &PasswordHash) -> bool {
+    if is_bcrypt(&hash.0) {
+        return true;
+    }
     let Ok(read) = phc::PasswordHash::new(&hash.0) else {
         return false;
     };
@@ -143,22 +153,34 @@ pub(super) fn weak(hash: &PasswordHash) -> bool {
 // No "wrong" comes sooner than one check of a new hash: `NO_ACCOUNT` is checked when there is no
 // hash that can be read, and after one of less cost.
 fn matches(password: &[u8], hash: Option<&PasswordHash>) -> bool {
-    let check = |hash: &str| Argon2::default().verify_password(password, hash);
-    match hash.map(|hash| (check(&hash.0), hash)) {
-        Some((Ok(()), _)) => true,
-        Some((Err(Error::PasswordInvalid), hash)) => {
+    match hash.map(|hash| (check(password, &hash.0), hash)) {
+        Some((Ok(true), _)) => true,
+        Some((Ok(false), hash)) => {
             if weak(hash) {
-                let _ = check(NO_ACCOUNT);
+                let _ = check(password, NO_ACCOUNT);
             }
             false
         }
         unread => {
-            let _ = check(NO_ACCOUNT);
+            let _ = check(password, NO_ACCOUNT);
             if let Some((Err(why), _)) = unread {
                 log::error(&format!("a stored password hash cannot be read: {why}"));
             }
             false
         }
+    }
+}
+
+// `Err` says why `hash` cannot be read.
+fn check(password: &[u8], hash: &str) -> std::result::Result<bool, String> {
+    if is_bcrypt(hash) {
+        // As the application that made it did: what follows the 72nd byte does not count.
+        return bcrypt::verify(password, hash).map_err(|why| why.to_string());
+    }
+    match Argon2::default().verify_password(password, hash) {
+        Ok(()) => Ok(true),
+        Err(Error::PasswordInvalid) => Ok(false),
+        Err(why) => Err(why.to_string()),
     }
 }
 
@@ -236,6 +258,47 @@ mod tests {
         ] {
             let verified = passwords().verify(password.to_owned(), hash).await;
             assert_eq!(verified.unwrap(), matches, "{password}");
+        }
+    }
+
+    // Made by libcrypt and by PHP, not by the crate that reads them here.
+    #[tokio::test]
+    async fn a_bcrypt_hash_of_another_application_verifies() {
+        let made = "abcdefghijklmnopqrstuujydOTSfIH/d5oUHpsygqV5X9xJLQc6e";
+        let mut hashes = ["2a", "2b", "2x", "2y"]
+            .map(|version| ("correct horse".to_owned(), format!("${version}$04${made}")))
+            .to_vec();
+        for (password, hash) in [
+            (
+                "correct horse".to_owned(),
+                "$2y$05$oj6ynSfRzLTytnQuurZ7ceeKsKalke1Mg1uZj2iImVXSjMCIo7rdG",
+            ),
+            (
+                "pässwörd ☃".to_owned(),
+                "$2y$04$abcdefghijklmnopqrstuu4SmA3hVMbWKmJVGcHRDZ6Y7bUU/SMZe",
+            ),
+            (
+                "x".repeat(100),
+                "$2b$04$abcdefghijklmnopqrstuubzadhGtS2zEF.gu0yd0opP6cVzb.e0i",
+            ),
+        ] {
+            hashes.push((password, hash.to_owned()));
+        }
+        for (password, hash) in hashes {
+            let hash = PasswordHash::from_existing(hash);
+            assert!(weak(&hash));
+            for (password, matches) in [(password, true), ("wrong horse".to_owned(), false)] {
+                let verified = passwords().verify(password.clone(), Some(&hash)).await;
+                assert_eq!(verified.unwrap(), matches, "{password}: {}", hash.as_str());
+            }
+        }
+        // One that is cut short, or at a cost that bcrypt does not have, is no one's.
+        for broken in [format!("$2b$04${}", &made[..40]), format!("$2b$03${made}")] {
+            let broken = PasswordHash::from_existing(broken);
+            let verified = passwords()
+                .verify("correct horse".to_owned(), Some(&broken))
+                .await;
+            assert!(!verified.unwrap(), "{}", broken.as_str());
         }
     }
 
@@ -400,6 +463,9 @@ mod tests {
         waits_for_a_slot(passwords().hash("correct horse".to_owned())).await;
         waits_for_a_slot(passwords().verify("correct horse".to_owned(), Some(&hash))).await;
         waits_for_a_slot(passwords().verify("correct horse".to_owned(), None)).await;
+        let bcrypt = "$2b$04$abcdefghijklmnopqrstuujydOTSfIH/d5oUHpsygqV5X9xJLQc6e";
+        let bcrypt = PasswordHash::from_existing(bcrypt);
+        waits_for_a_slot(passwords().verify("correct horse".to_owned(), Some(&bcrypt))).await;
     }
 
     // The test's runtime has one thread: work on it would let nothing else run meanwhile.

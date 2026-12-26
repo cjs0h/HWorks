@@ -5,6 +5,7 @@ use std::fs;
 use toml::{Table, Value};
 
 use super::changes::Changes;
+use super::columns::Engine;
 
 const FILE: &str = "Cargo.toml";
 
@@ -12,11 +13,7 @@ const FILE: &str = "Cargo.toml";
 /// of a workspace does, is taken at its word.
 pub(super) fn has_database(changes: &Changes) -> Result<bool, String> {
     let hworks = hworks(changes)?;
-    let inherited = hworks
-        .as_ref()
-        .and_then(|hworks| hworks.get("workspace"))
-        .and_then(Value::as_bool);
-    Ok(inherited == Some(true)
+    Ok(hworks.as_ref().is_some_and(inherits)
         || ["sqlite", "postgres", "mysql"]
             .iter()
             .any(|db| enables(hworks.as_ref(), db)))
@@ -27,12 +24,67 @@ pub(super) fn uses_mysql(changes: &Changes) -> Result<bool, String> {
     Ok(enables(hworks(changes)?.as_ref(), "mysql"))
 }
 
+/// The databases the project is for. SQLite next to another one is there for the tests, or for a
+/// start without a server, and does not decide what an entity may hold.
+pub(super) fn engines(changes: &Changes) -> Result<Vec<Engine>, String> {
+    let hworks = hworks(changes)?;
+    let mut engines = Engine::ALL.to_vec();
+    engines.retain(|engine| enables(hworks.as_ref(), engine.feature()));
+    if engines.len() > 1 {
+        engines.retain(|engine| *engine != Engine::Sqlite);
+    }
+    Ok(engines)
+}
+
+/// Whether the project's hworks has a feature of this name.
+pub(super) fn hworks_has(changes: &Changes, feature: &str) -> Result<bool, String> {
+    Ok(enables(hworks(changes)?.as_ref(), feature))
+}
+
+/// Whether the project itself has a feature of this name.
+pub(super) fn has_feature(changes: &Changes, name: &str) -> Result<bool, String> {
+    let manifest = read(changes)?.1;
+    let features = manifest.get("features").and_then(Value::as_table);
+    Ok(features.is_some_and(|features| features.contains_key(name)))
+}
+
 fn hworks(changes: &Changes) -> Result<Option<Value>, String> {
     let manifest = read(changes)?.1;
-    Ok(manifest
+    let hworks = manifest
         .get("dependencies")
-        .and_then(|dependencies| dependencies.get("hworks"))
-        .cloned())
+        .and_then(|dependencies| dependencies.get("hworks"));
+    Ok(hworks.map(|hworks| with_shared(changes, hworks)))
+}
+
+// The dependency with the features that the workspace gives it, when it comes from there.
+fn with_shared(changes: &Changes, hworks: &Value) -> Value {
+    let mut hworks = hworks.clone();
+    let features = |hworks: &Value| {
+        let features = hworks.get("features").and_then(Value::as_array);
+        features.cloned().unwrap_or_default()
+    };
+    if inherits(&hworks)
+        && let Some(shared) = shared(changes)
+        && let Some(own) = hworks.as_table_mut()
+    {
+        let mut all = features(&Value::Table(own.clone()));
+        all.extend(features(&shared));
+        own.insert("features".to_owned(), Value::Array(all));
+    }
+    hworks
+}
+
+fn inherits(hworks: &Value) -> bool {
+    hworks.get("workspace").and_then(Value::as_bool) == Some(true)
+}
+
+// The hworks of the workspace around the project.
+fn shared(changes: &Changes) -> Option<Value> {
+    changes.project.folder.ancestors().find_map(|folder| {
+        let text = fs::read_to_string(folder.join(FILE)).ok()?;
+        let workspace = text.parse::<Table>().ok()?.remove("workspace")?;
+        workspace.get("dependencies")?.get("hworks").cloned()
+    })
 }
 
 fn enables(hworks: Option<&Value>, feature: &str) -> bool {
@@ -62,65 +114,10 @@ pub(super) fn tests_lack_sqlite(changes: &Changes) -> Result<bool, String> {
     if enables(Some(&hworks), "sqlite") || enables(tests.as_ref(), "sqlite") {
         return Ok(false);
     }
-    if hworks.get("workspace").and_then(Value::as_bool) != Some(true) {
+    if !inherits(&hworks) {
         return Ok(true);
     }
-    let shared = changes.project.folder.ancestors().find_map(|folder| {
-        let text = fs::read_to_string(folder.join(FILE)).ok()?;
-        let workspace = text.parse::<Table>().ok()?.remove("workspace")?;
-        workspace.get("dependencies")?.get("hworks").cloned()
-    });
-    Ok(shared.is_some_and(|shared| !enables(Some(&shared), "sqlite")))
-}
-
-pub(super) fn add_sqlite_to_tests(changes: &mut Changes) -> Result<bool, String> {
-    let manifest = read(changes)?.1;
-    let there = manifest
-        .get("dev-dependencies")
-        .is_some_and(|tests| tests.get("hworks").is_some());
-    let source = match hworks(changes)? {
-        Some(Value::String(version)) => Some(format!("version = {}", toml_string(&version))),
-        Some(Value::Table(hworks)) => source(&hworks),
-        _ => None,
-    };
-    match source.filter(|_| !there) {
-        Some(source) => add_dependency(
-            changes,
-            "dev-dependencies",
-            "hworks",
-            &format!("{{ {source}, features = [\"sqlite\"] }}"),
-        ),
-        None => {
-            changes.next_step(
-                "the tests run on SQLite in memory: give hworks the feature `sqlite` in \
-                 [dev-dependencies]",
-            );
-            Ok(false)
-        }
-    }
-}
-
-fn source(hworks: &Table) -> Option<String> {
-    const KEYS: [&str; 9] = [
-        "version",
-        "path",
-        "git",
-        "branch",
-        "tag",
-        "rev",
-        "registry",
-        "package",
-        "workspace",
-    ];
-    let said: Vec<String> = KEYS
-        .iter()
-        .filter_map(|&key| match hworks.get(key)? {
-            Value::String(text) => Some(format!("{key} = {}", toml_string(text))),
-            Value::Boolean(yes) => Some(format!("{key} = {yes}")),
-            _ => None,
-        })
-        .collect();
-    (!said.is_empty()).then(|| said.join(", "))
+    Ok(shared(changes).is_some_and(|shared| !enables(Some(&shared), "sqlite")))
 }
 
 pub(super) fn toml_string(text: &str) -> String {
@@ -136,74 +133,6 @@ pub(super) fn toml_string(text: &str) -> String {
     out
 }
 
-/// Adds `name = value` to the table `to`, such as `dependencies`, `value` being TOML such as
-/// `"0.5"`, unless `name` is there already. When that cannot be done without disturbing the file,
-/// the line is printed as a next step instead, and `false` returned.
-fn add_dependency(
-    changes: &mut Changes,
-    to: &str,
-    name: &str,
-    value: &str,
-) -> Result<bool, String> {
-    let (text, old) = read(changes)?;
-    let there = |table: &Table| {
-        table
-            .get(to)
-            .and_then(Value::as_table)
-            .and_then(|dependencies| dependencies.get(name))
-            .cloned()
-    };
-    if there(&old).is_some() {
-        return Ok(true);
-    }
-    let line = format!("{name} = {value}");
-    // The file must read as before, with the one dependency more.
-    let right = |new: &str| {
-        let Ok(mut new) = new.parse::<Table>() else {
-            return false;
-        };
-        let Some(Value::Table(dependencies)) = new.get_mut(to) else {
-            return false;
-        };
-        let added = dependencies.remove(name);
-        if !old.contains_key(to) && dependencies.is_empty() {
-            new.remove(to);
-        }
-        added.is_some() && new == old
-    };
-    match with_line(&text, to, &line).filter(|new| right(new)) {
-        Some(new) => {
-            changes.edit(FILE, new)?;
-            Ok(true)
-        }
-        None => {
-            changes.next_step(format!("add `{line}` to [{to}] in Cargo.toml"));
-            Ok(false)
-        }
-    }
-}
-
-// Right under the header of the table, or in a table of its own at the end.
-fn with_line(text: &str, table: &str, line: &str) -> Option<String> {
-    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut at = 0;
-    for existing in text.split_inclusive('\n') {
-        at += existing.len();
-        let header = existing.split('#').next().unwrap_or_default().trim();
-        if header == format!("[{table}]") {
-            let (head, tail) = text.split_at(at);
-            let gap = if head.ends_with('\n') { "" } else { newline };
-            return Some(format!("{head}{gap}{line}{newline}{tail}"));
-        }
-    }
-    let gap = if text.is_empty() || text.ends_with('\n') {
-        newline.to_owned()
-    } else {
-        newline.repeat(2)
-    };
-    Some(format!("{text}{gap}[{table}]{newline}{line}{newline}"))
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -211,48 +140,7 @@ mod tests {
     use super::*;
     use crate::scaffold::changes::tests::scratch;
 
-    fn added(manifest: &str) -> (bool, String) {
-        let folder = scratch("manifest");
-        fs::write(folder.join(FILE), manifest).unwrap();
-        let mut changes = Changes::start(&folder);
-        let added = add_dependency(&mut changes, "dependencies", "argon2", "\"0.5\"").unwrap();
-        let text = changes.read(FILE).unwrap().unwrap();
-        fs::remove_dir_all(folder).unwrap();
-        (added, text)
-    }
-
-    #[test]
-    fn a_dependency_is_added_without_disturbing_the_rest() {
-        let manifest = "# mine\n[package]\nname = \"a\"\n\n[dependencies] # kept\nhworks = \"1\"\n";
-        let (ok, text) = added(manifest);
-        assert!(ok);
-        assert_eq!(
-            text,
-            manifest.replace("# kept\n", "# kept\nargon2 = \"0.5\"\n")
-        );
-        assert_eq!(added(&text), (true, text.clone()));
-
-        let (ok, text) = added("[package]\r\nname = \"a\"");
-        assert!(ok);
-        assert_eq!(
-            text,
-            "[package]\r\nname = \"a\"\r\n\r\n[dependencies]\r\nargon2 = \"0.5\"\r\n"
-        );
-    }
-
-    #[test]
-    fn a_manifest_of_another_shape_is_left_alone() {
-        for manifest in [
-            "dependencies = { hworks = \"1\" }\n",
-            "dependencies.hworks = \"1\"\n",
-            // A header only in looks: a line under it would land inside the string.
-            "[package]\ndescription = \"\"\"\n[dependencies]\n\"\"\"\n",
-        ] {
-            assert_eq!(added(manifest), (false, manifest.to_owned()), "{manifest}");
-        }
-    }
-
-    fn sqlite(root: Option<&str>, manifest: &str) -> (bool, String, Vec<String>) {
+    fn lacks_sqlite(root: Option<&str>, manifest: &str) -> bool {
         let folder = scratch("sqlite");
         let project = folder.join("api");
         fs::create_dir(&project).unwrap();
@@ -260,15 +148,9 @@ mod tests {
             fs::write(folder.join(FILE), root).unwrap();
         }
         fs::write(project.join(FILE), manifest).unwrap();
-        let mut changes = Changes::start(&project);
-        let lack = tests_lack_sqlite(&changes).unwrap();
-        if lack {
-            let added = add_sqlite_to_tests(&mut changes).unwrap();
-            assert_ne!(added, tests_lack_sqlite(&changes).unwrap(), "{manifest}");
-        }
-        let text = changes.read(FILE).unwrap().unwrap();
+        let lack = tests_lack_sqlite(&Changes::start(&project)).unwrap();
         fs::remove_dir_all(folder).unwrap();
-        (lack, text, changes.notes().to_vec())
+        lack
     }
 
     #[test]
@@ -294,56 +176,37 @@ mod tests {
                 false,
             ),
         ] {
-            assert_eq!(sqlite(None, manifest).0, lack, "{manifest}");
+            assert_eq!(lacks_sqlite(None, manifest), lack, "{manifest}");
         }
         let inherits = "[dependencies]\nhworks.workspace = true\n";
-        assert!(!sqlite(None, inherits).0, "no workspace to ask");
+        assert!(!lacks_sqlite(None, inherits), "no workspace to ask");
         for (features, lack) in [("sqlite", false), ("postgres", true)] {
             let root = format!(
                 "[workspace.dependencies]\nhworks = {{ version = \"1\", features = [{features:?}] }}\n"
             );
-            assert_eq!(sqlite(Some(&root), inherits).0, lack, "{features}");
+            assert_eq!(lacks_sqlite(Some(&root), inherits), lack, "{features}");
         }
     }
 
     #[test]
-    fn sqlite_is_added_to_the_tests_alone() {
-        let root = "[workspace.dependencies]\nhworks = \"1\"\n";
-        for (given, expected) in [
-            ("\"1\"", "version = \"1\""),
+    fn a_feature_of_the_project_is_one_it_declares_itself() {
+        for (manifest, there) in [
+            ("[package]\nname = \"a\"\n", false),
             (
-                "{ version = \"1\", features = [\"postgres\"], default-features = false }",
-                "version = \"1\"",
+                "[dependencies]\nhworks = { version = \"1\", features = [\"x\"] }\n",
+                false,
             ),
-            (
-                "{ git = \"https://example.com/a\", tag = \"v1\", features = [\"mysql\"] }",
-                "git = \"https://example.com/a\", tag = \"v1\"",
-            ),
-            ("{ path = \"../a \\\"b\\\"\" }", "path = \"../a \\\"b\\\"\""),
-            ("{ workspace = true }", "workspace = true"),
+            ("[features]\ny = [\"x\"]\n", false),
+            ("[features]\nx = []\n", true),
         ] {
-            let manifest = format!("[dependencies]\nhworks = {given}\n");
-            let line = format!("hworks = {{ {expected}, features = [\"sqlite\"] }}\n");
-            let (lack, text, notes) = sqlite(Some(root), &manifest);
-            assert!(lack && notes.is_empty(), "{given}: {notes:?}");
-            assert_eq!(text, format!("{manifest}\n[dev-dependencies]\n{line}"));
-
-            let other = "[dev-dependencies]\nother = \"2\"\n";
-            let (_, text, _) = sqlite(Some(root), &format!("{manifest}\n{other}"));
+            let folder = scratch("feature");
+            fs::write(folder.join(FILE), manifest).unwrap();
             assert_eq!(
-                text,
-                format!("{manifest}\n[dev-dependencies]\n{line}other = \"2\"\n")
+                has_feature(&Changes::start(&folder), "x").unwrap(),
+                there,
+                "{manifest}"
             );
+            fs::remove_dir_all(folder).unwrap();
         }
-    }
-
-    #[test]
-    fn a_test_dependency_that_is_there_is_left_alone() {
-        let manifest = "[dependencies]\nhworks = \"1\"\n\n[dev-dependencies]\nhworks = \"1\"\n";
-        let (lack, text, notes) = sqlite(None, manifest);
-        assert!(lack);
-        assert_eq!(text, manifest);
-        assert_eq!(notes.len(), 1);
-        assert!(notes[0].contains("the feature `sqlite` in [dev-dependencies]"));
     }
 }

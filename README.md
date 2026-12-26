@@ -115,13 +115,13 @@ cargo test
 cargo run
 ```
 
-`new` writes a project that uses SQLite (`--db postgres` or `--db mysql` for another database), with one entity, one open endpoint (`GET /notes`) and its test. `cargo run` serves on `127.0.0.1:3000` and creates `app.db` in the project folder:
+`new` writes a project that uses SQLite (`--db postgres` or `--db mysql` for another database, on which its tests then run too), with one entity, one open endpoint (`GET /notes`) and its test. `cargo run` serves on `127.0.0.1:3000` and creates `app.db` in the project folder:
 
 ```sh
 curl http://127.0.0.1:3000/notes
 ```
 
-Add a resource: an entity with endpoints to create, get, list, update and delete it, each with tests.
+Add a resource: an entity with endpoints to create, get, list, update and delete it, each with tests. Its `id` is an `i32` unless you say `--id bigint`, `smallint`, `uuid` or `string`, and the commands follow the ids and types of entities you write yourself.
 
 ```sh
 cargo hworks make resource Book title:string pages:int
@@ -153,7 +153,8 @@ cargo hworks client typescript --out web/api.ts
 | Validation | Checks rules on fields before `handle` runs | `#[validate(..)]` |
 | Responses and errors | Typed responses; errors as problem details (`application/problem+json`), or in a shape of your own | `#[response]`, `Created`, `Accepted`, `NoContent`, `ApiError`, `App::map_error`, `App::error_body` |
 | Sign-in | JWT bearer tokens, encrypted sign-in cookies, rotating refresh tokens, or your own scheme | `App::jwt`, `App::cookie_auth`, `App::refresh_tokens`, `App::authenticator` |
-| User store | Accounts in a table of your own, with argon2id password hashing, sign-in, refresh, roles and disabling | `App::users`, `Users`, `UserEntity`, `Passwords` |
+| User store | Accounts in a table of your own, with argon2id password hashing, sign-in, refresh, roles and disabling; takes the bcrypt hashes of an older application | `App::users`, `Users`, `UserEntity`, `Passwords` |
+| Tokens of your own | Random tokens for sessions, API keys and links, and the hash to store and find them by | `RandomToken`, `TokenHash` |
 | Authorization | Roles, permissions and policy functions on each endpoint | `c.roles`, `c.permissions`, `c.policy`, `Principal` |
 | Endpoint groups | One place for what endpoints share: a route prefix, access rules, rate limits, processors, tags | `EndpointGroup`, `c.group`, `c.prefix` |
 | Services | Dependency injection by type, into fields | `App::service`, `App::service_with`, `#[service]` |
@@ -175,7 +176,7 @@ cargo hworks client typescript --out web/api.ts
 | Database | SeaORM 2 on SQLite, PostgreSQL, MySQL or MariaDB, with migrations or schema sync | `App::database`, `Db`, `App::migrations`, `App::sync_schema` |
 | OpenAPI | An OpenAPI 3.1 document and a viewer | `App::openapi` |
 | TypeScript client | A typed client generated from the document | `cargo hworks client typescript` |
-| Testing | Calls the application in process, with a chosen user, fake handlers and job runs | `TestApp` |
+| Testing | Calls the application in process, with a chosen user, fake handlers and job runs, on a new database of your own server for each test | `TestApp`, `App::test_database` |
 | Generators | Projects, endpoints, entities, resources, migrations, handlers and more | `cargo hworks new`, `add`, `make` |
 
 The database layer is turned on by the `sqlite`, `postgres` or `mysql` feature of the `hworks` crate (`mysql` also covers MariaDB). A project from `cargo hworks new` has it already. To add it to one of your own:
@@ -183,6 +184,8 @@ The database layer is turned on by the `sqlite`, `postgres` or `mysql` feature o
 ```sh
 cargo add hworks --features sqlite
 ```
+
+Three more features add types of PostgreSQL: `ipnetwork` (`inet`), `mac_address` (`macaddr`) and `pgvector` (`vector`).
 
 ## Usage examples
 

@@ -86,6 +86,9 @@ fn project(name: &str, main: &str) -> PathBuf {
     folder
 }
 
+const SWITCH: &str =
+    "#[cfg_attr(not(feature = \"database-tests\"), ignore = \"database-tests is off\")]";
+
 const APP: &str = r#"use hworks::prelude::*;
 
 pub fn app() -> App {
@@ -153,6 +156,19 @@ fn new_writes_a_project_for_each_database() {
         let main = read(&project, "src/main.rs");
         assert!(main.starts_with("#![forbid(unsafe_code)]\n"), "{main}");
         assert!(main.contains(url), "{main}");
+        let (tests_on, told) = match db {
+            None | Some("sqlite") => (r#".database("sqlite::memory:")"#, None),
+            Some(_) => (r#".test_database(Env("TEST_DATABASE_URL"))"#, db),
+        };
+        assert!(
+            main.contains(&format!("\n            {tests_on}\n")),
+            "{main}"
+        );
+        let next = out.lines().find(|line| line.contains("TEST_DATABASE_URL"));
+        assert_eq!(next.is_some(), told.is_some(), "{out}");
+        if let (Some(next), Some(db)) = (next, told) {
+            assert!(next.contains(&format!(" {db}://")), "{next}");
+        }
         assert!(main.contains(r#".sync_schema("my_api::entities::*")"#));
         assert!(main.contains(r#".openapi("my-api", "0.1.0")"#));
         let example = read(&project, "src/features/notes/list.rs");
@@ -161,7 +177,7 @@ fn new_writes_a_project_for_each_database() {
             "src/features/notes/list.rs",
             &["c.get(\"/notes\")\n", OPEN],
         );
-        assert!(example.contains("#[tokio::test]"));
+        assert!(example.contains(&format!("    #[tokio::test]\n    {SWITCH}\n")));
 
         let manifest = read(&project, "Cargo.toml");
         let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../hworks");
@@ -191,6 +207,89 @@ fn new_writes_a_project_for_each_database() {
             assert!(ignored.lines().any(|line| line == pattern), "{ignored}");
         }
     }
+}
+
+#[test]
+fn new_takes_sqlite_for_the_tests_of_another_database() {
+    let folder = folder("new-test-db");
+    let in_memory = r#".test_database(Env("TEST_DATABASE_URL").or("sqlite::memory:"))"#;
+    for db in ["postgres", "mysql"] {
+        let name = format!("{db}-api");
+        let out = succeeds(&folder, &["new", &name, "--db", db, "--test-db", "sqlite"]);
+        // Nothing to set first.
+        assert!(!out.contains("TEST_DATABASE_URL"), "{out}");
+        contains_all(&folder.join(&name), "src/main.rs", &[in_memory]);
+        contains_all(&folder.join(&name), "Cargo.toml", &["[dev-dependencies]"]);
+    }
+    for (db, tests, takes) in [
+        ("sqlite", "postgres", "--test-db takes sqlite"),
+        ("mysql", "postgres", "--test-db takes mysql or sqlite"),
+    ] {
+        let arguments = ["new", "odd", "--db", db, "--test-db", tests];
+        refused(&folder, &folder, &arguments, takes);
+    }
+}
+
+#[test]
+fn tests_with_a_database_can_be_switched_off_where_the_project_has_the_feature() {
+    let switched = |folder: &Path, file: &str| {
+        let source = read(folder, file);
+        let tests = source.matches("#[tokio::test]").count();
+        assert!(tests > 0, "{file}");
+        let off = source
+            .matches(&format!("#[tokio::test]\n    {SWITCH}\n"))
+            .count()
+            + source
+                .matches(&format!("#[tokio::test]\n{SWITCH}\n"))
+                .count();
+        assert!(off == 0 || off == tests, "{file}:\n{source}");
+        off > 0
+    };
+    let commands = [
+        "entity Tag name:string:unique",
+        "resource Post title:string",
+        "endpoint users/get",
+        "service Billing",
+        "command SendWelcome",
+        "processor Timing",
+        "auth",
+    ];
+    let files = [
+        "src/features/posts/create.rs",
+        "src/features/posts/list.rs",
+        "src/features/users/get.rs",
+        "src/services/billing.rs",
+        "src/commands/send_welcome.rs",
+        "src/processors/timing.rs",
+        "src/features/auth/tests.rs",
+    ];
+    let outer = folder("switch");
+    succeeds(&outer, &["new", "with"]);
+    succeeds(&outer, &["new", "without"]);
+    let (with, without) = (outer.join("with"), outer.join("without"));
+    let manifest = read(&without, "Cargo.toml");
+    let (head, rest) = manifest.split_once("[features]").unwrap();
+    let (_, tail) = rest.split_once("[dependencies]").unwrap();
+    write(
+        &without,
+        "Cargo.toml",
+        &format!("{head}[dependencies]{tail}"),
+    );
+    for command in commands {
+        make(&with, command);
+        make(&without, command);
+    }
+    for file in files {
+        assert!(switched(&with, file), "{file}");
+        assert!(!switched(&without, file), "{file}");
+    }
+
+    // One that starts without the database of the application runs either way.
+    let main = read(&with, "src/main.rs");
+    let own = main.replace("App::new()", "App::new()\n        .without_discovery()");
+    write(&with, "src/main.rs", &own);
+    make(&with, "processor Tracing");
+    assert!(!switched(&with, "src/processors/tracing.rs"));
 }
 
 #[test]
@@ -646,32 +745,27 @@ fn a_test_is_signed_only_where_it_has_to_be() {
 }
 
 #[test]
-fn without_sqlite_a_test_never_asks_for_it() {
-    let folder = project("add-postgres", &with_database(""));
-    write(&folder, "Cargo.toml", POSTGRES);
+fn without_sqlite_the_tests_run_on_the_database_of_the_project() {
+    for (db, url) in [("postgres", " postgres://"), ("mysql", " mysql://")] {
+        let folder = project(&format!("add-{db}"), &with_database(""));
+        let manifest = POSTGRES.replace("postgres", db);
+        write(&folder, "Cargo.toml", &manifest);
 
-    let out = succeeds(&folder, &["add", "users/create"]);
-    succeeds(&folder, &["add", "users/get", "--anonymous"]);
+        let out = succeeds(&folder, &["add", "users/create"]);
+        make(&folder, "service Billing");
 
-    let told = |line: &str| line.starts_with("next: ") && line.contains("fn test_app()");
-    assert_eq!(out.lines().filter(|line| told(line)).count(), 1, "{out}");
-    for (file, endpoint, signed) in [("create", "CreateUser", true), ("get", "GetUser", false)] {
-        let source = read(&folder, &format!("src/features/users/{file}.rs"));
-        assert!(!source.contains("sqlite"), "{source}");
-        assert!(source.contains(".without_discovery()"), "{source}");
-        assert!(
-            source.contains(&format!(".endpoint::<{endpoint}>()")),
-            "{source}"
-        );
-        assert_eq!(source.contains(".jwt("), signed, "{source}");
+        let told = |line: &str| line.contains("TEST_DATABASE_URL") && line.contains(url);
+        assert_eq!(out.lines().filter(|line| told(line)).count(), 1, "{out}");
+        for file in ["src/features/users/create.rs", "src/services/billing.rs"] {
+            let source = read(&folder, file);
+            assert!(!source.contains("sqlite"), "{source}");
+            assert!(
+                source.contains(r#".test_database(Env("TEST_DATABASE_URL"))"#),
+                "{source}"
+            );
+        }
+        assert_eq!(read(&folder, "Cargo.toml"), manifest);
     }
-    assert_eq!(read(&folder, "Cargo.toml"), POSTGRES);
-
-    make(&folder, "service Billing");
-    let source = read(&folder, "src/services/billing.rs");
-    assert!(source.contains("sqlite::memory:"), "{source}");
-    let line = "[dev-dependencies]\nhworks = { version = \"1\", features = [\"sqlite\"] }\n";
-    assert_eq!(read(&folder, "Cargo.toml"), format!("{POSTGRES}\n{line}"));
 }
 
 #[test]
@@ -1298,6 +1392,351 @@ fn make_entity_writes_each_field() {
         &["pub mod author;\npub mod blog_post;"],
     );
     assert!(!folder.join("src/migrations").exists());
+}
+
+#[test]
+fn make_entity_takes_an_id_of_each_type() {
+    let folder = database_project("entity-ids");
+    for (id, wanted, hook) in [
+        ("int", "#[sea_orm(primary_key)]\n    pub id: i32,", false),
+        ("bigint", "#[sea_orm(primary_key)]\n    pub id: i64,", false),
+        (
+            "uuid",
+            "#[sea_orm(primary_key, auto_increment = false)]\n    pub id: Uuid,",
+            true,
+        ),
+        (
+            "string",
+            "#[sea_orm(primary_key, auto_increment = false)]\n    pub id: String,",
+            false,
+        ),
+    ] {
+        make(&folder, &format!("entity by_{id} a:int --id {id}"));
+        // A reference has the type of what it points to.
+        make(&folder, &format!("entity to_{id} it:ref:by_{id}"));
+
+        let entity = read(&folder, &format!("src/entities/by_{id}.rs"));
+        assert!(entity.contains(wanted), "{entity}");
+        let made = "if insert && self.id.is_not_set() {\n            \
+                    self.id = sea_orm::Set(Uuid::now_v7());";
+        assert_eq!(entity.contains(made), hook, "{entity}");
+        let reference = wanted.rsplit(' ').next().unwrap();
+        contains_all(
+            &folder,
+            &format!("src/entities/to_{id}.rs"),
+            &[&format!("pub it_id: {reference}")],
+        );
+    }
+    // The only one of them SQLite does not count.
+    make_refused(&folder, "entity Tiny a:int --id smallint", "--id: SQLite");
+    write(
+        &folder,
+        "Cargo.toml",
+        &MANIFEST.replace("sqlite", "postgres"),
+    );
+    make(&folder, "entity Tiny a:int --id smallint");
+    contains_all(&folder, "src/entities/tiny.rs", &["pub id: i16,"]);
+}
+
+// Written by hand: an id the application makes, an enum of the project, a hash of hworks and a
+// key that takes its rows along.
+const PERSON: &str = r#"use hworks::PasswordHash;
+use hworks::sea_orm;
+use hworks::sea_orm::entity::prelude::*;
+
+use crate::language::Language;
+
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(table_name = "person")]
+pub struct Model {
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub id: Uuid,
+    #[sea_orm(column_type = "String(StringLen::N(254))", unique)]
+    pub email: String,
+    pub password_hash: Option<PasswordHash>,
+    pub language: Language,
+    pub created_at: DateTimeUtc,
+}
+
+impl ActiveModelBehavior for ActiveModel {}
+"#;
+
+const LETTER: &str = r#"use hworks::sea_orm;
+use hworks::sea_orm::entity::prelude::*;
+
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(table_name = "letter")]
+pub struct Model {
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub person_id: Uuid,
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub number: i16,
+    pub sent_at: Option<DateTimeUtc>,
+    #[sea_orm(belongs_to, from = "person_id", to = "id", on_delete = "Cascade")]
+    pub person: HasOne<super::person::Entity>,
+}
+
+impl ActiveModelBehavior for ActiveModel {}
+"#;
+
+const LANGUAGE: &str = r#"#[dto]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
+#[sea_orm(rs_type = "String", db_type = "String(StringLen::N(2))")]
+pub enum Language {
+    #[sea_orm(string_value = "ar")]
+    Ar,
+    #[sea_orm(string_value = "en")]
+    En,
+}
+"#;
+
+#[test]
+fn make_migration_reads_ids_and_types_the_developer_chose() {
+    let folder = database_project("own-types");
+    write(&folder, "src/entities/person.rs", PERSON);
+    write(&folder, "src/entities/letter.rs", LETTER);
+    write(&folder, "src/language.rs", LANGUAGE);
+
+    make(&folder, "migration first");
+
+    contains_all(
+        &folder,
+        &migration(&folder, "create_person"),
+        &[
+            ".col(pk_uuid(\"id\"))",
+            ".col(string_len_uniq(\"email\", 254))",
+            ".col(string_null(\"password_hash\"))",
+            ".col(string_len(\"language\", 2))",
+            ".col(timestamp_with_time_zone(\"created_at\"))",
+        ],
+    );
+    contains_all(
+        &folder,
+        &migration(&folder, "create_letter"),
+        &[
+            ".col(uuid(\"person_id\"))",
+            ".col(small_integer(\"number\"))",
+            ".primary_key(Index::create().col(\"person_id\").col(\"number\"))",
+            ".from(\"letter\", \"person_id\")",
+            ".to(\"person\", \"id\")",
+            ".on_delete(ForeignKeyAction::Cascade)",
+        ],
+    );
+    // What it wrote is all there is.
+    let before = disk(&folder);
+    let out = make(&folder, "migration second");
+    assert!(out.contains("nothing was written"), "{out}");
+    assert_eq!(disk(&folder), before);
+
+    // A column of the entity that is another one than in the migration is seen, the key too.
+    for (old, new, names) in [
+        ("pub id: Uuid", "pub id: i32", "`id`"),
+        ("pub language: Language", "pub language: i32", "`language`"),
+    ] {
+        write(&folder, "src/entities/person.rs", &PERSON.replace(old, new));
+        make_refused(&folder, "migration third", names);
+    }
+}
+
+#[test]
+fn make_migration_names_the_line_of_a_type_it_cannot_tell() {
+    let folder = database_project("untold");
+    let odd = PERSON.replace("Language,\n", "Tongue,\n");
+    write(&folder, "src/entities/person.rs", &odd);
+
+    let out = make(&folder, "migration first");
+
+    assert!(
+        out.contains("src/entities/person.rs:16: the column of `language: Tongue` is not known"),
+        "{out}"
+    );
+    assert!(out.contains("#[sea_orm(column_type = \"..\")]"), "{out}");
+
+    write(
+        &folder,
+        "src/entities/person.rs",
+        &odd.replace(
+            "    pub language",
+            "    #[sea_orm(column_type = \"custom(\\\"citext\\\")\")]\n    pub language",
+        ),
+    );
+    make(&folder, "migration first");
+    contains_all(
+        &folder,
+        &migration(&folder, "create_person"),
+        &[".col(custom(\"language\", \"citext\"))"],
+    );
+}
+
+#[test]
+fn a_column_the_database_of_the_project_or_of_its_tests_lacks_is_refused() {
+    let folder = folder("lacking");
+    for (name, arguments) in [
+        ("on-postgres", &["--db", "postgres"][..]),
+        (
+            "tested-on-sqlite",
+            &["--db", "postgres", "--test-db", "sqlite"],
+        ),
+        ("on-mysql", &["--db", "mysql"]),
+        ("on-sqlite", &[]),
+    ] {
+        succeeds(&folder, &[&["new", name], arguments].concat());
+    }
+    let tags = "entity Post tags:array:string";
+    make(&folder.join("on-postgres"), tags);
+    make_refused(
+        &folder.join("tested-on-sqlite"),
+        tags,
+        "the tests of this project run on SQLite",
+    );
+    make_refused(&folder.join("on-mysql"), tags, "`tags`: MySQL has no");
+    make_refused(&folder.join("on-sqlite"), tags, "`tags`: SQLite has no");
+
+    // What a key can be on differs too, and how much a column holds.
+    for (field, on_mysql, on_postgres) in [
+        ("a:text:unique", false, true),
+        ("a:json:unique", false, false),
+        ("a:jsonb:unique", false, true),
+        ("a:string:20000", false, true),
+        ("a:string:800:unique", false, true),
+        ("a:decimal:20,4:unique", true, true),
+    ] {
+        let command = format!("entity Keyed {field} --dry-run");
+        for (project, taken) in [("on-mysql", on_mysql), ("on-postgres", on_postgres)] {
+            match taken {
+                true => drop(make(&folder.join(project), &command)),
+                false => make_refused(&folder.join(project), &command, "`a`"),
+            }
+        }
+    }
+    make_refused(
+        &folder.join("on-sqlite"),
+        "entity Keyed a:decimal:20,4",
+        "15 digits",
+    );
+    // A type that comes with a feature of its own.
+    let on_postgres = folder.join("on-postgres");
+    make_refused(&on_postgres, "entity Host at:inet", "feature `ipnetwork`");
+    make_refused(&on_postgres, "command Ping at:inet", "feature `ipnetwork`");
+    let manifest = read(&on_postgres, "Cargo.toml");
+    let with = manifest.replacen(
+        "[\"postgres\"",
+        "[\"postgres\", \"ipnetwork\", \"pgvector\"",
+        1,
+    );
+    write(&on_postgres, "Cargo.toml", &with);
+    make(&on_postgres, "entity Host at:inet");
+    let out = make(&on_postgres, "entity Page about:vector:3");
+    assert!(out.contains("CREATE EXTENSION vector"), "{out}");
+}
+
+#[test]
+fn make_resource_asks_the_client_for_an_id_that_nobody_else_makes() {
+    let folder = database_project("resource-ids");
+    make(
+        &folder,
+        "resource Country name:string --id string --anonymous",
+    );
+    make(&folder, "resource Owner name:string --id uuid --anonymous");
+    // The application makes this one, and its entity does not.
+    write(
+        &folder,
+        "src/entities/person.rs",
+        &PERSON.replace("    pub password_hash: Option<PasswordHash>,\n", ""),
+    );
+    write(&folder, "src/language.rs", LANGUAGE);
+    make(&folder, "resource Person --anonymous");
+
+    contains_all(
+        &folder,
+        "src/features/countries/create.rs",
+        &[
+            "#[validate(length(min = 1, max = 255))]",
+            "function = super::in_a_path",
+            "pub id: String,",
+            "id: Set(req.id),",
+            "async fn refuses_a_taken_id()",
+        ],
+    );
+    let owner = read(&folder, "src/features/owners/create.rs");
+    assert!(!owner.contains("id: Set("), "{owner}");
+    contains_all(
+        &folder,
+        "src/features/people/create.rs",
+        &[
+            "id: Set(Uuid::now_v7()),",
+            "pub language: crate::language::Language,",
+            "language: crate::language::Language::Ar,",
+        ],
+    );
+    for (resource, id) in [
+        ("countries", "String"),
+        ("owners", "Uuid"),
+        ("people", "Uuid"),
+    ] {
+        for endpoint in ["get", "update", "delete"] {
+            let file = format!("src/features/{resource}/{endpoint}.rs");
+            contains_all(&folder, &file, &[&format!("pub id: {id},")]);
+        }
+    }
+}
+
+#[test]
+fn make_resource_leaves_what_it_cannot_make_up_to_the_developer() {
+    let folder = database_project("resource-own");
+    write(
+        &folder,
+        "src/entities/person.rs",
+        &PERSON.replace("    pub password_hash: Option<PasswordHash>,\n", ""),
+    );
+    write(
+        &folder,
+        "src/language.rs",
+        "#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, FromJsonQueryResult)]\n\
+         pub struct Language {\n    pub name: String,\n}\n",
+    );
+
+    let out = make(&folder, "resource Person --anonymous");
+
+    assert!(
+        out.contains("next: add `#[dto]` to `crate::language::Language`"),
+        "{out}"
+    );
+    assert!(
+        out.contains("next: fill in `value_of_person_language` in src/features/people/mod.rs"),
+        "{out}"
+    );
+    contains_all(
+        &folder,
+        "src/features/people/mod.rs",
+        &["fn value_of_person_language(n: u32) -> crate::language::Language {"],
+    );
+    contains_all(
+        &folder,
+        "src/features/people/create.rs",
+        &["language: test_rows::value_of_person_language(1),"],
+    );
+
+    // What no endpoint can be made for says so, and why.
+    for (old, new, why) in [
+        ("pub id: Uuid", "pub code: Uuid", "called `code`"),
+        ("pub id: Uuid", "pub id: Date", "`id` is a `Date`"),
+        (
+            "    pub email",
+            "    #[sea_orm(primary_key)]\n    pub email",
+            "several columns",
+        ),
+        ("pub email: String", "pub email: u64", "no `u64` on SQLite"),
+    ] {
+        let entity = PERSON
+            .replace("    pub password_hash: Option<PasswordHash>,\n", "")
+            .replace("column_type = \"String(StringLen::N(254))\", ", "")
+            .replace(old, new);
+        write(&folder, "src/entities/odd.rs", &entity);
+        make_refused(&folder, "resource Odd", why);
+    }
 }
 
 #[test]

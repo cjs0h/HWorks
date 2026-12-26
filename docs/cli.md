@@ -10,6 +10,7 @@
   - [What all generators have in common](#what-all-generators-have-in-common)
   - [Endpoints that are open to everyone](#endpoints-that-are-open-to-everyone)
   - [Fields](#fields)
+  - [Types of your own](#types-of-your-own)
   - [new](#new)
   - [add, make endpoint](#add-make-endpoint)
   - [make entity](#make-entity)
@@ -348,19 +349,35 @@ Anyone may call what `--anonymous` and `--public-read` open, and the `GET /notes
 | Type | Rust type | Column in a migration | Rules in a resource's requests |
 |---|---|---|---|
 | `string` | `String` | `string`, with no length: `varchar(255)` on MySQL and MariaDB, `varchar` without a limit on PostgreSQL and SQLite | 1 to 255 characters |
+| `string:12` | `String` | `string_len(12)` | 1 to 12 characters |
 | `text` | `String` | `text` | 1 to 16,000 characters |
 | `email` | `String` | `string_len(254)` | an address, at most 254 |
 | `url` | `String` | `string_len(2048)`, or 768 when unique | a URL, at most 2048 or 768 |
+| `smallint` | `i16` | `small_integer` | |
 | `int` | `i32` | `integer` | |
 | `bigint` | `i64` | `big_integer` | |
+| `real` | `f32` | `float` | a number the column can hold |
 | `float` | `f64` | `double` | |
 | `decimal` | `Decimal` | `decimal_len(16, 4)` | at most 11 digits before the point and 4 after |
+| `decimal:20,4` | `Decimal` | `decimal_len(20, 4)`, at most 28 digits in all, 16 on SQLite | the digits given |
 | `bool` | `bool` | `boolean` | |
 | `uuid` | `Uuid` | `uuid` | |
 | `datetime` | `DateTimeUtc` | `timestamp_with_time_zone`; `datetime(6)` on MySQL | 1970 to early 2106, to the microsecond |
+| `timestamp` | `DateTime`, which has no time zone | `date_time`; `datetime(6)` on MySQL | years 1 to 9999, to the microsecond |
 | `date` | `Date` | `date` | years 1 to 9999 |
+| `time` | `Time` | `time`; `time(6)` on MySQL | to the microsecond |
 | `json` | `Json` | `json` | at most 65,535 bytes written out, no NUL, at most 31 levels, numbers within 64 bits |
-| `ref:<entity>` | `i32` or `i64`, as that entity's `id` | the column `<name>_id` with a foreign key | a row that must exist, else 422 |
+| `jsonb` | `Json` | `json_binary`: `jsonb` on PostgreSQL, where it can be unique | as `json` |
+| `bytes` | `Vec<u8>` | `blob` | at most 65,535 bytes |
+| `inet` | `IpNetwork` | `inet`, on PostgreSQL only | |
+| `macaddr` | `MacAddress` | `macaddr`, on PostgreSQL only | |
+| `vector:3` | `PgVector` | `vector(3)`, on PostgreSQL only | |
+| `array:<type>` | `Vec<T>` | an array, on PostgreSQL only | at most 1000 items, each with the rules of its type |
+| `ref:<entity>` | the type of that entity's `id` | the column `<name>_id` with a foreign key | a row that must exist, else 422 |
+
+Three types need a feature of `hworks` in `Cargo.toml` as well: `inet` needs `ipnetwork`, `macaddr` needs `mac_address` and `vector` needs `pgvector`. `vector` also needs the extension of that name in PostgreSQL: run `CREATE EXTENSION vector` in the database, and in `template1` of the server the tests run on.
+
+A command refuses a type that a database of the project does not have, and names it. The databases are those of the features of `hworks`. SQLite beside another one counts only when the tests run on it. For any other type, write the entity by hand: see [Types of your own](#types-of-your-own).
 
 Quote a field that ends in `?` on a command line, as in `'body:text?'`: zsh takes an unquoted `?` for a file pattern and stops with `no matches found`.
 
@@ -373,7 +390,7 @@ Modifiers:
 | `code:string?:unique` | Both. |
 | `author:ref:user`, `author:ref:user?` | A required or an optional reference. The entity `user` must exist. The field is `author_id`. |
 
-The rules in the last column of the first table are written into the requests of `make resource`. Fields of commands, events and jobs get the Rust type only, with no validation. There, `decimal`, `uuid`, `datetime`, `date` and `json` need a database feature (`sqlite`, `postgres` or `mysql`) on `hworks`, also as `--result` or `--stream`:
+The rules in the last column of the first table are written into the requests of `make resource`. Fields of commands, events and jobs get the Rust type only, with no validation. There, every type but `string`, `text`, `email`, `url`, `smallint`, `int`, `bigint`, `real`, `float`, `bool`, `bytes`, `macaddr` and arrays of these needs a database feature (`sqlite`, `postgres` or `mysql`) on `hworks`, also as `--result` or `--stream`:
 
 ```text
 error: field `at` needs hworks with a database: give it the feature sqlite, postgres or mysql in Cargo.toml
@@ -381,16 +398,51 @@ error: field `at` needs hworks with a database: give it the feature sqlite, post
 
 A field name is `snake_case`, at most 61 characters and not a keyword. Refused:
 
-- `:unique` on `bool`, `text` and `json`, and on any field of a command, event or job.
+- `:unique` on `bool` and on any field of a command, event or job. On PostgreSQL also on `json`, for which `jsonb` works, and on MySQL on `json`, `jsonb`, `text`, `bytes` and a `string` of more than 768 characters.
 - A reference named with `_id`: write `category:ref:category`, not `category_id:ref:category`.
 - In an entity: a field named `id` or `err`, and `created_at` or `updated_at` together with `--timestamps`.
 - A reference to an entity that does not exist yet. So an entity cannot point to itself from the command line.
 
 ```text
-error: field `a`: `str` is not a type: use string, text, email, url, int, bigint, float, decimal, bool, uuid, datetime, date, json or ref:<entity>
+error: field `a`: `str` is not a type: use string, text, email, url, smallint, int, bigint, real, float, decimal, bool, uuid, datetime, timestamp, date, time, json, jsonb, bytes, inet, macaddr, vector, array:<type> or ref:<entity>
 error: field `a`: a `bool` column cannot be unique: it would allow two rows
+error: field `tags`: SQLite has no column of the type `Array`
+error: field `at`: its type needs the feature `ipnetwork` of hworks: add it in Cargo.toml
 error: field `category_id`: name the relation, not its column: the column gets `_id` by itself
 error: field `a`: there is no entity `nothing`; make src/entities/nothing.rs first
+```
+
+### Types of your own
+
+An entity can have any `id` and any column that SeaORM and your database take. The entity decides, and the commands follow it. Write `src/entities/<name>.rs` by hand, or change the one `make entity` wrote, and add its `mod` line:
+
+```rust,ignore
+use crate::language::Language;
+
+pub struct Model {
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub id: Uuid,
+    pub language: Language,
+    #[sea_orm(column_type = "custom(\"citext\")")]
+    pub nickname: String,
+}
+```
+
+- `make migration` reads the column of your own type from its definition, wherever in the project it is: an enum with `DeriveActiveEnum`, a struct with `DeriveValueType` or one with `FromJsonQueryResult`. `PasswordHash` and `TokenHash` of hworks are known too.
+- Where it cannot tell the column, it names the line. Give the field a `column_type`:
+
+  ```text
+  next: src/entities/price.rs:10: the column of `amount: Money` is not known: say it with `#[sea_orm(column_type = "..")]`, such as "Text" or "custom(\"citext\")"
+  ```
+
+- A primary key can have any name, type and number of columns.
+- `make resource` needs one key named `id`: a whole number, a `String` or a `Uuid`. Put `#[dto]` on a type of your own, so that a request and a response can hold it.
+- The tests of a resource need values. For a type of which none can be told, such as a struct kept as JSON, the command writes a function `value_of_<entity>_<column>(n)` in `src/features/<plural>/mod.rs` that you fill in. A `next:` line names it.
+
+SeaORM does not read every number from every database. PostgreSQL has no `i8`, `u8`, `u16` or `u64`, and SQLite has no `u64`:
+
+```text
+error: src/entities/price.rs:10: field `amount`: sea_orm has no `u8` on PostgreSQL: make it an `i16`, `i32` or `i64`
 ```
 
 ### new
@@ -405,6 +457,7 @@ cargo hworks new [OPTIONS] <NAME>
 |---|---|---|
 | `NAME` | | Folder and package name. |
 | `--db <DB>` | `sqlite` | `sqlite`, `postgres` or `mysql` (use `mysql` for MariaDB too). |
+| `--test-db <DB>` | that of `--db` | What the tests run on: the database of `--db`, or `sqlite`. |
 | `--hworks-path <dir>` | the release on crates.io, or the crate in the clone the command was installed from | Depend on the `hworks` crate in this folder. |
 | `--auth` | off | Also do what [make auth](#make-auth) does. |
 
@@ -413,9 +466,10 @@ Writes `Cargo.toml`, `.gitignore`, `src/main.rs`, `src/entities/{mod,note}.rs`, 
 ```sh
 cargo hworks new shop --auth
 cargo hworks new inventory --db postgres
+cargo hworks new inventory --db postgres --test-db sqlite
 ```
 
-With `postgres` or `mysql` the project has no default database URL, and `Cargo.toml` adds `sqlite` as a development dependency because `test_app()` in `src/main.rs` runs the tests on SQLite in memory. See [The generated project](#the-generated-project).
+With `postgres` or `mysql` the project has no default database URL, and its tests run on a server of that kind, named by `TEST_DATABASE_URL`. With `--test-db sqlite` they run on SQLite in memory when that variable is not set. See [Tests and test_app](#tests-and-test_app).
 
 The name starts with a letter and holds ASCII letters, digits, `-` and `_`, at most 64 characters. Keywords and `alloc`, `argon2`, `build`, `core`, `deps`, `examples`, `hworks`, `incremental`, `proc-macro`, `proc_macro`, `std`, `test`, `tokio` are reserved. The target must not exist or be empty.
 
@@ -472,7 +526,7 @@ cargo hworks make entity [OPTIONS] <NAME> [FIELDS]...
 |---|---|---|
 | `NAME` | | Such as `Post` or `blog_post`. The table has the `snake_case` name. |
 | `FIELDS` | none | See [Fields](#fields). |
-| `--id <ID>` | `int` | Type of `id`: `int` or `bigint`. |
+| `--id <ID>` | `int` | Type of `id`, see below. |
 | `--timestamps` | off | Add `created_at` and `updated_at`, set in UTC on each write. |
 | `--dry-run` | off | Write nothing. |
 
@@ -480,7 +534,19 @@ Writes `src/entities/<name>.rs` and its `mod` line. In a project with migrations
 
 ```sh
 cargo hworks make entity audit_entry action:string at:datetime --id bigint --timestamps
+cargo hworks make entity customer name:string --id uuid
 ```
+
+| `--id` | Rust type | Who makes it |
+|---|---|---|
+| `int`, `bigint` | `i32`, `i64` | The database counts. |
+| `smallint` | `i16` | The database counts. Not on SQLite. |
+| `uuid` | `Uuid` | `before_save` of the entity, as a UUID v7, when none is set. |
+| `string` | `String` | You, for each new row. With `make resource`, the client sends it. |
+
+A UUID v7 starts with the time, so new rows go to the end of the index. It also tells anyone who sees it when the row was made. For a random one, write `Uuid::new_v4()` in `before_save`.
+
+SeaORM runs `before_save` for `row.insert(&db)`. It does not for `Entity::insert(row)` and `insert_many`: set the id yourself there.
 
 It needs a database feature (`sqlite`, `postgres` or `mysql`) on `hworks`:
 
@@ -503,6 +569,7 @@ cargo hworks make resource [OPTIONS] <NAME> [FIELDS]...
 | `--anonymous` | off | All endpoints are [open to everyone](#endpoints-that-are-open-to-everyone). |
 | `--public-read` | off | Get and list are [open to everyone](#endpoints-that-are-open-to-everyone). |
 | `--only <list>` | all | Some of `create,get,list,update,delete`. |
+| `--id <ID>` | `int` | As in [make entity](#make-entity). Not for an existing entity. |
 | `--timestamps` | off | As in `make entity`. Not for an existing entity. |
 | `--dry-run` | off | Write nothing. |
 
@@ -528,7 +595,7 @@ It needs a database, and `fn app() -> App` with `.database(..)`. Refused:
 
 ```text
 error: give the fields as name:type: there is no src/entities/nothing.rs yet
-error: src/entities/post.rs exists and says what a row holds: give no fields and no --timestamps
+error: src/entities/post.rs exists and says what a row holds: give no fields, no --timestamps and no --id
 error: "/work/blog/src/features/notes/mod.rs" exists: nothing is overwritten
 error: "update" cannot name a resource: its files use that name for something else
 error: "doc" cannot name a resource: its endpoints would be at /docs, where the documentation of the API is
@@ -538,29 +605,23 @@ error: make resource needs `fn app() -> App` with a `.database(..)` in src/main.
 
 A field is treated as secret when its name contains `password`, `passwd`, `secret` or `token`, is `hash` or ends in `_hash`, or when it has a `#[serde(..)]` attribute. So `make resource user` is refused after `make auth`.
 
-An entity you wrote by hand is read as it is, and the command refuses what it cannot carry over, naming the file and line. For example:
+An entity you wrote by hand is read as it is, [types of your own](#types-of-your-own) included, and the command refuses what it cannot carry over. For example:
 
 ```text
-error: src/entities/tag.rs:9: the primary key has to be one `id`, an i32 or an i64
-error: src/entities/price.rs:10: field `amount`: a `Decimal` needs its digits, at most 16: give it column_type = "Decimal(Some((16, 4)))"
+error: src/entities/price.rs has a table, but its primary key is called `code`, not `id`, for which no endpoints are generated: write them by hand
+error: cannot write tests for the reference `node_id`: it is required and leads back to itself
 ```
 
 Other refused forms:
 
+- A primary key of several columns.
 - Relations written as `enum Relation` or `impl RelationTrait` instead of `BelongsTo` fields.
 - A `Model` or field under a `cfg`.
 - A `default_value` that is not a literal, and `sea_orm` settings the generator does not know.
-- A relation whose column is not `<name>_id`, or whose `to` is not `id`.
-- A field of a type that is not in the [table](#fields).
-- On MySQL, a `DateTimeUtc` without `column_type = "custom(\"datetime(6)\")"`, and a key or default on a `Text` or `Json` column.
+- On MySQL, a date with a time or a `Time` without a `column_type` that keeps fractions, such as `"custom(\"datetime(6)\")"`, a `Decimal` without its digits, and a key or default on a `Text` or `Json` column.
+- On SQLite, a `Decimal` without its digits, or with more than 16.
 - A required `created_at` or `updated_at` with a `before_save` of your own.
-- An `id` with `auto_increment = false`.
 - Required references that lead back to where they started, as two entities that each require the other.
-
-```text
-error: src/entities/tag.rs:9: field `id`: an id that does not count itself cannot be carried over
-error: cannot write tests for the reference `node_id`: it is required and leads back to itself
-```
 
 ### make migration
 
@@ -978,7 +1039,7 @@ src/commands/  src/jobs/  src/events/  src/handlers/
 src/processors/  src/services/  src/middleware/  src/groups/
 ```
 
-Tests are in `#[cfg(test)] mod tests` at the bottom of the file they test. The tests of the `make auth` endpoints are the exception: they are in `src/features/auth/tests.rs`. Tests use `TestApp`, which runs the application without a network. `test_app()` in `src/main.rs` gives it a database in memory and a test secret, so `cargo test` needs no environment variables.
+Tests are in `#[cfg(test)] mod tests` at the bottom of the file they test. The tests of the `make auth` endpoints are the exception: they are in `src/features/auth/tests.rs`. Tests use `TestApp`, which runs the application without a network. `test_app()` in `src/main.rs` gives it a [database of its own](#tests-and-test_app) and a test secret. On SQLite `cargo test` needs no environment variables, on another database it needs `TEST_DATABASE_URL`.
 
 `src/main.rs` of a new project:
 
@@ -1020,11 +1081,51 @@ Keep `app()` as it is: a function that returns the application, apart from `main
 
 Every generated test starts with `crate::test_app().await`. What your tests need in place of the real settings goes there, once: another database, a sign-in key, a fake service. When `app()` reads one more variable, such as `COOKIE_KEY`, set a test value for it in `test_app()`.
 
-The generators call it when it is an `async fn test_app() -> TestApp` without parameters in the crate root. If `app()` calls `.without_discovery()`, the tests of processors, groups and middleware start a small application of their own instead. In a project without `test_app()`, each test sets up the application itself:
+#### The database of the tests
+
+A project on SQLite tests on `sqlite::memory:`. A project on PostgreSQL, MySQL or MariaDB tests on a server of the same kind, so that the tests see the types, keys and errors that the application will see:
+
+```rust,ignore
+app().test_database(Env("TEST_DATABASE_URL"))
+```
+
+`TEST_DATABASE_URL` names a server on which its user may create databases. Each `TestApp` makes a new, empty database there and drops it at the end, also when the test fails. The database in the URL is only connected to. `DATABASE_URL` is never used in its place. For example, with a server that keeps nothing safe and is fast because of it:
+
+```sh
+docker run --rm -d -p 127.0.0.1:5433:5432 -e POSTGRES_PASSWORD=password postgres:18 -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=500
+export TEST_DATABASE_URL=postgres://postgres:password@127.0.0.1:5433/postgres
+cargo test
+```
+
+To test without a server when the variable is not set, write `.test_database(Env("TEST_DATABASE_URL").or("sqlite::memory:"))`, as `new --test-db sqlite` does. `hworks` needs the feature `sqlite` under `[dev-dependencies]` for that, which `new` adds. The commands then refuse types that SQLite does not have.
+
+#### Switching those tests off
+
+The tests that use the database belong to the feature `database-tests` of the project, which is on unless you say otherwise:
+
+```sh
+cargo test --no-default-features
+```
+
+They are then listed as ignored, and the others run. To have them off by default, take `database-tests` out of `default` in `Cargo.toml` and run them with `cargo test --features database-tests`. Put the same line on a test of your own that uses the database:
+
+```rust,ignore
+#[tokio::test]
+#[cfg_attr(not(feature = "database-tests"), ignore = "database-tests is off")]
+async fn counts_the_notes() {
+```
+
+In a project without that feature the generators leave the line out.
+
+#### Projects without test_app
+
+The generators call `test_app()` when it is an `async fn test_app() -> TestApp` without parameters in the crate root. If `app()` calls `.without_discovery()`, the tests of processors, groups and middleware start a small application of their own instead. In a project without `test_app()`, each test sets up the application itself:
 
 - It starts `crate::app()` with `.database("sqlite::memory:")` if `app()` has a database, and with a test secret or cookie key if `app()` signs in with one or the test needs a user.
-- If hworks has no feature `sqlite` in `Cargo.toml`, a test that can do without the database starts an application with only what it tests. `make resource`, `make auth` and `make service` need the database, so they add hworks with `sqlite` to `[dev-dependencies]`.
+- If hworks has no feature `sqlite` in `Cargo.toml`, the test starts with `.test_database(Env("TEST_DATABASE_URL"))` in place of `.database("sqlite::memory:")`, and a `next:` line tells you to set the variable.
 - If `app()` gets its `.jwt(..)` later, the command names the tests written before that need the secret too.
+
+### Dependency and variables
 
 The framework comes from crates.io:
 
@@ -1039,6 +1140,7 @@ With `--hworks-path`, or when the command was installed from a clone of HWorks, 
 | Variable | Default | Read for |
 |---|---|---|
 | `DATABASE_URL` | `sqlite:app.db?mode=rwc` with SQLite; none with PostgreSQL and MySQL | The database. |
+| `TEST_DATABASE_URL` | none; `sqlite::memory:` with `--test-db sqlite` | The server the tests make their databases on, with PostgreSQL and MySQL. |
 | `JWT_SECRET` | none | Signing tokens. At least 32 bytes. Needed once `app()` has `.jwt(..)`, which `make auth` or the first protected endpoint adds. |
 | `LISTEN_ADDR` | `127.0.0.1:3000` | The address to serve on. |
 | `RUST_LOG` | `info` | Log level. Logs go to stderr. |

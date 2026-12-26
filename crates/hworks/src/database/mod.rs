@@ -21,6 +21,8 @@ mod setup;
 mod sync;
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 pub(crate) mod tables;
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+mod test_database;
 #[cfg(all(test, feature = "sqlite"))]
 pub(crate) mod tests;
 

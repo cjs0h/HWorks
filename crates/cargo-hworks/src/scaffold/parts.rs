@@ -96,7 +96,7 @@ pub(super) fn processor(args: &ProcessorArgs, changes: &mut Changes) -> Result<(
     let app = if by_hand(changes)? {
         chain::isolated(&own, false)
     } else {
-        chain::test_app(changes, Some(&own), false)?
+        chain::test_app(changes, &own, false)?
     };
     let content = render(
         PROCESSOR,
@@ -149,7 +149,7 @@ pub(super) fn service(args: &ServiceArgs, changes: &mut Changes) -> Result<(), S
     } else {
         ("", ";")
     };
-    let app = chain::test_app(changes, (!database).then_some(&[][..]), false)?;
+    let app = chain::test_app(changes, &[], false)?;
     let content = render(
         SERVICE,
         &[
@@ -176,7 +176,7 @@ pub(super) fn middleware(args: &MiddlewareArgs, changes: &mut Changes) -> Result
     let app = if by_hand(changes)? {
         chain::isolated(&own, false)
     } else {
-        chain::test_app(changes, Some(&own), false)?
+        chain::test_app(changes, &own, false)?
     };
     let content = render(
         MIDDLEWARE,
