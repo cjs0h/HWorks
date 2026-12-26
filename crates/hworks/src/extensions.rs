@@ -21,6 +21,11 @@ impl Extensions {
         self.0.get_mut(&TypeId::of::<T>())?.downcast_mut()
     }
 
+    // Of a type that both hold, the value of `other` stays.
+    pub(crate) fn replace_with(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+
     pub fn get_or_default<T: Default + Send + Sync + 'static>(&mut self) -> &mut T {
         self.0
             .entry(TypeId::of::<T>())

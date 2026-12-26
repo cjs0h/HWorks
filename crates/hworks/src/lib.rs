@@ -56,7 +56,8 @@ pub use cookie_auth::{CookieAuth, SignedIn, SignedOut};
 pub use cors::Cors;
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 pub use database::{DatabaseSource, Db};
-pub use endpoint::{Config, Endpoint, EndpointMeta, ResponseInfo, Versioning};
+pub use endpoint::{Config, Endpoint, EndpointGroup, EndpointMeta};
+pub use endpoint::{GroupInfo, ResponseInfo, Versioning};
 pub use errors::{ApiError, BoxError, FieldErrors, Problem, Result, StartupError};
 pub use event_stream::{EventSender, EventStream};
 pub use extensions::Extensions;

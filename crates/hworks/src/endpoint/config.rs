@@ -1,5 +1,6 @@
 use axum::http::{Method, StatusCode};
 
+use super::group::Joined;
 use super::{Endpoint, VersionChoice};
 use crate::auth::{Access, Principal};
 use crate::extensions::Extensions;
@@ -7,6 +8,8 @@ use crate::pipeline::{ErasedPost, ErasedPre, PostProcessor, PreProcessor, Step};
 
 pub struct Config<E: Endpoint> {
     pub(super) routes: Vec<(Method, String)>,
+    pub(super) prefix: String,
+    pub(super) groups: Vec<Joined<E>>,
     pub(super) access: Access,
     pub(super) summary: Option<String>,
     pub(super) description: Option<String>,
@@ -24,6 +27,8 @@ impl<E: Endpoint> Config<E> {
     pub(super) fn new() -> Self {
         Self {
             routes: Vec::new(),
+            prefix: String::new(),
+            groups: Vec::new(),
             access: Access::default(),
             summary: None,
             description: None,
@@ -65,6 +70,13 @@ impl<E: Endpoint> Config<E> {
 
     pub fn allow_anonymous(&mut self) -> &mut Self {
         self.access.anonymous = true;
+        self
+    }
+
+    /// Asks for a signed-in caller, whatever their roles. Every endpoint does so by default: this
+    /// is for one inside a group with `allow_anonymous()`, and for a group that no member may open.
+    pub fn require_sign_in(&mut self) -> &mut Self {
+        self.access.sign_in = true;
         self
     }
 

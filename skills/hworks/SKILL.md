@@ -12,11 +12,12 @@ description: Builds web APIs with HWorks, a Rust framework on axum and SeaORM wi
 | `Cargo.toml` | depends on `hworks`: this is what marks a HWorks project |
 | `src/main.rs` | `app()` and `main` |
 | `src/entities/<name>.rs` | one SeaORM entity, a table |
-| `src/features/<group>/<action>.rs` | one endpoint: request, response, endpoint, tests |
+| `src/features/<feature>/<action>.rs` | one endpoint: request, response, endpoint, tests |
 | `src/features/auth/tests.rs` | the tests of the sign-in endpoints; other tests are at the bottom of the file they test |
 | `src/migrations/` | migrations, once the project uses them |
 | `src/commands/`, `src/jobs/`, `src/events/`, `src/handlers/` | messages and their handlers |
 | `src/processors/`, `src/services/`, `src/middleware/` | processors, services, command middleware |
+| `src/groups/` | what several endpoints share, see Groups |
 
 `fn app() -> App` in the crate root is the whole application: database, sign-in, OpenAPI, services. `main` serves it, tests and the CLI build on it. Keep it a single chain that starts with `App::new()`, so that generators can add to it.
 
@@ -31,7 +32,7 @@ Generate first, then edit. Run `cargo hworks` in the folder that has `Cargo.toml
 | Command | Writes |
 |---|---|
 | `cargo hworks new <name> [--db sqlite\|postgres\|mysql] [--hworks-path <dir>] [--auth]` | a new project, with a `note` example |
-| `cargo hworks add <group/action> [--method post] [--route /users/{id}] [--name TypeName] [--anonymous]` | `src/features/<group>/<action>.rs`, a stub endpoint; `make endpoint` is the same |
+| `cargo hworks add <feature/action> [--method post] [--route /users/{id}] [--name TypeName] [--anonymous] [--in-group Admin]` | `src/features/<feature>/<action>.rs`, a stub endpoint; `make endpoint` is the same |
 | `cargo hworks make entity <Name> <fields> [--id bigint] [--timestamps]` | `src/entities/<name>.rs` |
 | `cargo hworks make resource <Name> <fields> [--only get,list] [--public-read] [--anonymous] [--timestamps]` | the entity, and create, get, list, update and delete endpoints in `src/features/<plural>/` |
 | `cargo hworks make migration <name> [--empty]` | a migration in `src/migrations/` |
@@ -40,6 +41,7 @@ Generate first, then edit. Run `cargo hworks` in the folder that has `Cargo.toml
 | `cargo hworks make event <Name> <fields>` | `src/events/<name>.rs` |
 | `cargo hworks make handler <Name> --event <Event>` | `src/handlers/<name>.rs`, a handler of an event that exists |
 | `cargo hworks make processor <Name> [--post] [--global]` | `src/processors/<name>.rs`; `--global` adds it to `app()` |
+| `cargo hworks make group <Name> [--prefix /admin] [--roles admin,staff] [--anonymous]` | `src/groups/<name>.rs`, for `add --in-group` |
 | `cargo hworks make service <Name>` | `src/services/<name>.rs` |
 | `cargo hworks make middleware <Name>` | `src/middleware/<name>.rs`, around every command |
 | `cargo hworks make auth` | accounts and sign-in |
@@ -225,6 +227,7 @@ Every query inside a transaction goes through `&transaction`. One on `&self.db` 
 |---|---|
 | `get`, `post`, `put`, `patch`, `delete` | method and path, with `{id}` for a parameter; one per endpoint |
 | `allow_anonymous()` | no sign-in needed; without it every endpoint needs a signed-in caller |
+| `require_sign_in()` | any signed-in caller, which is the default; for an endpoint in a public group, or a group no member may open |
 | `roles(["admin"])`, `permissions(["orders.write"])` | any one of the list; a second call must pass too |
 | `policy(\|caller\| caller.has_role("admin"))` | your own rule on the `Principal` |
 | `throttle(10, Duration::from_secs(60))` | rate limit for each client address; give one to every endpoint with `allow_anonymous()`, as the generators do; or `throttle_by_header(name, hits, window)`; one of the two |
@@ -235,6 +238,23 @@ Every query inside a transaction goes through `&transaction`. One on `&self.db` 
 | `summary(..)`, `description(..)`, `tag(..)`, `responds(404, "..")` | OpenAPI |
 | `max_body(bytes)` | request size limit, 2 MiB unless set; `App::max_body_memory(bytes)` is for all bodies still arriving, a tenth of it for one client address, past which they answer 503 |
 | `pre_processor::<P>()`, `post_processor::<P>()` | run `P` before or after `handle` |
+| `group::<Admin>()` | takes over the settings of a group, see below |
+
+### Groups
+
+When several endpoints share a prefix, access rules, a rate limit or processors, put them in a group instead of repeating them:
+
+```rust
+pub struct Admin;
+
+impl EndpointGroup for Admin {
+    fn configure<E: Endpoint>(c: &mut Config<E>) {
+        c.prefix("/admin").roles(["admin"]).tag("Administration");
+    }
+}
+```
+
+`cargo hworks make group Admin --roles admin` writes one, and `add accounts/list --in-group Admin` an endpoint in it. An endpoint joins with `c.group::<Admin>().get("/accounts")`, which serves `/admin/accounts`. Every setting above but the method and path works in a group, and a group can join another with `c.group`. Prefixes, tags, `responds`, processors and access rules add up; of the others the endpoint's own value counts. An endpoint cannot use `allow_anonymous()` in a group with an access rule. `allow_anonymous()` in a group opens every member, except one with an access rule or `require_sign_in()` of its own. A processor used in a group is written `impl<E: Endpoint> PreProcessor<E> for ..`. A parameter in the prefix is a field of every member's request. `endpoint.in_group::<Admin>()` tells members apart in `App::check`.
 
 ### Where request fields come from
 

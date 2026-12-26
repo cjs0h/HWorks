@@ -56,6 +56,7 @@ const USED: &[&str] = &[
     "Default",
     "Drop",
     "Endpoint",
+    "EndpointGroup",
     "EntityLoaderTrait",
     "EntityTrait",
     "Env",

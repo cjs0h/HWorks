@@ -2,10 +2,10 @@ pub use crate::Cors;
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 pub use crate::Db;
 pub use crate::{
-    Accepted, ApiError, App, Config, Created, Endpoint, Env, FieldErrors, FromEntity,
-    GlobalPostContext, GlobalPostProcessor, GlobalPreContext, GlobalPreProcessor, Jwt, NoContent,
-    Order, PostContext, PostProcessor, PreContext, PreProcessor, Principal, Raw, RequestState,
-    Result, TestApp, ToEntity,
+    Accepted, ApiError, App, Config, Created, Endpoint, EndpointGroup, Env, FieldErrors,
+    FromEntity, GlobalPostContext, GlobalPostProcessor, GlobalPreContext, GlobalPreProcessor, Jwt,
+    NoContent, Order, PostContext, PostProcessor, PreContext, PreProcessor, Principal, Raw,
+    RequestState, Result, TestApp, ToEntity,
 };
 pub use crate::{Bus, CommandHandler, CommandMiddleware, CommandNext, CommandOutcome};
 pub use crate::{Cache, CacheSettings, CacheStorage, OutputCache};

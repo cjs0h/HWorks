@@ -1,5 +1,5 @@
 // Compiles and tests projects that `make command`, `job`, `event`, `handler`, `processor`,
-// `service` and `middleware` have written into. They are made in the temporary folder, outside
+// `service`, `middleware` and `group` have written into. They are made in the temporary folder, outside
 // this workspace, and share the target folder of `scaffold_build.rs`.
 
 use std::fs;
@@ -84,6 +84,10 @@ const EVERY: &[&str] = &[
     "processor Measure --post --global",
     "service Billing",
     "middleware LogCommands",
+    "group Admin --roles admin,staff",
+    "group Public --anonymous",
+    "group Shop --prefix /shops/{shop}",
+    "group Audited --prefix / --roles auditor",
 ];
 
 #[test]

@@ -1,6 +1,7 @@
 use clap::{Args, ValueEnum};
 
 use super::changes::Changes;
+use super::group::{self, Group};
 use super::names::{HIDING, is_identifier, is_snake_case, pascal, singular};
 use super::{FOR_OPEN, chain, modules, open_to_all, render};
 
@@ -21,18 +22,24 @@ pub struct Add {
 #[derive(Args)]
 pub(super) struct Endpoint {
     #[arg(
-        value_name = "group/action",
+        value_name = "feature/action",
         help = "Where the endpoint goes, such as users/create"
     )]
     path: String,
     #[arg(long, value_enum, default_value_t = Method::Get)]
     method: Method,
-    #[arg(long, help = "Route, such as /users/{id} [default: /<group>]")]
+    #[arg(long, help = "Route, such as /users/{id} [default: /<feature>]")]
     route: Option<String>,
     #[arg(long, value_name = "TypeName", help = "Name of the endpoint type")]
     name: Option<String>,
     #[arg(long, help = "Open the endpoint to anonymous users")]
     anonymous: bool,
+    #[arg(
+        long,
+        value_name = "Group",
+        help = "Group it joins, one under src/groups/; the route then follows the group's prefix"
+    )]
+    in_group: Option<String>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -81,7 +88,7 @@ fn segments(path: &str) -> Result<Vec<&str>, String> {
     let segments: Vec<&str> = path.split('/').collect();
     if !(2..=8).contains(&segments.len()) {
         return Err(format!(
-            "{path:?}: give <group>/<action>, such as users/create, with at most 8 parts"
+            "{path:?}: give <feature>/<action>, such as users/create, with at most 8 parts"
         ));
     }
     for segment in &segments {
@@ -95,9 +102,10 @@ fn segments(path: &str) -> Result<Vec<&str>, String> {
     Ok(segments)
 }
 
-// The route's parameters, when the route is one the framework can serve and a test can call.
-fn route_params(route: &str) -> Result<Vec<&str>, String> {
-    let refused = |why: &str| Err(format!("the route {route:?} {why}"));
+/// The parameters of a route, or of the prefix of a group: `what` it is goes into the errors. One
+/// that the framework cannot serve or a test cannot call is refused.
+pub(super) fn path_params(what: &str, route: &str) -> Result<Vec<String>, String> {
+    let refused = |why: &str| Err(format!("the {what} {route:?} {why}"));
     if !route.starts_with('/') {
         return refused("must start with `/`");
     }
@@ -114,12 +122,12 @@ fn route_params(route: &str) -> Result<Vec<&str>, String> {
     {
         return refused("is not valid: write a parameter as {name}, or {*name} for the rest");
     }
-    let mut params = Vec::new();
+    let mut params: Vec<String> = Vec::new();
     for part in route.split('{').skip(1) {
         let name = part.split_once('}').map(|(name, _)| name);
         let name = name.map(|name| name.strip_prefix('*').unwrap_or(name));
-        match name.filter(|name| is_snake_case(name) && !params.contains(name)) {
-            Some(name) => params.push(name),
+        match name.filter(|name| is_snake_case(name) && !params.iter().any(|p| p == name)) {
+            Some(name) => params.push(name.to_owned()),
             None => {
                 return refused(
                     "has a parameter that cannot be a field: name each one once, in snake_case",
@@ -185,12 +193,64 @@ fn check_type_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn endpoint(args: &Endpoint, name: &str, route: &str, params: &[&str], app: &str) -> String {
+// Who may call the endpoint, and what its test needs for that.
+struct Access<'a> {
+    group: Option<&'a Group>,
+    open: bool,
+}
+
+impl Access<'_> {
+    // A caller that the access rules of the group let in.
+    fn caller(&self) -> String {
+        let mut caller = "Principal::new(\"u1\")".to_owned();
+        if let Some(group) = self.group {
+            for role in &group.shared.roles {
+                caller.push_str(&format!(".role({role:?})"));
+            }
+            for permission in &group.shared.permissions {
+                caller.push_str(&format!(".permission({permission:?})"));
+            }
+        }
+        caller
+    }
+
+    fn note(&self, name: &str) -> Option<String> {
+        match self.group {
+            Some(Group {
+                name: group,
+                shared,
+                ..
+            }) if shared.is_open() => Some(format!(
+                "`{name}` is open to everyone, as its group `{group}` is"
+            )),
+            Some(Group {
+                name: group,
+                shared,
+                ..
+            }) if shared.is_closed() => Some(format!(
+                "`{name}` needs a signed-in user that its group `{group}` lets in"
+            )),
+            _ if !self.open => Some(format!(
+                "`{name}` needs a signed-in user: --anonymous makes an endpoint open to everyone"
+            )),
+            _ => None,
+        }
+    }
+}
+
+fn endpoint(
+    args: &Endpoint,
+    name: &str,
+    route: &str,
+    params: &[String],
+    access: &Access<'_>,
+    app: &str,
+) -> String {
     let (fields, value) = if params.is_empty() {
         ("{}".to_owned(), "{}".to_owned())
     } else {
         let each =
-            |line: fn(&str) -> String| -> String { params.iter().copied().map(line).collect() };
+            |line: fn(&str) -> String| -> String { params.iter().map(|p| line(p)).collect() };
         (
             format!("{{\n{}}}", each(|p| format!("    pub {p}: String,\n"))),
             format!(
@@ -199,28 +259,40 @@ fn endpoint(args: &Endpoint, name: &str, route: &str, params: &[&str], app: &str
             ),
         )
     };
-    let call = if args.anonymous {
+    let call = if access.open {
         format!("app.call::<{name}>(request).await")
     } else {
         format!(
-            "app\n            .as_user(Principal::new(\"u1\"))\n            \
-             .call::<{name}>(request)\n            .await"
+            "app\n            .as_user({})\n            \
+             .call::<{name}>(request)\n            .await",
+            access.caller()
         )
     };
-    let (imports, access) = if args.anonymous {
+    // In a group that is open, the group says so and has the limit.
+    let opened = access.group.is_some_and(|group| group.shared.is_open());
+    let (imports, open) = if args.anonymous && !opened {
         (FOR_OPEN, open_to_all(args.method.call()))
     } else {
         ("", String::new())
+    };
+    let (joined, group) = match access.group {
+        Some(group) => (
+            format!("\nuse {};\n", group.path),
+            format!(".group::<{}>()", group.name),
+        ),
+        None => (String::new(), String::new()),
     };
     render(
         ENDPOINT,
         &[
             ("imports", imports),
+            ("joined", &joined),
+            ("group", &group),
             ("name", name),
             ("fields", &fields),
             ("method", args.method.call()),
             ("route", &format!("{route:?}")),
-            ("access", &access),
+            ("access", &open),
             ("app", app),
             ("value", &value),
             ("call", &call),
@@ -234,28 +306,76 @@ pub(super) fn plan(args: &Endpoint, changes: &mut Changes) -> Result<(), String>
         Some(route) => route.clone(),
         None => format!("/{}", segments[..segments.len() - 1].join("/")),
     };
-    let params = route_params(&route)?;
-    served_already(args.method, &route, changes)?;
+    let group = match &args.in_group {
+        Some(name) => Some(group::find(name, changes)?),
+        None => None,
+    };
+    let mut params = path_params("route", &route)?;
+    let mut served = route.clone();
+    if let Some(Group { name, shared, .. }) = &group {
+        let mut given = shared.params()?;
+        if let Some(twice) = given.iter().find(|param| params.contains(param)) {
+            return Err(format!(
+                "the route {route:?} has the parameter `{twice}`, which the prefix {:?} of the \
+                 group `{name}` has already: give it another name",
+                shared.prefix
+            ));
+        }
+        given.append(&mut params);
+        params = given;
+        if !shared.prefix.is_empty() {
+            served = format!("{}{}", shared.prefix, route.trim_end_matches('/'));
+        }
+        if args.anonymous && shared.is_closed() {
+            return Err(format!(
+                "the group `{name}` has an access rule, which --anonymous cannot lift: leave out \
+                 one of the two"
+            ));
+        }
+    }
+    served_already(args.method, &served, changes)?;
     let name = match &args.name {
         Some(name) => name.clone(),
         None => type_name(&segments),
     };
     check_type_name(&name)?;
+    if let Some(Group { name: group, .. }) = &group
+        && ["", "Request", "Response"]
+            .iter()
+            .any(|end| format!("{name}{end}") == *group)
+    {
+        return Err(format!(
+            "the endpoint `{name}` would have a type named like its group `{group}`: give it \
+             another name with --name"
+        ));
+    }
 
-    if !args.anonymous {
+    let access = Access {
+        group: group.as_ref(),
+        open: args.anonymous || group.as_ref().is_some_and(|group| group.shared.is_open()),
+    };
+    if !access.open {
         chain::require_sign_in(changes)?;
     }
     let own = [
         ".without_discovery()".to_owned(),
         format!(".endpoint::<{name}>()"),
     ];
-    let app = chain::test_app(changes, &own, !args.anonymous)?;
-    let content = endpoint(args, &name, &route, &params, &app);
+    let app = chain::test_app(changes, &own, !access.open)?;
+    let content = endpoint(args, &name, &route, &params, &access, &app);
     let path: Vec<&str> = ["features"].iter().chain(&segments).copied().collect();
     modules::add(changes, &path, content)?;
-    if !args.anonymous {
-        changes.note(format!(
-            "`{name}` needs a signed-in user: --anonymous makes an endpoint open to everyone"
+    if let Some(note) = access.note(&name) {
+        changes.note(note);
+    }
+    if let Some(group) = &group
+        && !group.shared.unclear.is_empty()
+    {
+        changes.next_step(format!(
+            "check the request and the test of `{name}`: what {} in {} asks of them could not be \
+             told",
+            group.shared.unclear.join(" and "),
+            group.file
         ));
     }
     Ok(())

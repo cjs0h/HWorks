@@ -1,5 +1,5 @@
 @@imports@@use hworks::prelude::*;
-
+@@joined@@
 #[request]
 pub struct @@name@@Request @@fields@@
 
@@ -14,7 +14,7 @@ impl Endpoint for @@name@@ {
     type Response = @@name@@Response;
 
     fn configure(c: &mut Config<Self>) {
-        c.@@method@@(@@route@@)@@access@@;
+        c@@group@@.@@method@@(@@route@@)@@access@@;
     }
 
     async fn handle(&self, _: @@name@@Request) -> Result<@@name@@Response> {

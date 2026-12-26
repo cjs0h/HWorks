@@ -10,6 +10,7 @@ mod changes;
 mod entity;
 mod fields;
 mod files;
+mod group;
 mod history;
 mod make;
 mod manifest;

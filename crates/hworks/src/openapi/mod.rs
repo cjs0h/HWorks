@@ -44,6 +44,14 @@ impl RequiredHeaders {
         self.0.push((name, max_length));
     }
 
+    pub(crate) fn also(&mut self, other: &Self) {
+        for (name, max_length) in &other.0 {
+            if !self.names().any(|known| known.eq_ignore_ascii_case(name)) {
+                self.add(name, *max_length);
+            }
+        }
+    }
+
     pub(crate) fn names(&self) -> impl Iterator<Item = &'static str> {
         self.0.iter().map(|(name, _)| *name)
     }

@@ -266,6 +266,10 @@ endpoint!(OpenWithPolicy, |c| c
     .get("/z")
     .allow_anonymous()
     .policy(|_| true));
+endpoint!(OpenWithSignIn, |c| c
+    .get("/s")
+    .allow_anonymous()
+    .require_sign_in());
 
 #[test]
 fn check_8_anonymous_endpoints_have_no_access_rules() {
@@ -285,6 +289,11 @@ fn check_8_anonymous_endpoints_have_no_access_rules() {
             ),
         );
     }
+    assert_problem(
+        bare().endpoint::<OpenWithSignIn>(),
+        "`OpenWithSignIn` calls allow_anonymous() together with require_sign_in(): remove \
+         allow_anonymous() or the access rule",
+    );
 }
 
 #[request]

@@ -20,6 +20,7 @@
   - [make event](#make-event)
   - [make handler](#make-handler)
   - [make processor](#make-processor)
+  - [make group](#make-group)
   - [make service](#make-service)
   - [make middleware](#make-middleware)
   - [make auth](#make-auth)
@@ -337,7 +338,7 @@ A command that fails prints `error: ..` and exits with a non-zero status.
 
 ### Endpoints that are open to everyone
 
-Anyone may call what `--anonymous` and `--public-read` open, and the `GET /notes` of a new project. So each of these is written with a limit for each client address: 300 calls a minute of a `GET`, and 30 of any other method. Change the `.throttle(..)` line of the endpoint to change it. Behind a reverse proxy all callers share one address, and so one limit, until `app()` calls `.trust_forwarded_for()`.
+Anyone may call what `--anonymous` and `--public-read` open, and the `GET /notes` of a new project. So each of these is written with a limit for each client address: 300 calls a minute of a `GET`, and 30 of any other method. Change the `.throttle(..)` line of the endpoint to change it. A group from `make group --anonymous` has one line for all its endpoints, 30 calls a minute, which counts for each endpoint by itself; an endpoint that needs another limit calls `.throttle(..)` too. Behind a reverse proxy all callers share one address, and so one limit, until `app()` calls `.trust_forwarded_for()`.
 
 ### Fields
 
@@ -431,28 +432,30 @@ If you create a project inside a Cargo workspace, the command tells you to add i
 Adds one endpoint with a test. `cargo hworks add` and `cargo hworks make endpoint` are the same.
 
 ```text
-cargo hworks add [OPTIONS] <group/action>
+cargo hworks add [OPTIONS] <feature/action>
 ```
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `group/action` | | The module under `src/features/`, such as `users/create`. 2 to 8 `snake_case` parts. |
+| `feature/action` | | The module under `src/features/`, such as `users/create`. 2 to 8 `snake_case` parts. |
 | `--method <METHOD>` | `get` | `get`, `post`, `put`, `patch` or `delete`. |
-| `--route <ROUTE>` | `/<group>` | Parameters are written `{name}`, or `{*name}` for the rest. Each becomes a `String` field of the request. |
+| `--route <ROUTE>` | `/<feature>` | Parameters are written `{name}`, or `{*name}` for the rest. Each becomes a `String` field of the request. |
 | `--name <TypeName>` | from the path | `users/create` gives `CreateUser`, `users/list` gives `ListUsers`. |
 | `--anonymous` | off | Open to everyone, with a [limit on the calls](#endpoints-that-are-open-to-everyone) of one client address. Without it a signed-in user is needed, and `.jwt(..)` is added to `app()` if there is no way to sign in. |
+| `--in-group <Group>` | | [Group](#make-group) under `src/groups/` that the endpoint joins. The route then follows the prefix of the group. |
 | `--dry-run` | off | Write nothing. |
 
-Writes `src/features/<group>/<action>.rs` and the `mod` lines. The handler returns an empty response.
+Writes `src/features/<feature>/<action>.rs` and the `mod` lines. The handler returns an empty response.
 
 ```sh
 cargo hworks add users/invite --method post --route /users/{id}/invite
 ```
 
 ```text
-error: "users": give <group>/<action>, such as users/create, with at most 8 parts
+error: "users": give <feature>/<action>, such as users/create, with at most 8 parts
 error: the route "/u/:id" is not valid: write a parameter as {name}, or {*name} for the rest
 error: the route "/docs" is one hworks serves itself: give the endpoint another with --route
+error: the group `Admin` has an access rule, which --anonymous cannot lift: leave out one of the two
 error: "/work/blog/src/features/posts/create.rs" exists: nothing is overwritten
 ```
 
@@ -722,6 +725,37 @@ changed src/processors/mod.rs
 next: in an endpoint's `configure`, add `c.pre_processor::<crate::processors::tenant_check::TenantCheck>();`
 ```
 
+### make group
+
+Adds a group: what several endpoints share, such as a prefix and who may call them.
+
+```text
+cargo hworks make group [OPTIONS] <NAME>
+```
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `NAME` | | Such as `Admin`. |
+| `--prefix <PREFIX>` | `/<name>` | What goes in front of the route of each endpoint. A parameter in it, as in `/shops/{shop}`, is a field of every request. `/` for no prefix. |
+| `--roles <list>` | | Roles that may call the endpoints, any one of them, such as `admin,staff`. |
+| `--anonymous` | off | Open every endpoint to everyone, with a [limit on the calls](#endpoints-that-are-open-to-everyone). Not together with `--roles`. |
+| `--dry-run` | off | Write nothing. |
+
+Writes `src/groups/<name>.rs`: the group, and a test with a probe endpoint. Whatever else an endpoint can set in `configure`, such as `.permissions(..)` or a processor, you add there yourself. With `--roles`, `.jwt(..)` is added to `app()` if there is no way to sign in.
+
+```sh
+cargo hworks make group Admin --roles admin
+cargo hworks add accounts/close --method delete --route '/accounts/{id}' --in-group Admin
+```
+
+The second command writes an endpoint that calls `c.group::<Admin>()` and serves `DELETE /admin/accounts/{id}`. For `--in-group` the command reads the `configure` of the group, and of the groups it joins, so that the request has the fields of the prefix and the test signs in as someone the group lets in. It names what it cannot tell from the source:
+
+```text
+next: check the request and the test of `CloseAccount`: what `policy` in src/groups/admin.rs asks of them could not be told
+```
+
+An endpoint is in a group only when it says so. The [README](../README.md#policies-that-many-endpoints-share) shows a check that keeps the application from starting when one was forgotten.
+
 ### make service
 
 Adds a service that endpoints and handlers can have as a field.
@@ -826,9 +860,9 @@ cargo hworks routes [OPTIONS]
 | `--bin <name>` | | Binary of the application. |
 | `--features <list>` | | Cargo features to build it with. |
 
-The columns are method, path, endpoint type, who may call it, version, and what is switched on (`cache`, `output cache`, `throttle`, `idempotent`, `max body`, `form`, `upload`, `events`). `cache` is `c.cache`, which sends headers; `output cache` is `c.output_cache`, which stores the response on the server.
+What an endpoint takes from its groups is included. The columns are method, path, endpoint type, who may call it, version, and what is switched on (`cache`, `output cache`, `throttle`, `idempotent`, `max body`, `form`, `upload`, `events`). `cache` is `c.cache`, which sends headers; `output cache` is `c.output_cache`, which stores the response on the server.
 
-`--json` prints these keys for each endpoint: `method`, `path`, `endpoint`, `access` (`anonymous`, `roles`, `permissions`, `policy`), `version`, `deprecated_at`, `cache`, `output_cache`, `throttle`, `idempotent`, `max_body`, `form`, `upload` and `event_stream`. `cache`, `output_cache`, `throttle` and `idempotent` are only true or false. Summaries, tags and processors are not listed.
+`--json` prints these keys for each endpoint: `method`, `path`, `endpoint`, `groups` (outermost first), `access` (`anonymous`, `roles`, `permissions`, `policy`), `version`, `deprecated_at`, `cache`, `output_cache`, `throttle`, `idempotent`, `max_body`, `form`, `upload` and `event_stream`. `cache`, `output_cache`, `throttle` and `idempotent` are only true or false. Summaries, tags and processors are not listed.
 
 `routes`, `migrate`, `openapi` and `client typescript` build your application with `cargo run` and have it do the job instead of serving. So `main` must call `serve()` or `into_router()` on the `App`.
 
@@ -932,7 +966,7 @@ Cargo.toml
 .gitignore
 src/main.rs              app() and main
 src/entities/            one file for each table
-src/features/<group>/    one file for each endpoint, with its tests
+src/features/<feature>/  one file for each endpoint, with its tests
 ```
 
 The generators add these when first used:
@@ -940,7 +974,7 @@ The generators add these when first used:
 ```text
 src/migrations/          migrations and the Migrator
 src/commands/  src/jobs/  src/events/  src/handlers/
-src/processors/  src/services/  src/middleware/
+src/processors/  src/services/  src/middleware/  src/groups/
 ```
 
 Tests are in `#[cfg(test)] mod tests` at the bottom of the file they test. The tests of the `make auth` endpoints are the exception: they are in `src/features/auth/tests.rs`. Tests use `TestApp`, which runs the application without a network. They give it a database in memory and a test secret, so `cargo test` needs no environment variables.
@@ -1103,7 +1137,7 @@ Generate the client again after you change an endpoint. It is not updated by its
 
 - They write no business logic. Command, job and event handlers, processors, services and `add` endpoints are stubs. A command with a required result answers 501 until you write it.
 - They connect nothing to your endpoints: no endpoint for a command, no publishing of an event, no enqueueing of a job.
-- Resources have no ownership rules, filtering, search, sorting or partial update.
+- Resources have no ownership rules, filtering, search, sorting or partial update. `make resource` does not put its endpoints in a group: add `c.group::<..>()` to each.
 - The only relation they write is belongs-to. There is nothing for has-many or many-to-many, and no self-reference from the command line.
 - They do not update what they wrote. A field added to an entity does not appear in its endpoints, and there is no command to add an operation to a resource that exists or to remove anything.
 - They refuse entities they cannot carry over faithfully. See [make resource](#make-resource).

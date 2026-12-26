@@ -259,7 +259,7 @@ pub(super) fn add_jwt(changes: &mut Changes) -> Result<bool, String> {
 /// indented as rustfmt leaves it, without a final newline. It builds on the project's `app()`,
 /// with test values for what that reads from the environment. Without an `app()` it makes an
 /// application of `own`, calls on `App::new()` such as `.without_discovery()`, signed in by
-/// token when `signed`.
+/// token when `signed` or when `own` leaves discovery on.
 pub(super) fn test_app(changes: &Changes, own: &[String], signed: bool) -> Result<String, String> {
     let calls = app_calls(changes)?;
     let mut settings = Vec::new();
@@ -281,7 +281,9 @@ pub(super) fn test_app(changes: &Changes, own: &[String], signed: bool) -> Resul
         "crate::app()"
     } else {
         settings.extend_from_slice(own);
-        if signed {
+        // Discovery brings in every endpoint of the project, and one may need a signed-in user.
+        let discovers = !own.iter().any(|call| call == ".without_discovery()");
+        if signed || discovers {
             settings.push(SECRET.to_owned());
         }
         "App::new()"

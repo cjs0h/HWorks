@@ -584,6 +584,268 @@ fn without_an_app_function_the_test_makes_its_own_application() {
     }
 }
 
+// Groups as a developer writes them, beside those of `make group`.
+const GROUPS: &str = r#"use hworks::prelude::*;
+
+pub struct Staff;
+
+impl EndpointGroup for Staff {
+    fn configure<E: Endpoint>(c: &mut Config<E>) {
+        c.prefix("/staff/").roles(["staff", "admin"]).tag("Staff");
+    }
+}
+
+pub struct Reports;
+
+impl hworks::EndpointGroup for Reports {
+    fn configure<E: Endpoint>(config: &mut Config<E>) {
+        config.prefix("/reports/{year}").permissions(["reports.read"]);
+        config.group::<crate::groups::Staff>();
+    }
+}
+
+pub struct Adults;
+
+impl EndpointGroup for Adults {
+    fn configure<E: Endpoint>(c: &mut Config<E>) {
+        c.allow_anonymous();
+        c.policy(|caller| caller.id() == "7");
+    }
+}
+
+pub struct Members;
+
+impl EndpointGroup for Members {
+    fn configure<E: Endpoint>(c: &mut Config<E>) {
+        c.group::<Lobby>().require_sign_in();
+    }
+}
+
+pub struct Lobby;
+
+impl EndpointGroup for Lobby {
+    fn configure<E: Endpoint>(c: &mut Config<E>) {
+        c.allow_anonymous();
+    }
+}
+
+pub struct Named;
+
+impl EndpointGroup for Named {
+    fn configure<E: Endpoint>(c: &mut Config<E>) {
+        c.prefix(crate::PREFIX);
+        if crate::STRICT {
+            c.roles(["admin"]);
+        }
+    }
+}
+"#;
+
+fn with_groups(name: &str) -> PathBuf {
+    let folder = project(name, MAIN);
+    write(&folder, "src/groups/mod.rs", GROUPS);
+    folder
+}
+
+#[test]
+fn make_group_writes_what_its_options_say() {
+    let folder = project("group", MAIN);
+
+    let out = make(&folder, "group BackOffice --roles admin,staff");
+    make(&folder, "group Public --anonymous");
+    make(&folder, "group Shop --prefix /shops/{shop}/");
+    make(&folder, "group Audited --prefix / --roles auditor");
+
+    assert!(out.contains("--in-group BackOffice"), "{out}");
+    assert_eq!(
+        read(&folder, "src/groups/mod.rs"),
+        "pub mod audited;\npub mod back_office;\npub mod public;\npub mod shop;\n"
+    );
+    contains_all(
+        &folder,
+        "src/groups/back_office.rs",
+        &[
+            "impl EndpointGroup for BackOffice {",
+            "c.prefix(\"/back-office\").roles([\"admin\", \"staff\"]);",
+            "assert_eq!(stranger.status(), 401);",
+            "assert_eq!(other.status(), 403);",
+            "Principal::new(\"u1\").role(\"admin\")",
+        ],
+    );
+    contains_all(
+        &folder,
+        "src/groups/public.rs",
+        &[
+            "use std::time::Duration;",
+            "c.prefix(\"/public\")\n            .allow_anonymous()\n            \
+             .throttle(30, Duration::from_secs(60));",
+        ],
+    );
+    contains_all(
+        &folder,
+        "src/groups/shop.rs",
+        &["c.prefix(\"/shops/{shop}\");", "shop: String,"],
+    );
+    contains_all(
+        &folder,
+        "src/groups/audited.rs",
+        &["c.roles([\"auditor\"]);"],
+    );
+}
+
+#[test]
+fn make_group_refuses_what_would_not_start() {
+    let folder = project("group-refused", MAIN);
+    for (options, why) in [
+        ("--prefix admin", "the prefix \"admin\" must start with `/`"),
+        ("--prefix /{*rest}", "cannot hold `*`"),
+        ("--prefix /{Shop}", "cannot be a field"),
+        ("--prefix /{a}/{a}", "cannot be a field"),
+        ("--prefix /a?b", "cannot hold"),
+        ("--prefix /", "nothing to share"),
+        ("--roles admin --anonymous", "cannot be used with"),
+        ("--roles admin,", "a role has letters"),
+        ("--roles a\"b", "a role has letters"),
+    ] {
+        make_refused(&folder, &format!("group Admin {options}"), why);
+    }
+    make_refused(&folder, "group Duration --anonymous", "`Duration`");
+    make_refused(&folder, "group EndpointGroup", "cannot be used as a name");
+}
+
+#[test]
+fn add_puts_the_endpoint_in_the_group() {
+    let folder = with_groups("in-group");
+    make(&folder, "group Admin --roles admin,staff");
+    make(&folder, "group Public --anonymous");
+    make(&folder, "group Shop --prefix /shops/{shop}");
+
+    let closed = succeeds(
+        &folder,
+        &[
+            "add",
+            "accounts/list",
+            "--in-group",
+            "Admin",
+            "--route",
+            "/",
+        ],
+    );
+    let open = succeeds(&folder, &["add", "news/list", "--in-group", "public"]);
+    let opened = succeeds(
+        &folder,
+        &[
+            "add",
+            "shelves/open",
+            "--route",
+            "/shelves/{id}",
+            "--in-group",
+            "Shop",
+            "--anonymous",
+        ],
+    );
+
+    assert!(closed.contains("its group `Admin` lets in"), "{closed}");
+    contains_all(
+        &folder,
+        "src/features/accounts/list.rs",
+        &[
+            "use hworks::prelude::*;\n\nuse crate::groups::admin::Admin;\n\n#[request]",
+            "c.group::<Admin>().get(\"/\");",
+            ".as_user(Principal::new(\"u1\").role(\"admin\"))",
+        ],
+    );
+    assert!(open.contains("open to everyone, as its group"), "{open}");
+    let news = read(&folder, "src/features/news/list.rs");
+    assert!(news.contains("c.group::<Public>().get(\"/news\");"));
+    // The group says both for it.
+    for absent in ["allow_anonymous", "throttle", "as_user", "Duration"] {
+        assert!(!news.contains(absent), "{absent}: {news}");
+    }
+    // The group is not open: the endpoint is, and says so itself.
+    assert!(!opened.contains("its group"), "{opened}");
+    contains_all(
+        &folder,
+        "src/features/shelves/open.rs",
+        &[
+            "pub shop: String,\n    pub id: String,\n",
+            "c.group::<Shop>()\n            .get(\"/shelves/{id}\")\n            .allow_anonymous()",
+            "shop: String::from(\"1\"),",
+        ],
+    );
+}
+
+#[test]
+fn add_reads_groups_that_were_written_by_hand() {
+    let folder = with_groups("in-group-read");
+    let add = |action: &str, group: &str| {
+        let path = format!("things/{action}");
+        succeeds(&folder, &["add", &path, "--in-group", group])
+    };
+
+    let nested = add("report", "Reports");
+    let policy = add("adult", "Adults");
+    let members = add("member", "Members");
+    let named = add("named", "Named");
+
+    assert!(!nested.contains("next: check"), "{nested}");
+    contains_all(
+        &folder,
+        "src/features/things/report.rs",
+        &[
+            "use crate::groups::Reports;",
+            "pub year: String,",
+            ".role(\"staff\")",
+            ".permission(\"reports.read\")",
+        ],
+    );
+    assert!(policy.contains("its group `Adults` lets in"), "{policy}");
+    let check = "next: check the request and the test of `AdultThing`: what `policy` in \
+                 src/groups/mod.rs asks of them could not be told";
+    assert!(policy.contains(check), "{policy}");
+    // Closed again inside the open group that it joins.
+    assert!(members.contains("its group `Members` lets in"), "{members}");
+    assert!(!members.contains("next: check"), "{members}");
+    let check = "what `prefix` and a statement that is not a chain of calls in";
+    assert!(named.contains(check), "{named}");
+}
+
+#[test]
+fn add_refuses_a_group_it_cannot_join() {
+    let folder = with_groups("in-group-refused");
+    make(&folder, "group Shop --prefix /shops/{shop}");
+    make(&folder, "group Admin --roles admin");
+    for (arguments, why) in [
+        (
+            vec!["add", "a/b", "--in-group", "Nobody"],
+            "there is no group `Nobody` under src/groups/: add it with `cargo hworks make group \
+             Nobody`",
+        ),
+        (
+            vec!["add", "a/b", "--in-group", "../x"],
+            "cannot be used as a name",
+        ),
+        (
+            vec!["add", "a/b", "--in-group", "Admin", "--anonymous"],
+            "the group `Admin` has an access rule, which --anonymous cannot lift",
+        ),
+        (
+            vec!["add", "a/b", "--in-group", "Members", "--anonymous"],
+            "the group `Members` has an access rule",
+        ),
+        (
+            vec!["add", "a/b", "--in-group", "Shop", "--route", "/b/{shop}"],
+            "has the parameter `shop`, which the prefix \"/shops/{shop}\" of the group `Shop` has",
+        ),
+        (
+            vec!["add", "a/b", "--in-group", "Admin", "--name", "Admin"],
+            "would have a type named like its group `Admin`",
+        ),
+    ] {
+        refused(&folder, &folder, &arguments, why);
+    }
+}
+
 #[test]
 fn add_refuses_bad_names_routes_and_type_names() {
     let folder = project("add-refused-input", MAIN);
@@ -609,7 +871,7 @@ fn add_refuses_bad_names_routes_and_type_names() {
     ] {
         let arguments = ["add", path];
         let why = if path.split('/').count() < 2 || path.split('/').count() > 8 {
-            "give <group>/<action>"
+            "give <feature>/<action>"
         } else {
             "cannot name a module"
         };

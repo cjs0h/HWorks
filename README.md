@@ -155,6 +155,7 @@ cargo hworks client typescript --out web/api.ts
 | Sign-in | JWT bearer tokens, encrypted sign-in cookies, rotating refresh tokens, or your own scheme | `App::jwt`, `App::cookie_auth`, `App::refresh_tokens`, `App::authenticator` |
 | User store | Accounts in a table of your own, with argon2id password hashing, sign-in, refresh, roles and disabling | `App::users`, `Users`, `UserEntity`, `Passwords` |
 | Authorization | Roles, permissions and policy functions on each endpoint | `c.roles`, `c.permissions`, `c.policy`, `Principal` |
+| Endpoint groups | One place for what endpoints share: a route prefix, access rules, rate limits, processors, tags | `EndpointGroup`, `c.group`, `c.prefix` |
 | Services | Dependency injection by type, into fields | `App::service`, `App::service_with`, `#[service]` |
 | Processors | Code before and after `handle`, per endpoint or global | `#[processor]`, `c.pre_processor`, `c.post_processor` |
 | Mappers | Turn requests into entities and entities into responses | `#[mapper]`, `ToEntity`, `FromEntity` |
@@ -212,6 +213,92 @@ fn no_spaces(text: &str) -> Result<(), ValidationError> {
 ```
 
 For a check that needs `handle`, such as a username that is already taken, return an error: `Err(ApiError::conflict("the username is taken"))` or `Err(ApiError::invalid("username", "is reserved"))`.
+
+### Policies that many endpoints share
+
+A group is a type whose `configure` takes the same settings as that of an endpoint. Each member names it, and gets all of them:
+
+```rust
+use std::time::Duration;
+
+use hworks::prelude::*;
+
+pub struct Admin;
+
+impl EndpointGroup for Admin {
+    fn configure<E: Endpoint>(c: &mut Config<E>) {
+        c.prefix("/admin")
+            .roles(["admin"])
+            .throttle(60, Duration::from_secs(60))
+            .tag("Administration")
+            .post_processor::<Audit>();
+    }
+}
+
+#[processor]
+pub struct Audit {
+    caller: Principal,
+}
+
+impl<E: Endpoint> PostProcessor<E> for Audit {
+    async fn run(&self, ctx: &mut PostContext<'_, E>) -> Result<()> {
+        let (caller, ok) = (self.caller.id(), ctx.result.is_ok());
+        hworks::tracing::info!(caller, ok, route = ctx.route(), "administration");
+        Ok(())
+    }
+}
+
+#[request]
+pub struct CloseAccountRequest {
+    pub id: i32,
+}
+
+#[endpoint]
+pub struct CloseAccount;
+
+impl Endpoint for CloseAccount {
+    type Request = CloseAccountRequest;
+    type Response = NoContent;
+
+    // DELETE /admin/accounts/{id}, for callers with the role and the permission.
+    fn configure(c: &mut Config<Self>) {
+        c.group::<Admin>()
+            .delete("/accounts/{id}")
+            .permissions(["accounts.close"]);
+    }
+
+    async fn handle(&self, _: CloseAccountRequest) -> Result<NoContent> {
+        Ok(NoContent)
+    }
+}
+```
+
+- Prefixes, tags, documented responses, processors and access rules add up. An endpoint can add an access rule to those of its group, and cannot lift one: `allow_anonymous()` in a group with a rule stops the application from starting.
+- `allow_anonymous()` in a group opens every member to everyone. A member closes itself again with an access rule, or with `require_sign_in()` when any signed-in caller will do, and the others stay open.
+- Of any other setting, such as `throttle`, `max_body` or `version`, the endpoint's own value counts, then that of the innermost group. It does not matter where in `configure` the group is named.
+- A group joins another one with `c.group` in its own `configure`. The pre-processors of the outer one run first, and its post-processors last.
+- A rate limit counts for each endpoint by itself, not for the group together.
+
+An endpoint is in a group only if it says so. To have the application refuse to start when one was forgotten, add a check:
+
+```rust
+pub fn app() -> App {
+    App::new()
+        .jwt(Jwt::hs256(Env("JWT_SECRET")))
+        .check(|model, problems| {
+            for endpoint in model.endpoints() {
+                if endpoint.route.starts_with("/admin") && !endpoint.in_group::<Admin>() {
+                    let name = &endpoint.name;
+                    problems.push(format!("`{name}` has to be in the group `Admin`"));
+                }
+            }
+        })
+}
+```
+
+`cargo hworks make group Admin --roles admin` writes a group with a test, and `cargo hworks add accounts/close --in-group Admin` an endpoint in it.
+
+What holds for every endpoint needs no group: `App::global_pre_processor`, `App::global_post_processor`, `App::layer`, and the sign-in that every endpoint asks for by default.
 
 ### Accounts and sign-in
 

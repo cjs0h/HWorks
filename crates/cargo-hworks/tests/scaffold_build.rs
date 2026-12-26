@@ -403,6 +403,73 @@ fn an_endpoint_that_needs_a_user_follows_the_sign_in_of_the_application() {
     assert!(out.contains("test result: ok. 1 passed"), "{out}");
 }
 
+// What `add --in-group` reads of a group has to be what the framework makes of it: the tests it
+// writes sign in as someone the group lets in, and fill the parameters of its prefix.
+#[test]
+#[ignore = "compiles generated projects"]
+fn endpoints_in_groups_pass_the_tests_they_are_given() {
+    let folder = Folder::new("groups");
+    hworks(&folder.0, &["new", "grouped"]);
+    let project = folder.0.join("grouped");
+    let written = "use hworks::prelude::*;\n\npub mod reports;\n\npub struct Lobby;\n\n\
+                   impl EndpointGroup for Lobby {\n    \
+                   fn configure<E: Endpoint>(c: &mut Config<E>) {\n        \
+                   c.prefix(\"/lobby\").allow_anonymous();\n    }\n}\n";
+    let reports = "use hworks::prelude::*;\n\npub struct Reports;\n\n\
+                   impl EndpointGroup for Reports {\n    \
+                   fn configure<E: Endpoint>(c: &mut Config<E>) {\n        \
+                   c.prefix(\"/reports/{year}\")\n            \
+                   .permissions([\"reports.read\"])\n            \
+                   .roles([\"auditor\", \"admin\"])\n            \
+                   .group::<super::Lobby>();\n    }\n}\n";
+    fs::create_dir(project.join("src/groups")).unwrap();
+    fs::write(project.join("src/groups/mod.rs"), written).unwrap();
+    fs::write(project.join("src/groups/reports.rs"), reports).unwrap();
+
+    // The first declares the module.
+    hworks(&project, &["make", "group", "Admin", "--roles", "admin"]);
+    hworks(&project, &["make", "group", "Public", "--anonymous"]);
+    let shop = ["make", "group", "Shop", "--prefix", "/shops/{shop}"];
+    hworks(&project, &shop);
+    for (action, group, more) in [
+        ("closed", "Admin", vec!["--method", "delete"]),
+        ("open", "Public", vec!["--method", "post"]),
+        ("hall", "Lobby", vec!["--route", "/"]),
+        ("yearly", "Reports", vec!["--route", "/{month}"]),
+        ("signed", "Shop", vec![]),
+        ("shown", "Shop", vec!["--route", "/shown", "--anonymous"]),
+    ] {
+        let path = format!("things/{action}");
+        let mut arguments = vec!["add", &path, "--in-group", group];
+        arguments.extend(more);
+        let out = hworks(&project, &arguments);
+        assert!(!out.contains("next: check"), "{out}");
+    }
+
+    // The example, one of each generated group and one of each endpoint.
+    tests_pass(&project, 1 + 3 + 6, &[]);
+    passes(&project, &["fmt", "--check"], &[]);
+    let lint = ["clippy", "--all-targets", "--", "-D", "warnings"];
+    passes(&project, &lint, &[]);
+    let routes = hworks(&project, &["routes"]);
+    for listed in [
+        ["/admin/things", "roles: admin"],
+        ["/lobby", "anonymous"],
+        [
+            "/lobby/reports/{year}/{month}",
+            "roles: auditor, admin; permissions: reports.read",
+        ],
+        ["/shops/{shop}/shown", "anonymous"],
+        ["/shops/{shop}/things", "signed in"],
+    ] {
+        let found = routes.lines().any(|line| {
+            let mut cells = line.split("  ").map(str::trim);
+            cells.any(|cell| cell == listed[0]) && line.contains(listed[1])
+        });
+        assert!(found, "{listed:?}: {routes}");
+    }
+}
+
 // A library with no `app()`: the test of an added endpoint makes its own application.
 #[test]
 #[ignore = "compiles generated projects"]
@@ -424,8 +491,10 @@ fn an_endpoint_added_to_a_bare_library_passes_its_test() {
         &folder.0,
         &["add", "users/get", "--route", "/users/{id}", "--anonymous"],
     );
+    // The test of the command discovers the endpoint that needs a signed-in user.
+    hworks(&folder.0, &["make", "command", "Ping"]);
 
-    tests_pass(&folder.0, 2, &[]);
+    tests_pass(&folder.0, 3, &[]);
 }
 
 #[tokio::test]

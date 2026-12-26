@@ -500,7 +500,8 @@ fn without_an_app_function_the_tests_make_an_application() {
     has(
         &project,
         "src/commands/ping.rs",
-        &["let app = TestApp::new(App::new()).await;"],
+        // It discovers the endpoints of the project, which may need a signed-in user.
+        &["TestApp::new(", "App::new()", ".jwt(Jwt::hs256("],
     );
     has(
         &project,
@@ -519,6 +520,8 @@ const EVERY: &[&str] = &[
     "processor Stamp --global",
     "service Billing",
     "middleware Log",
+    "group Admin --roles admin,staff",
+    "group Public --anonymous",
 ];
 
 #[test]
@@ -586,6 +589,7 @@ fn what_cannot_be_generated_is_refused_and_writes_nothing() {
         "processor",
         "service",
         "middleware",
+        "group",
     ] {
         for name in ["../x", "a-b", "type", "1a", "Pöst", long.as_str()] {
             refused(

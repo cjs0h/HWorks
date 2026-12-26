@@ -154,6 +154,14 @@ pub struct Tick {
     pub at: u32,
 }
 
+pub struct Live;
+
+impl EndpointGroup for Live {
+    fn configure<E: Endpoint>(c: &mut Config<E>) {
+        c.allow_anonymous();
+    }
+}
+
 #[endpoint]
 pub struct Ticks;
 
@@ -162,7 +170,7 @@ impl Endpoint for Ticks {
     type Response = EventStream<Tick>;
 
     fn configure(c: &mut Config<Self>) {
-        c.get("/ticks").allow_anonymous();
+        c.get("/ticks").group::<Live>();
     }
 
     async fn handle(&self, _: ()) -> Result<EventStream<Tick>> {
@@ -225,6 +233,7 @@ fn entry(method: &str, path: &str, endpoint: &str, changes: Value) -> Value {
         "method": method,
         "path": path,
         "endpoint": endpoint,
+        "groups": [],
         "access": {"anonymous": false, "roles": [], "permissions": [], "policy": false},
         "version": 1,
         "deprecated_at": null,
@@ -308,7 +317,7 @@ fn the_list_is_the_endpoints_the_router_serves() {
             "GET",
             "/api/v1/ticks",
             "Ticks",
-            json!({"access": anonymous(), "event_stream": true})
+            json!({"groups": ["Live"], "access": anonymous(), "event_stream": true})
         ),
         entry(
             "DELETE",

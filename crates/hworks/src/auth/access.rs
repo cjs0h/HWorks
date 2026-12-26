@@ -8,6 +8,9 @@ pub(crate) type Policy = Arc<dyn Fn(&Principal) -> bool + Send + Sync>;
 #[derive(Clone, Default)]
 pub struct Access {
     pub(crate) anonymous: bool,
+    // Asked for by name. Without it a caller who is not signed in is refused too, but an inner
+    // group or an endpoint can still say `allow_anonymous()`.
+    pub(crate) sign_in: bool,
     // Every name that some rule lists, which is not enough to decide access.
     pub(crate) roles: Option<Vec<String>>,
     pub(crate) permissions: Option<Vec<String>>,
@@ -46,11 +49,34 @@ impl Access {
         add(&mut self.permissions, &mut self.permission_rules, any_of);
     }
 
+    // What a group says, joined by what is said inside it. The rules of both have to be passed. A
+    // rule inside closes what the group opened, and nothing inside opens what the group closed:
+    // that leaves both set, which is refused at the start.
+    pub(crate) fn also(&mut self, inner: Access) {
+        if inner.has_rules() && !self.has_rules() {
+            self.anonymous = false;
+        }
+        self.anonymous |= inner.anonymous;
+        self.sign_in |= inner.sign_in;
+        for any_of in inner.role_rules {
+            self.require_roles(any_of);
+        }
+        for any_of in inner.permission_rules {
+            self.require_permissions(any_of);
+        }
+        self.policies.extend(inner.policies);
+    }
+
     pub fn has_policy(&self) -> bool {
         !self.policies.is_empty()
     }
 
     pub(crate) fn has_rules(&self) -> bool {
+        self.sign_in || self.names_callers()
+    }
+
+    // Whether being signed in is not enough.
+    pub(crate) fn names_callers(&self) -> bool {
         !self.role_rules.is_empty() || !self.permission_rules.is_empty() || self.has_policy()
     }
 

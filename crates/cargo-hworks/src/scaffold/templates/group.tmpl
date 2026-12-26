@@ -1,0 +1,39 @@
+@@imports@@use hworks::prelude::*;
+
+// Unused while no endpoint joins it.
+#[allow(dead_code)]
+pub struct @@name@@;
+
+impl EndpointGroup for @@name@@ {
+    fn configure<E: Endpoint>(c: &mut Config<E>) {
+        c@@settings@@;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+@@request@@    #[endpoint]
+    struct @@name@@GroupProbe;
+
+    impl Endpoint for @@name@@GroupProbe {
+        type Request = @@input@@;
+        type Response = NoContent;
+
+        fn configure(c: &mut Config<Self>) {
+            c.group::<@@name@@>().get("/_probe/groups/@@module@@")@@access@@;
+        }
+
+        async fn handle(&self, _: @@input@@) -> Result<NoContent> {
+            Ok(NoContent)
+        }
+    }
+
+    #[tokio::test]
+    async fn @@test@@() {
+@@app@@
+
+@@checks@@
+    }
+}

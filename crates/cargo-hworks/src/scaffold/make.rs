@@ -6,6 +6,7 @@ use super::add::{self, Endpoint};
 use super::auth;
 use super::changes::Changes;
 use super::entity::{self, NewEntity};
+use super::group::{self, GroupArgs};
 use super::messaging::{self, CommandArgs, EventArgs, HandlerArgs, JobArgs};
 use super::migration::{self, NewMigration};
 use super::parts::{self, MiddlewareArgs, ProcessorArgs, ServiceArgs};
@@ -61,6 +62,11 @@ enum Kind {
         after_long_help = parts::PROCESSOR_EXAMPLE
     )]
     Processor(ProcessorArgs),
+    #[command(
+        about = "Add a group: a prefix and access rules that endpoints share",
+        after_long_help = group::EXAMPLE
+    )]
+    Group(GroupArgs),
     #[command(about = "Add a service", after_long_help = parts::SERVICE_EXAMPLE)]
     Service(ServiceArgs),
     #[command(
@@ -87,6 +93,7 @@ pub fn make(args: &Make) -> Result<(), String> {
         Kind::Event(args) => messaging::event(args, &mut changes)?,
         Kind::Handler(args) => messaging::handler(args, &mut changes)?,
         Kind::Processor(args) => parts::processor(args, &mut changes)?,
+        Kind::Group(args) => group::group(args, &mut changes)?,
         Kind::Service(args) => parts::service(args, &mut changes)?,
         Kind::Middleware(args) => parts::middleware(args, &mut changes)?,
         Kind::Auth => auth::plan(&mut changes)?,

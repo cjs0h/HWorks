@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use super::Model;
 use crate::binding::FieldKind;
-use crate::endpoint::EndpointMeta;
+use crate::endpoint::{EndpointMeta, GroupInfo};
 use crate::pipeline::BodyLimit;
 use crate::{cache, idempotency, rate_limit, server_cache};
 
@@ -31,6 +31,7 @@ fn entry(endpoint: &EndpointMeta) -> Value {
         "method": endpoint.method.as_str(),
         "path": endpoint.path,
         "endpoint": endpoint.name,
+        "groups": endpoint.groups.iter().map(GroupInfo::name).collect::<Vec<_>>(),
         "access": {
             "anonymous": access.is_anonymous(),
             // Every list has to be passed, with any one of its names.

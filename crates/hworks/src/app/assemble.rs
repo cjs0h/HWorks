@@ -237,11 +237,30 @@ impl App {
         for problem in &definition.problems {
             problems.push(format!("`{name}`: {problem}"));
         }
+        problems.append(&mut definition.group_problems);
         if anonymous && definition.access.has_rules() {
-            problems.push(format!(
-                "`{name}` calls allow_anonymous() together with roles, permissions or a policy: \
-                 remove allow_anonymous() or the access rule"
-            ));
+            let rule = if definition.access.names_callers() {
+                "roles, permissions or a policy"
+            } else {
+                "require_sign_in()"
+            };
+            let groups: Vec<String> = definition
+                .groups
+                .iter()
+                .map(|group| format!("`{}`", group.name()))
+                .collect();
+            problems.push(if groups.is_empty() {
+                format!(
+                    "`{name}` calls allow_anonymous() together with {rule}: remove \
+                     allow_anonymous() or the access rule"
+                )
+            } else {
+                format!(
+                    "`{name}` has allow_anonymous() together with {rule}, counting what it takes from {}: remove allow_anonymous() or the access rule, \
+                     or leave the group",
+                    groups.join(" and ")
+                )
+            });
         }
         if !anonymous && !context.has_sign_in {
             problems.push(format!(
@@ -326,6 +345,7 @@ impl App {
             path,
             version,
             deprecate_at: definition.deprecate_at,
+            groups: definition.groups,
             access: definition.access,
             summary: definition.summary,
             description: definition.description,
