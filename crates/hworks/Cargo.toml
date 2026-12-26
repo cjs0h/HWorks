@@ -1,6 +1,6 @@
 [package]
 name = "hworks"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 rust-version.workspace = true
 description = "A web framework on axum and tokio where every endpoint is one type with its own request and response"
