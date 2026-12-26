@@ -16,7 +16,7 @@ use crate::app::Model;
 use crate::auth::{Principal, RequestHead};
 use crate::binding::{FieldInfo, FieldSource};
 use crate::cache::varies_by;
-use crate::digest::{Digest, digest, header_digest, uris};
+use crate::digest::{Digest, digest, header_digest, standing, uris};
 use crate::endpoint::{Config, Endpoint, EndpointMeta};
 use crate::errors::{ApiError, Result};
 use crate::idempotency::idempotent;
@@ -30,8 +30,6 @@ use crate::services::walk::{
 };
 
 const SHORTEST: Duration = Duration::from_secs(1);
-// Claims that change with each token and say nothing about the caller.
-const PER_TOKEN: [&str; 4] = ["exp", "iat", "nbf", "jti"];
 
 #[derive(Clone, Debug)]
 pub struct OutputCache {
@@ -362,7 +360,8 @@ fn keyed_headers(endpoint: &EndpointMeta) -> impl Iterator<Item = &str> {
     std::iter::once("host").chain(bound).chain(named)
 }
 
-// What an answer is kept under: what the request asks for, and who asks.
+// What an answer is kept under: what the request asks for, and who asks. Not its body: no field
+// of a GET is read from one.
 fn key(
     endpoint: &EndpointMeta,
     head: &RequestHead,
@@ -395,31 +394,8 @@ fn key(
 
 // Everything that says who the caller is and what they may do.
 fn caller(principal: &Principal, fields: &[FieldInfo]) -> Digest {
-    let read = |name: &str| {
-        let mut fields = fields.iter();
-        fields.any(|field| field.source == FieldSource::Claim && field.wire_name == name)
-    };
-    let mut claims: Vec<_> = principal
-        .claims
-        .iter()
-        .filter(|(name, _)| !PER_TOKEN.contains(&name.as_str()) || read(name))
-        .map(|(name, value)| [name.clone(), value.to_string()])
-        .collect();
-    claims.sort_unstable();
-    digest([
-        &b"signed in"[..],
-        principal.id.as_bytes(),
-        &listed(&principal.roles),
-        &listed(&principal.permissions),
-        &digest(claims.iter().flatten().map(String::as_bytes)),
-    ])
-}
-
-// The same whatever the order of the names.
-fn listed(names: &[String]) -> Digest {
-    let mut names: Vec<&[u8]> = names.iter().map(String::as_bytes).collect();
-    names.sort_unstable();
-    digest(names)
+    let standing = standing(principal, fields).unwrap_or_default();
+    digest([&b"signed in"[..], principal.id.as_bytes(), &standing])
 }
 
 pub(super) fn check(model: &Model, problems: &mut Vec<String>) {

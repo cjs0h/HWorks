@@ -279,6 +279,7 @@ impl Reader {
             return Err(match *status {
                 // With the header that closes the connection.
                 StatusCode::REQUEST_TIMEOUT => stalled(),
+                StatusCode::PAYLOAD_TOO_LARGE => too_large(self.limit),
                 status => ApiError::new(status, detail.clone()),
             });
         }
@@ -444,4 +445,25 @@ fn headers_too_large() -> ApiError {
     ApiError::bad_request(format!(
         "the headers of a part of the form are larger than {MAX_PART_HEADERS} bytes"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::header::CONNECTION;
+
+    use super::*;
+    use crate::response::Reply;
+
+    // Whichever of the errors a handler passes on.
+    #[tokio::test]
+    async fn every_read_past_the_limit_says_that_the_connection_ends() {
+        let form = "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--x--\r\n";
+        let mut reader = Reader::new(Body::from(form), "x".to_owned(), 10);
+        assert!(reader.next().await.is_err());
+        for _ in 0..2 {
+            let error = reader.chunk().await.unwrap_err();
+            assert_eq!(error.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(Reply::problem(&error).headers()[CONNECTION], "close");
+        }
+    }
 }

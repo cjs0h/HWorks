@@ -150,10 +150,10 @@ async fn settle(source: Source, head: &RequestHead) -> Result<Reply, ApiError> {
     match source {
         Source::Path(path) => {
             if path.components().any(|part| part == Component::ParentDir) {
-                log::warn(&format!(
-                    "not serving `{}`: the path of a file response may not contain `..`",
-                    path.display()
-                ));
+                log::warn(
+                    "not serving a file: the path of a file response may not contain `..`. For a \
+                     name out of a request use FileResponse::in_dir",
+                );
                 return Err(ApiError::not_found());
             }
             let content_type = content_type_of(&path);
@@ -162,7 +162,11 @@ async fn settle(source: Source, head: &RequestHead) -> Result<Reply, ApiError> {
         }
         Source::InDir(dir, name) => {
             let content_type = content_type_of(&name);
-            let refused = format!("not serving `{}` from `{}`", name.display(), dir.display());
+            // Without the name, which may be of any length and out of the body of a request.
+            let refused = format!(
+                "not serving a file from `{}`: the name asked for leads to none that can be read",
+                dir.display()
+            );
             let (file, metadata) = blocking(move || open_in(&dir, &name))
                 .await
                 .inspect_err(|_| log::warn(&refused))?;

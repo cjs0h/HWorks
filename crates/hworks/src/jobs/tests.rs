@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use serde_json::Value;
@@ -21,8 +21,10 @@ use super::worker::retry_delay;
 use super::{Job, JobId, JobState, Jobs, NewJob};
 use crate::app::{App, Running, StartOptions};
 use crate::bus::seams::CommandSender;
-use crate::bus::{Bus, CommandStream};
+use crate::bus::{Bus, CommandStream, JsonText};
+use crate::log::captured;
 use crate::prelude::*;
+use crate::services::inject::{Dependency, Inject, Kind, Scope};
 use crate::testing::TestApp;
 
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
@@ -262,6 +264,148 @@ async fn the_store_in_memory_holds_a_bounded_number_of_jobs_and_bytes() {
     assert!(!kept(second).await && !kept(third).await && kept(large).await);
 }
 
+// Built by hand, because `#[endpoint]` would register them for the whole test program.
+pub struct QueueOne(Jobs);
+pub struct TellOthers(Bus);
+
+#[command]
+pub struct Queued;
+
+#[event]
+pub struct Told;
+
+#[command_handler]
+pub struct QueuedHandler;
+
+impl CommandHandler for QueuedHandler {
+    type Command = Queued;
+
+    async fn handle(&self, _: Queued) -> Result<()> {
+        Ok(())
+    }
+}
+
+// In a task of its own, as every handler of an event.
+#[event_handler]
+pub struct QueueWhenTold {
+    jobs: Jobs,
+}
+
+impl EventHandler for QueueWhenTold {
+    type Event = Told;
+
+    async fn handle(&self, _: &Told) -> Result<()> {
+        self.jobs.enqueue(Queued).await.map(drop)
+    }
+}
+
+impl Inject for QueueOne {
+    const KIND: Kind = Kind::Endpoint;
+
+    fn dependencies() -> Vec<Dependency> {
+        vec![Dependency::registered::<Jobs>("jobs")]
+    }
+
+    fn inject(scope: &Scope) -> Result<Self> {
+        scope.required().map(Self)
+    }
+}
+
+impl Endpoint for QueueOne {
+    type Request = ();
+    type Response = NoContent;
+
+    fn configure(c: &mut Config<Self>) {
+        c.post("/queue").allow_anonymous();
+    }
+
+    async fn handle(&self, _: ()) -> Result<NoContent> {
+        self.0.enqueue(Queued).await?;
+        Ok(NoContent)
+    }
+}
+
+impl Inject for TellOthers {
+    const KIND: Kind = Kind::Endpoint;
+
+    fn dependencies() -> Vec<Dependency> {
+        vec![Dependency::registered::<Bus>("bus")]
+    }
+
+    fn inject(scope: &Scope) -> Result<Self> {
+        scope.required().map(Self)
+    }
+}
+
+impl Endpoint for TellOthers {
+    type Request = ();
+    type Response = NoContent;
+
+    fn configure(c: &mut Config<Self>) {
+        c.post("/tell").allow_anonymous();
+    }
+
+    async fn handle(&self, _: ()) -> Result<NoContent> {
+        self.0.publish(Told).await?;
+        Ok(NoContent)
+    }
+}
+
+#[tokio::test]
+async fn the_requests_of_one_caller_leave_room_in_the_queue_for_another() {
+    captured::start();
+    let store = MemoryStore::new(Cap {
+        jobs: 100,
+        bytes: 10_000,
+    });
+    let app = App::new()
+        .without_discovery()
+        .jwt(Jwt::hs256("a-secret-for-tests-that-is-long-enough"))
+        .jobs(JobSettings::new().store(store))
+        .command_handler::<QueuedHandler>()
+        .event_handler::<QueueWhenTold>()
+        .endpoint::<QueueOne>()
+        .endpoint::<TellOthers>();
+    let app = TestApp::new(app).await;
+    // How many jobs a caller can queue before one is refused.
+    let queued = async |caller: &TestApp, path: &str| {
+        for count in 0.. {
+            let sent = caller.request(Method::POST, path).send().await;
+            match sent.status().as_u16() {
+                204 => {}
+                503 | 500 => return count,
+                status => panic!("{status}"),
+            }
+        }
+        0
+    };
+    let ann = app.as_user(Principal::new("ann"));
+    assert_eq!(queued(&ann, "/queue").await, 50);
+    assert_eq!(queued(&ann, "/tell").await, 0);
+    let bob = app.as_user(Principal::new("bob"));
+    assert_eq!(queued(&bob, "/tell").await, 25);
+    assert_eq!(queued(&bob, "/queue").await, 0);
+    // By address, where nobody is signed in.
+    let from = |last| app.from_address([192, 0, 2, last].into());
+    assert_eq!(queued(&from(1), "/queue").await, 13);
+    assert_eq!(queued(&from(1), "/queue").await, 0);
+    assert_eq!(queued(&from(2), "/queue").await, 6);
+    let lines = captured::lines().into_iter();
+    let full = lines.filter(|(_, line)| line.contains("the job queue in memory"));
+    assert_eq!(full.count(), 1, "{:?}", captured::lines());
+
+    // The application itself may take all that is left.
+    let jobs = app.jobs();
+    for _ in 0..6 {
+        jobs.enqueue(Queued).await.unwrap();
+    }
+    assert_eq!(jobs.enqueue(Queued).await.unwrap_err().status(), 503);
+
+    // What has run no longer counts.
+    app.run_jobs().await;
+    assert_eq!(queued(&ann, "/queue").await, 50);
+}
+
 #[command(result = u64)]
 pub struct Elsewhere {
     pub number: u64,
@@ -271,15 +415,17 @@ pub struct Elsewhere {
 struct Doubles;
 
 impl CommandSender for Doubles {
-    fn send(&self, _: &'static str, payload: Value) -> BoxFuture<'static, Result<Value>> {
-        Box::pin(async move { Ok(Value::from(payload["number"].as_u64().unwrap_or(0) * 2)) })
+    fn send(&self, _: &'static str, payload: JsonText) -> BoxFuture<'static, Result<JsonText>> {
+        Box::pin(async move {
+            Ok(serde_json::json!(payload.value()["number"].as_u64().unwrap_or(0) * 2).into())
+        })
     }
 
     fn stream(
         &self,
         name: &'static str,
-        _: Value,
-    ) -> BoxFuture<'static, Result<CommandStream<Value>>> {
+        _: JsonText,
+    ) -> BoxFuture<'static, Result<CommandStream<JsonText>>> {
         Box::pin(async move { Err(ApiError::internal(format!("`{name}` has no stream"))) })
     }
 }
@@ -2618,7 +2764,8 @@ mod on_databases {
         JobStore::add(&*inner, job).await.unwrap();
 
         let store = Faulty::new(inner, |method, _| match method {
-            "overdue" => Meets::Silence,
+            // A clean-up that starts late would delete those that are marked by then.
+            "remove" | "overdue" => Meets::Silence,
             _ => Meets::Answer,
         });
         let settings = quick(50, 30_000).store(store);

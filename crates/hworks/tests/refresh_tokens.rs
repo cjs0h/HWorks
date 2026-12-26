@@ -973,6 +973,20 @@ fn check_19_both_lifetimes_must_be_at_least_a_second() {
 }
 
 #[test]
+fn a_sign_in_must_last_as_long_as_its_first_refresh_token() {
+    let first = Duration::from_secs(4 * 60 * 60);
+    let limited = |longest| problems(app().refresh_tokens(settings().sign_in_valid_for(longest)));
+    assert_eq!(limited(first), [""; 0]);
+    assert_eq!(
+        limited(first - Duration::from_millis(1)),
+        [
+            "App::refresh_tokens: a sign-in would end before its first refresh token does: call \
+             RefreshTokens::sign_in_valid_for(..) with no less than refresh_valid_for(..)"
+        ]
+    );
+}
+
+#[test]
 fn check_6_a_tokens_field_needs_refresh_tokens() {
     let app = App::new()
         .without_discovery()

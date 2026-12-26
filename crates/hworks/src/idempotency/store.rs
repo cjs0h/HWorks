@@ -18,7 +18,7 @@ use crate::log;
 pub(super) const CLAIMED_FOR: Duration = Duration::from_secs(5 * 60);
 // The longest a call of a store may take.
 const ANSWER_WITHIN: Duration = Duration::from_secs(5);
-// The least time between two lines that say a store gave no answer.
+// The least time between two lines that say a store gave no answer, or had no room for one.
 const LOGGED_EVERY: Duration = Duration::from_secs(1);
 
 // What one request claims. `id` stands for the endpoint, the caller and the client's key,
@@ -28,6 +28,8 @@ const LOGGED_EVERY: Duration = Duration::from_secs(1);
 pub(crate) struct Ticket {
     pub(crate) id: Digest,
     pub(crate) caller: Digest,
+    // Of a caller who is not signed in: which site they call from.
+    pub(crate) site: Option<Digest>,
     pub(crate) request: Digest,
     // Made up for this claim: only its holder may change the record.
     pub(crate) owner: [u8; 16],
@@ -64,7 +66,8 @@ pub(crate) trait Store: Send + Sync + 'static {
     fn renew(&self, ticket: Ticket) -> BoxFuture<'_, Result<bool, BoxError>>;
 
     // Keeps the outcome for `keep` from now in the claim of `ticket.owner`, or in its place when
-    // the claim was removed after its time passed. `false`: the key is another's now.
+    // the claim was removed after its time passed. `false`: the key is another's now. A store that
+    // has no room for the outcome keeps an empty one, which says that the request was completed.
     fn finish(&self, ticket: Ticket, outcome: Bytes) -> BoxFuture<'_, Result<bool, BoxError>>;
 
     // Removes the claim of `ticket.owner`, whose request never reached `handle`.
@@ -158,12 +161,27 @@ impl Store for Limited {
     }
 }
 
+impl Ticket {
+    // Who is asking, for a store that has little room for all of them.
+    fn sharing(&self) -> &Digest {
+        self.site.as_ref().unwrap_or(&self.caller)
+    }
+}
+
 // How much may be held: by the whole store, and by one caller.
 #[derive(Clone, Copy)]
 pub(crate) struct Cap {
     pub(crate) records: usize,
     // Of the outcomes held.
     pub(crate) bytes: usize,
+}
+
+impl Cap {
+    // Requests that overlap are all let in before any has an outcome. Theirs may take as much
+    // again as the cap, and no more.
+    fn ends(&self, bytes: usize) -> bool {
+        bytes >= self.bytes.saturating_mul(2)
+    }
 }
 
 const TOTAL: Cap = Cap {
@@ -186,18 +204,39 @@ struct Records {
     by_id: HashMap<Digest, Record>,
     by_expiry: BTreeSet<(Instant, Digest)>,
     by_caller: HashMap<Digest, Usage>,
-    bytes: usize,
-    full: bool,
+    all: Usage,
+    // Of those, what callers who are not signed in hold.
+    anonymous: Usage,
+    scarce: log::Minutely,
+    // When it was last logged that an outcome was not kept.
+    ended: Option<Instant>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Usage {
     records: usize,
     bytes: usize,
 }
 
+impl Usage {
+    fn add(&mut self, record: &Record) {
+        self.records += 1;
+        self.bytes += record.size();
+    }
+
+    fn remove(&mut self, record: &Record) {
+        self.records -= 1;
+        self.bytes -= record.size();
+    }
+
+    fn reaches(&self, cap: Cap) -> bool {
+        self.records >= cap.records || self.bytes >= cap.bytes
+    }
+}
+
 struct Record {
     caller: Digest,
+    anonymous: bool,
     owner: [u8; 16],
     request: Digest,
     expires: Instant,
@@ -212,27 +251,37 @@ impl Record {
 
 impl Records {
     fn insert(&mut self, id: Digest, record: Record) {
-        let usage = self.by_caller.entry(record.caller).or_default();
-        usage.records += 1;
-        usage.bytes += record.size();
-        self.bytes += record.size();
+        self.by_caller
+            .entry(record.caller)
+            .or_default()
+            .add(&record);
+        self.all.add(&record);
+        if record.anonymous {
+            self.anonymous.add(&record);
+        }
         self.by_expiry.insert((record.expires, id));
         self.by_id.insert(id, record);
     }
 
     fn remove(&mut self, id: &Digest) -> Option<Record> {
         let record = self.by_id.remove(id)?;
-        self.bytes -= record.size();
+        self.all.remove(&record);
+        if record.anonymous {
+            self.anonymous.remove(&record);
+        }
         self.by_expiry.remove(&(record.expires, *id));
         if let Entry::Occupied(mut entry) = self.by_caller.entry(record.caller) {
             let usage = entry.get_mut();
-            usage.records -= 1;
-            usage.bytes -= record.size();
+            usage.remove(&record);
             if usage.records == 0 {
                 entry.remove();
             }
         }
         Some(record)
+    }
+
+    fn of(&self, caller: &Digest) -> Usage {
+        self.by_caller.get(caller).copied().unwrap_or_default()
     }
 
     // The record that `ticket` claimed, taken out to be changed or dropped.
@@ -267,6 +316,42 @@ impl MemoryStore {
         }
     }
 
+    // What the caller may hold: a quarter of the room that the others leave, so that a few who
+    // take all they may leave some for the next one. Callers who are not signed in have half of
+    // the room between them, and cannot take the rest from those who are.
+    fn share(&self, records: &Records, ticket: &Ticket) -> Cap {
+        let own = records.of(ticket.sharing());
+        let share = |total: usize, all: usize, anonymous: usize, own: usize| {
+            let half = total.div_ceil(2);
+            let signed_in = all - anonymous;
+            let left = if ticket.site.is_some() {
+                half.min(total.saturating_sub(signed_in))
+                    .saturating_sub(anonymous - own)
+            } else {
+                (total - anonymous.min(half)).saturating_sub(signed_in - own)
+            };
+            left.div_ceil(4)
+        };
+        let (total, all, anonymous) = (self.total, records.all, records.anonymous);
+        let of_records = share(total.records, all.records, anonymous.records, own.records);
+        let of_bytes = share(total.bytes, all.bytes, anonymous.bytes, own.bytes);
+        Cap {
+            records: of_records.min(self.per_caller.records),
+            bytes: of_bytes.min(self.per_caller.bytes),
+        }
+    }
+
+    // Whether another outcome of this caller would be more than overlapping requests may add.
+    fn ends(&self, records: &Records, ticket: &Ticket) -> bool {
+        let half = Cap {
+            bytes: self.total.bytes.div_ceil(2),
+            ..self.total
+        };
+        self.per_caller.ends(records.of(ticket.sharing()).bytes)
+            || self.total.ends(records.all.bytes)
+            || ticket.site.is_some() && half.ends(records.anonymous.bytes)
+    }
+
     fn records<T>(&self, work: impl FnOnce(&mut Records) -> T) -> T {
         work(&mut self.records.lock().unwrap_or_else(PoisonError::into_inner))
     }
@@ -281,27 +366,19 @@ impl Store for MemoryStore {
                 return Claim::Taken;
             }
             // A record is never dropped early to make room: its request could then run twice.
-            let cap = self.per_caller;
-            if records
-                .by_caller
-                .get(&ticket.caller)
-                .is_some_and(|used| used.records >= cap.records || used.bytes >= cap.bytes)
-            {
-                return Claim::Full;
-            }
-            if records.by_id.len() >= self.total.records || records.bytes >= self.total.bytes {
-                if !records.full {
+            let own = records.of(ticket.sharing());
+            if own.reaches(self.share(records, &ticket)) {
+                if !own.reaches(self.per_caller) && records.scarce.due() {
                     log::warn(
-                        "the idempotency records in memory are full: requests with a new key get \
-                         503 until records expire",
+                        "the room for idempotency records in memory runs out: callers who hold \
+                         their share of it get 503 for a new key until records expire",
                     );
                 }
-                records.full = true;
                 return Claim::Full;
             }
-            records.full = false;
             let record = Record {
-                caller: ticket.caller,
+                caller: *ticket.sharing(),
+                anonymous: ticket.site.is_some(),
                 owner: ticket.owner,
                 request: ticket.request,
                 expires: now + CLAIMED_FOR,
@@ -339,9 +416,9 @@ impl Store for MemoryStore {
         Box::pin(async move { Ok(renewed) })
     }
 
-    // The caps were looked at when the key was claimed: the outcome of a request that ran is
-    // kept.
-    fn finish(&self, ticket: Ticket, outcome: Bytes) -> BoxFuture<'_, Result<bool, BoxError>> {
+    // The caps were looked at when the key was claimed, so the outcome of a request that ran is
+    // kept, short of twice a cap: one caller must not fill the store for all others.
+    fn finish(&self, ticket: Ticket, mut outcome: Bytes) -> BoxFuture<'_, Result<bool, BoxError>> {
         let stored = self.records(|records| {
             // A claim whose time passed while its request ran may be gone, and another's there.
             let holder = records.by_id.get(&ticket.id).map(|record| record.owner);
@@ -349,8 +426,19 @@ impl Store for MemoryStore {
                 return false;
             }
             records.remove(&ticket.id);
+            if self.ends(records, &ticket) {
+                outcome = Bytes::new();
+                if records.ended.is_none_or(|at| at.elapsed() >= LOGGED_EVERY) {
+                    records.ended = Some(Instant::now());
+                    log::warn(
+                        "an idempotent response was not kept, as those in memory take twice what \
+                         they may: a retry is told that the request was completed",
+                    );
+                }
+            }
             let record = Record {
-                caller: ticket.caller,
+                caller: *ticket.sharing(),
+                anonymous: ticket.site.is_some(),
                 owner: ticket.owner,
                 request: ticket.request,
                 expires: Instant::now() + ticket.keep,

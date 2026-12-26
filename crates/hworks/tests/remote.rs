@@ -956,6 +956,26 @@ async fn only_listed_names_are_reached() {
     assert_eq!(logged("two\nlines"), 0);
 }
 
+// The rest of what was sent is not read, so the connection ends with the answer.
+#[tokio::test]
+async fn an_answer_to_what_is_turned_away_says_that_the_connection_ends() {
+    let app = TestApp::new(publisher(publishes().max_body(100))).await;
+    let large = vec![b' '; 101];
+    for (status, path, key) in [
+        (413, CLAIM, KEY),
+        (401, CLAIM, OTHER_KEY),
+        (404, CALL_FULL_NAME, KEY),
+    ] {
+        let response = post(&app, path, key, large.clone()).await;
+        assert_eq!(response.status(), status);
+        assert_eq!(response.header("connection"), Some("close"), "{status}");
+    }
+    let body = claim_body("billing", &["OrderPlaced"], 1, 0);
+    let response = call(&app, CLAIM, body).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.header("connection"), None);
+}
+
 #[tokio::test]
 async fn what_a_caller_sends_is_bounded() {
     let app = TestApp::new(server()).await;
@@ -3227,9 +3247,8 @@ async fn commands_with_the_marker() {
     large.note = MARKER.repeat(100_000);
     client.bus().send(large).await.unwrap_err();
     let note = MARKER.to_owned();
-    if let Ok(items) = client.bus().stream(MarkedStream { note }).await {
-        assert!(collect(items).await.iter().any(Result::is_err));
-    }
+    let items = client.bus().stream(MarkedStream { note }).await.unwrap();
+    assert!(collect(items).await.iter().any(Result::is_err));
     let remote = Remote::new(url, KEY).command::<Marked>();
     let (queueing, jobs) = queueing(remote, JobSettings::new()).await;
     let failed = "remote call `Marked` failed: 500";

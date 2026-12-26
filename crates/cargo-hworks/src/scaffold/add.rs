@@ -2,7 +2,7 @@ use clap::{Args, ValueEnum};
 
 use super::changes::Changes;
 use super::names::{HIDING, is_identifier, is_snake_case, pascal, singular};
-use super::{chain, modules, render};
+use super::{FOR_OPEN, chain, modules, open_to_all, render};
 
 pub(super) const EXAMPLE: &str =
     "Example: cargo hworks make endpoint users/create --method post --route /users";
@@ -63,6 +63,7 @@ const USED: &[&str] = &[
     "App",
     "Config",
     "CookieAuth",
+    "Duration",
     "Endpoint",
     "Err",
     "Jwt",
@@ -206,21 +207,20 @@ fn endpoint(args: &Endpoint, name: &str, route: &str, params: &[&str], app: &str
              .call::<{name}>(request)\n            .await"
         )
     };
+    let (imports, access) = if args.anonymous {
+        (FOR_OPEN, open_to_all(args.method.call()))
+    } else {
+        ("", String::new())
+    };
     render(
         ENDPOINT,
         &[
+            ("imports", imports),
             ("name", name),
             ("fields", &fields),
             ("method", args.method.call()),
             ("route", &format!("{route:?}")),
-            (
-                "access",
-                if args.anonymous {
-                    ".allow_anonymous()"
-                } else {
-                    ""
-                },
-            ),
+            ("access", &access),
             ("app", app),
             ("value", &value),
             ("call", &call),

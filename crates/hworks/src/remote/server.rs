@@ -11,14 +11,13 @@ use std::time::Duration;
 
 use axum::RequestExt;
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, FromRequest, RawPathParams, Request};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
+use axum::extract::{RawPathParams, Request};
+use axum::http::header::{AUTHORIZATION, CONNECTION, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::{MethodRouter, post};
 use futures_util::{Stream, stream};
 use serde::de::DeserializeOwned;
-use serde_json::Value;
 use subtle::ConstantTimeEq;
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
@@ -31,11 +30,13 @@ use super::wire::{
 };
 use super::{RemoteServer, Served, Throttles, shared_key, step};
 use crate::app::{App, Phase};
+use crate::binding::{Unfit, within};
 use crate::bus::seams::{at_depth, depth};
-use crate::bus::{Bus, CommandStream, Event, refused};
+use crate::bus::{Bus, CommandStream, Event, JsonText, refused};
 use crate::database::has_database;
 use crate::errors::{ApiError, BoxError, StartupError};
 use crate::log;
+use crate::pipeline::{Arriving, read_remote};
 use crate::response::Reply;
 use crate::services::walk::short_name;
 use crate::services::{Startup, Tasks};
@@ -64,6 +65,7 @@ pub(super) struct Server {
     event_life: Duration,
     unlisted: usize,
     event_size_limit: usize,
+    max_body: usize,
     store: Arc<dyn Store>,
     published: Notify,
     tasks: Tasks,
@@ -81,28 +83,23 @@ pub(super) fn install(app: App, server: &Arc<RemoteServer>) -> App {
         .own_table::<super::database::events::Entity>(publishes)
         .own_table::<super::database::subscribers::Entity>(publishes);
     let declared = server.clone();
-    let limit = server.max_body;
     app.provide(Phase::BeforeServices, |startup| async move {
         open(&startup, &declared).map(|()| step::RemoteServer)
     })
-    .route(
-        Method::POST,
-        format!("{COMMANDS}{{name}}"),
-        route(limit, command),
-    )
+    .route(Method::POST, format!("{COMMANDS}{{name}}"), route(command))
     .route(
         Method::POST,
         format!("{STREAMS}{{name}}"),
-        route(limit, command_stream),
+        route(command_stream),
     )
     .route(
         Method::POST,
         format!("{QUEUED}{{name}}"),
-        route(limit, queued_command),
+        route(queued_command),
     )
-    .route(Method::POST, CLAIM, route(limit, claim))
-    .route(Method::POST, RENEW, route(limit, renew))
-    .route(Method::POST, CONFIRM, route(limit, confirm))
+    .route(Method::POST, CLAIM, route(claim))
+    .route(Method::POST, RENEW, route(renew))
+    .route(Method::POST, CONFIRM, route(confirm))
     .background(sweep)
 }
 
@@ -138,6 +135,7 @@ fn open(startup: &Startup, declared: &RemoteServer) -> Result<(), BoxError> {
         event_life,
         unlisted: declared.unlisted_subscribers,
         event_size_limit: declared.event_size_limit,
+        max_body: declared.max_body,
         store,
         published: Notify::new(),
         tasks: startup.tasks().clone(),
@@ -226,8 +224,8 @@ impl Server {
     }
 
     // Puts the event in the queue of every subscriber, or says that it could not.
-    async fn publish(&self, event: &str, payload: Value, depth: u32) -> Result<(), ApiError> {
-        let payload = payload.to_string();
+    async fn publish(&self, event: &str, payload: JsonText, depth: u32) -> Result<(), ApiError> {
+        let payload = payload.text();
         let (size, limit) = (payload.len(), self.event_size_limit);
         if size > limit {
             if let Some(count) = self.said.due("too large") {
@@ -242,7 +240,7 @@ impl Server {
                 "the event is too large to be queued",
             ));
         }
-        let queued = timeout(QUEUE_LIMIT, self.queue_for_all(event, &payload, depth)).await;
+        let queued = timeout(QUEUE_LIMIT, self.queue_for_all(event, payload, depth)).await;
         queued.unwrap_or_else(|_| {
             Err(ApiError::internal(format!(
                 "`{event}` was not queued within {QUEUE_LIMIT:?}: it may still arrive"
@@ -409,30 +407,35 @@ async fn sweep(startup: Startup) {
     }
 }
 
+// A request to one of the routes, and where the memory of its body is counted.
+struct Call {
+    request: Request,
+    arriving: Arc<Arriving>,
+}
+
 // A POST route. Nothing of a request is read, parsed or kept before its key has been seen.
-fn route<F, Fut>(
-    max_body: usize,
-    handler: F,
-) -> impl FnOnce(&Startup) -> MethodRouter + Send + 'static
+fn route<F, Fut>(handler: F) -> impl FnOnce(&Startup) -> MethodRouter + Send + 'static
 where
-    F: Fn(Arc<Server>, Bus, Request) -> Fut + Clone + Send + Sync + 'static,
+    F: Fn(Arc<Server>, Bus, Call) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Result<Response, ApiError>> + Send + 'static,
 {
     move |startup| {
         let server: Arc<Server> = startup.get().expect("the start step for remote calls ran");
         let bus: Bus = startup.get().expect("every application has a bus");
+        let arriving: Arc<Arriving> = startup.get().expect("every application counts its bodies");
         post(move |request: Request| {
             let (server, bus, handler) = (server.clone(), bus.clone(), handler.clone());
+            let arriving = arriving.clone();
             async move {
                 if let Err(error) = server.admit(&request) {
                     return rejected(&server, request.uri(), &error);
                 }
                 let uri = request.uri().clone();
-                let answer = handler(server.clone(), bus, request).await;
+                let call = Call { request, arriving };
+                let answer = handler(server.clone(), bus, call).await;
                 answer.unwrap_or_else(|error| rejected(&server, &uri, &error))
             }
         })
-        .layer(DefaultBodyLimit::max(max_body))
     }
 }
 
@@ -452,7 +455,13 @@ fn rejected(server: &Server, uri: &Uri, error: &ApiError) -> Response {
             &format!("{line} ({count} refused since the last such line)"),
         );
     }
-    Reply::problem(error).into_response()
+    let mut response = Reply::problem(error).into_response();
+    // The connection ends with this answer when the body was not read to its end. A caller that
+    // is not told sends its next call over it, which is then lost.
+    response
+        .headers_mut()
+        .insert(CONNECTION, HeaderValue::from_static("close"));
+    response
 }
 
 // Failed calls are logged, with their name and the cause, and never what they carried: once a
@@ -572,23 +581,27 @@ fn failed(error: &ApiError) -> Response {
     response
 }
 
-async fn body(request: Request) -> Result<Bytes, ApiError> {
-    Bytes::from_request(request, &())
-        .await
-        .map_err(|rejection| ApiError::new(rejection.status(), rejection.body_text()))
+impl Call {
+    async fn body(self, server: &Server) -> Result<Bytes, ApiError> {
+        read_remote(self.request, server.max_body, &self.arriving).await
+    }
 }
 
-// serde_json refuses what nests deeper than 128.
-fn parse<T: DeserializeOwned>(body: &[u8], what: &str) -> Result<T, ApiError> {
-    serde_json::from_slice(body).map_err(|error| {
-        let why = unreadable(what, &error);
-        ApiError::bad_request(format!("the body is not what this route takes: {why}"))
-    })
+fn too_much(what: &str) -> ApiError {
+    let why = format!("{what} takes too much memory or time to read: raise RemoteServer::max_body");
+    ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, why)
 }
 
-async fn read<T: DeserializeOwned>(request: Request) -> Result<T, ApiError> {
+async fn read<T: DeserializeOwned>(server: &Server, call: Call) -> Result<T, ApiError> {
     let what = format!("a `{}`", short_name(type_name::<T>()));
-    parse(&body(request).await?, &what)
+    let body = call.body(server).await?;
+    within(&body, &what, server.max_body).map_err(|unfit| match unfit {
+        Unfit::TooMuch => too_much(&what),
+        Unfit::Invalid(error) => {
+            let why = unreadable(&what, &error);
+            ApiError::bad_request(format!("the body is not what this route takes: {why}"))
+        }
+    })
 }
 
 // The depth the caller says it made the call at. One that cannot be read is too deep.
@@ -602,32 +615,30 @@ fn depth_of(request: &Request) -> u32 {
 
 // The command as JSON, once it is known to fit the type. The handler's own errors are passed on
 // to the caller as they are, and this is not one of them.
-async fn payload(served: Served, request: Request) -> Result<Value, ApiError> {
-    let body = body(request).await?;
-    if let Err(error) = (served.accepts)(&body) {
-        let name = served.command.name;
-        let why = match error {
-            Some(error) => {
-                let what = format!("a `{}`", short_name(served.command.type_name));
-                unreadable(&what, &error)
-            }
-            None => "its decoder panicked".to_owned(),
-        };
-        return Err(ApiError::bad_request(format!(
-            "the payload is not a valid `{name}`: {why}"
-        )));
-    }
-    parse(&body, "a payload")
+async fn payload(server: &Server, served: Served, call: Call) -> Result<JsonText, ApiError> {
+    let body = call.body(server).await?;
+    let name = served.command.name;
+    let invalid =
+        |why: String| ApiError::bad_request(format!("the payload is not a valid `{name}`: {why}"));
+    let cannot = |error: &serde_json::Error| {
+        invalid(unreadable(
+            &format!("a `{}`", short_name(served.command.type_name)),
+            error,
+        ))
+    };
+    (served.accepts)(&body, server.max_body).map_err(|unfit| match unfit {
+        Some(Unfit::TooMuch) => too_much(&format!("this `{name}`")),
+        Some(Unfit::Invalid(error)) => cannot(&error),
+        None => invalid("its decoder panicked".to_owned()),
+    })?;
+    // It may hold more than its type has, which is not looked at.
+    serde_json::from_slice(&body).map_err(|error| cannot(&error))
 }
 
-async fn command(
-    server: Arc<Server>,
-    bus: Bus,
-    mut request: Request,
-) -> Result<Response, ApiError> {
-    let served = server.served(&mut request).await?;
-    let depth = depth_of(&request);
-    let payload = payload(served, request).await?;
+async fn command(server: Arc<Server>, bus: Bus, mut call: Call) -> Result<Response, ApiError> {
+    let served = server.served(&mut call.request).await?;
+    let depth = depth_of(&call.request);
+    let payload = payload(&server, served, call).await?;
     let name = served.command.name;
     let mut watched = Watched::new(&server, name);
     let result = at_depth(depth, bus.send_by_name(name, payload)).await;
@@ -648,11 +659,11 @@ async fn command(
 async fn queued_command(
     server: Arc<Server>,
     bus: Bus,
-    mut request: Request,
+    mut call: Call,
 ) -> Result<Response, ApiError> {
-    let served = server.served(&mut request).await?;
-    let depth = depth_of(&request);
-    let payload = payload(served, request).await?;
+    let served = server.served(&mut call.request).await?;
+    let depth = depth_of(&call.request);
+    let payload = payload(&server, served, call).await?;
     let name = served.command.name;
     let watched = Watched::new(&server, name);
     let run = async move { at_depth(depth, bus.send_by_name(name, payload)).await };
@@ -662,11 +673,11 @@ async fn queued_command(
 async fn command_stream(
     server: Arc<Server>,
     bus: Bus,
-    mut request: Request,
+    mut call: Call,
 ) -> Result<Response, ApiError> {
-    let served = server.served(&mut request).await?;
-    let depth = depth_of(&request);
-    let payload = payload(served, request).await?;
+    let served = server.served(&mut call.request).await?;
+    let depth = depth_of(&call.request);
+    let payload = payload(&server, served, call).await?;
     let name = served.command.name;
     let mut watched = Watched::new(&server, name);
     let items = match at_depth(depth, bus.stream_by_name(name, payload)).await {
@@ -709,7 +720,7 @@ fn failure(server: &Server, name: &'static str, error: ApiError) -> Frame {
 // which holds the handler back.
 fn frames(
     name: &'static str,
-    items: CommandStream<Value>,
+    items: CommandStream<JsonText>,
     watched: Watched,
 ) -> impl Stream<Item = Result<Vec<u8>, Infallible>> {
     stream::unfold(Some((items, watched)), move |state| async move {
@@ -734,7 +745,7 @@ fn frames(
 // Empty lines while the handler runs, which say that it still does, and then its result.
 fn waiting(
     name: &'static str,
-    run: impl Future<Output = Result<Value, ApiError>> + Send + 'static,
+    run: impl Future<Output = Result<JsonText, ApiError>> + Send + 'static,
     watched: Watched,
 ) -> impl Stream<Item = Result<Vec<u8>, Infallible>> {
     stream::unfold(Some((Box::pin(run), watched)), move |state| async move {
@@ -763,8 +774,8 @@ fn named(subscriber: &str) -> Result<(), ApiError> {
     ))
 }
 
-async fn claim(server: Arc<Server>, _: Bus, request: Request) -> Result<Response, ApiError> {
-    let claim: Claim = read(request).await?;
+async fn claim(server: Arc<Server>, _: Bus, call: Call) -> Result<Response, ApiError> {
+    let claim: Claim = read(&server, call).await?;
     named(&claim.subscriber)?;
     let subscriber = claim.subscriber.as_str();
     let events = server.listed(&claim.events)?;
@@ -799,8 +810,8 @@ async fn claim(server: Arc<Server>, _: Bus, request: Request) -> Result<Response
     Ok(marked(Reply::new(StatusCode::OK, headers, body)))
 }
 
-async fn ticket(request: Request) -> Result<Ticket, ApiError> {
-    let ticket: Ticket = read(request).await?;
+async fn ticket(server: &Server, call: Call) -> Result<Ticket, ApiError> {
+    let ticket: Ticket = read(server, call).await?;
     named(&ticket.subscriber)?;
     if !token_ok(&ticket.claim) {
         return Err(ApiError::bad_request("that is not a claim"));
@@ -812,8 +823,8 @@ fn done(done: bool) -> Result<Response, ApiError> {
     Ok(marked(Reply::json(StatusCode::OK, &Done { done })?))
 }
 
-async fn renew(server: Arc<Server>, _: Bus, request: Request) -> Result<Response, ApiError> {
-    let ticket = ticket(request).await?;
+async fn renew(server: Arc<Server>, _: Bus, call: Call) -> Result<Response, ApiError> {
+    let ticket = ticket(&server, call).await?;
     let renewed = server
         .store
         .renew(&ticket.subscriber, ticket.id, &ticket.claim, server.lease)
@@ -821,8 +832,8 @@ async fn renew(server: Arc<Server>, _: Bus, request: Request) -> Result<Response
     done(renewed.map_err(ApiError::internal)?)
 }
 
-async fn confirm(server: Arc<Server>, _: Bus, request: Request) -> Result<Response, ApiError> {
-    let ticket = ticket(request).await?;
+async fn confirm(server: Arc<Server>, _: Bus, call: Call) -> Result<Response, ApiError> {
+    let ticket = ticket(&server, call).await?;
     let confirmed = server
         .store
         .confirm(&ticket.subscriber, ticket.id, &ticket.claim)

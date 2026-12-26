@@ -211,6 +211,57 @@ async fn a_body_over_the_memory_budget_is_explained_to_the_developer() {
     assert_eq!(lines.map(|(l, _)| *l).collect::<Vec<_>>(), [Level::DEBUG]);
 }
 
+#[request]
+pub struct FileRequest {
+    #[validate(skip)]
+    pub name: String,
+    pub beneath: bool,
+}
+
+#[endpoint]
+pub struct ServesFile;
+
+impl Endpoint for ServesFile {
+    type Request = FileRequest;
+    type Response = FileResponse;
+
+    fn configure(c: &mut Config<Self>) {
+        c.post("/file").allow_anonymous();
+    }
+
+    async fn handle(&self, req: FileRequest) -> Result<FileResponse> {
+        Ok(match req.beneath {
+            true => FileResponse::in_dir("served", req.name),
+            false => FileResponse::path(req.name),
+        })
+    }
+}
+
+#[tokio::test]
+async fn the_name_of_a_file_that_is_not_served_is_not_logged() {
+    let capture = Capture::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+    let app = TestApp::new(App::new()).await;
+    for (beneath, expected) in [(true, "from `served`"), (false, "may not contain `..`")] {
+        capture.0.lock().unwrap().clear();
+        let name = format!("../{}", "secret".repeat(100_000));
+        let request = app.request(Method::POST, "/file");
+        let request = request.json(&serde_json::json!({"name": name, "beneath": beneath}));
+        let response: hworks::TestResponse<serde_json::Value> = request.send().await;
+        assert_eq!(response.status(), 404);
+
+        let logged = capture.0.lock().unwrap();
+        assert!(
+            logged.iter().any(|(_, line)| line.contains(expected)),
+            "{beneath}"
+        );
+        assert!(
+            !logged.iter().any(|(_, line)| line.contains("secret")),
+            "{beneath}"
+        );
+    }
+}
+
 // Each variant reads what is inside before it finds its own key missing.
 #[dto]
 #[serde(untagged)]

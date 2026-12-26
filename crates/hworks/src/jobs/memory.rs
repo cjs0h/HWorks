@@ -5,8 +5,10 @@ use std::time::{Duration, SystemTime};
 use axum::http::StatusCode;
 
 use super::{Job, JobId, JobState, JobStore, NewJob};
+use crate::digest::Digest;
 use crate::errors::{ApiError, Result};
 use crate::log;
+use crate::pipeline::Caller;
 
 // What may be waiting to run, and separately what may be kept of finished jobs: a number of
 // jobs, and the bytes of their payloads and results.
@@ -34,6 +36,17 @@ struct Held {
     pending: Group,
     done: Group,
     dropping: bool,
+    // Whose request queued each pending job, for those that a request queued, and what each of
+    // these callers has pending.
+    queued_by: HashMap<JobId, Digest>,
+    callers: HashMap<Digest, Usage>,
+    refusals: log::Minutely,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Usage {
+    jobs: usize,
+    bytes: usize,
 }
 
 #[derive(Default)]
@@ -51,8 +64,14 @@ impl Held {
         let group = if job.state == JobState::Pending {
             let queue = self.queues.entry(job.name.clone()).or_default();
             queue.insert((job.ready_at, job.id));
+            if let Some(caller) = self.queued_by.get(&job.id) {
+                let usage = self.callers.entry(*caller).or_default();
+                usage.jobs += 1;
+                usage.bytes += size(&job);
+            }
             &mut self.pending
         } else {
+            self.queued_by.remove(&job.id);
             &mut self.done
         };
         group.by_expiry.insert((job.expires_at, job.id));
@@ -65,6 +84,15 @@ impl Held {
         let group = if job.state == JobState::Pending {
             if let Some(queue) = self.queues.get_mut(&job.name) {
                 queue.remove(&(job.ready_at, id));
+            }
+            if let Some(caller) = self.queued_by.get(&id)
+                && let Some(usage) = self.callers.get_mut(caller)
+            {
+                usage.jobs -= 1;
+                usage.bytes -= size(&job);
+                if usage.jobs == 0 {
+                    self.callers.remove(caller);
+                }
             }
             &mut self.pending
         } else {
@@ -91,6 +119,22 @@ impl Held {
             self.put(job);
         }
         applies
+    }
+
+    // Whether a job of `bytes` fits. What the requests of one caller queue may take half of the
+    // room that the rest leaves, so that there is always some for another caller.
+    fn has_room(&self, cap: Cap, caller: Option<&Digest>, bytes: usize) -> bool {
+        let jobs = self.pending.by_expiry.len() + 1;
+        let all = self.pending.bytes.saturating_add(bytes);
+        if jobs > cap.jobs || all > cap.bytes {
+            return false;
+        }
+        let Some(caller) = caller else {
+            return true;
+        };
+        let own = self.callers.get(caller).copied().unwrap_or_default();
+        // As much as stays free once the job is queued.
+        own.jobs <= cap.jobs - jobs && own.bytes <= cap.bytes - all
     }
 
     // Finished jobs are dropped early rather than refusing new ones.
@@ -162,17 +206,22 @@ impl JobStore for MemoryStore {
             owner: None,
             result: None,
         };
+        let caller = Caller::current().map(|caller| caller.sharing().digest());
         let mut held = self.held();
-        if held.pending.by_expiry.len() >= self.cap.jobs
-            || held.pending.bytes.saturating_add(size(&job)) > self.cap.bytes
-        {
-            log::error(
-                "the job queue in memory is full: set App::database(..) to keep the jobs there",
+        if !held.has_room(self.cap, caller.as_ref(), size(&job)) {
+            if held.refusals.due() {
+                log::error(
+                    "the job queue in memory is full, or one caller's jobs take half of the room \
+                     that the others leave: set App::database(..) to keep the jobs there",
+                );
+            }
+            return Err(
+                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "the job queue is full")
+                    .already_logged(),
             );
-            return Err(ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "the job queue is full",
-            ));
+        }
+        if let Some(caller) = caller {
+            held.queued_by.insert(job.id, caller);
         }
         held.put(job);
         Ok(())

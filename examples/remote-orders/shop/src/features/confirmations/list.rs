@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use hworks::prelude::*;
 
 use crate::entities::confirmation;
@@ -28,6 +30,7 @@ impl Endpoint for ListConfirmations {
     fn configure(c: &mut Config<Self>) {
         c.get("/confirmations")
             .allow_anonymous()
+            .throttle(300, Duration::from_secs(60))
             .summary("The latest 100 confirmed orders");
     }
 

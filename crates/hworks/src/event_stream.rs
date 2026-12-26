@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use axum::http::{HeaderName, HeaderValue, StatusCode, header::X_CONTENT_TYPE_OPTIONS};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header::X_CONTENT_TYPE_OPTIONS};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures_util::future::{BoxFuture, Either, select};
@@ -158,19 +158,24 @@ impl<T: Serialize + JsonSchema + Send + 'static> Respond for EventStream<T> {
     }
 
     async fn respond(self, head: &RequestHead) -> Result<Reply, ApiError> {
-        let tasks = head.extensions.get::<Tasks>().cloned();
-        let mut events = run(self, tasks.clone());
-        // Ends the response when shutdown begins. A client that reads nothing never gets
-        // that far and is cut off when the grace period ends.
-        let events = stream::poll_fn(move |cx| {
-            events
-                .poll_recv(cx)
-                .map(|event| event.map(Ok::<_, Infallible>))
-        })
-        .take_until(stopping(tasks));
-        let mut response = Sse::new(events)
-            .keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
-            .into_response();
+        let mut response = if head.method == Method::HEAD {
+            // Only the headers are sent, so nothing is made that would run for nobody.
+            Sse::new(stream::empty::<Result<Event, Infallible>>()).into_response()
+        } else {
+            let tasks = head.extensions.get::<Tasks>().cloned();
+            let mut events = run(self, tasks.clone());
+            // Ends the response when shutdown begins. A client that reads nothing never gets
+            // that far and is cut off when the grace period ends.
+            let events = stream::poll_fn(move |cx| {
+                events
+                    .poll_recv(cx)
+                    .map(|event| event.map(Ok::<_, Infallible>))
+            })
+            .take_until(stopping(tasks));
+            Sse::new(events)
+                .keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
+                .into_response()
+        };
         let headers = response.headers_mut();
         headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
         // Proxies such as nginx otherwise hold events back.

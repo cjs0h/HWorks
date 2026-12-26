@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::future::{BoxFuture, join_all};
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::Semaphore;
 use tracing::span;
 
@@ -17,10 +17,11 @@ use super::client::Links;
 use super::server::Server;
 use super::store::{Claimed, Memory, NAMES, Noted, Reason, Store, next_delay, token_ok};
 use super::subscriber::{Group, receive};
+use super::wire::{Frame, line};
 use super::{Remote, RemoteServer, remote_commands};
 use crate::app::{App, Phase, StartOptions};
 use crate::bus::seams::CommandSender;
-use crate::bus::{Bus, CommandStream};
+use crate::bus::{Bus, CommandStream, JsonText};
 use crate::errors::{ApiError, BoxError, Result};
 use crate::services::Tasks;
 use crate::testing::TestApp;
@@ -95,8 +96,16 @@ async fn claim(store: &dyn Store, subscriber: &str, events: &[&str], max: usize)
 fn ids(claimed: &[Claimed]) -> Vec<u64> {
     claimed
         .iter()
-        .map(|one| one.payload["id"].as_u64().unwrap())
+        .map(|one| one.payload.value()["id"].as_u64().unwrap())
         .collect()
+}
+
+#[test]
+fn a_line_ends_only_where_it_should() {
+    let item: JsonText = serde_json::from_str("{\"a\":\n[1,\r\n\"\\n\"]}").unwrap();
+    let written = line(&Frame::Item(item));
+    let text = std::str::from_utf8(&written).unwrap();
+    assert_eq!(text, "{\"item\":{\"a\": [1,\r \"\\n\"]}}\n");
 }
 
 // What was removed without being confirmed since this was last asked.
@@ -220,7 +229,7 @@ async fn drops_what_expired(store: &dyn Store, time: &impl Passes) {
     store.sweep().await.unwrap();
     assert!(removed(store).is_empty());
     let held = claim(store, "expiry", &["E"], 1).await.remove(0);
-    assert_eq!(held.payload["id"], 1);
+    assert_eq!(held.payload.value()["id"], 1);
     time.passes(secs(2)).await;
     // What has expired goes out no more, swept or not.
     assert_eq!(ids(&claim(store, "expiry", &["E"], 16).await), [3]);
@@ -257,7 +266,7 @@ async fn shares_out(store: Arc<dyn Store>) {
             let started = std::time::Instant::now();
             while taken.load(SeqCst) < EVENTS && started.elapsed().as_secs() < 30 {
                 for one in claim(&*store, "shared", &["E"], 16).await {
-                    mine.push(one.payload["id"].as_u64().unwrap());
+                    mine.push(one.payload.value()["id"].as_u64().unwrap());
                     let confirmed = store.confirm("shared", one.id, &one.claim).await;
                     assert!(confirmed.unwrap(), "a claim of one's own holds");
                     taken.fetch_add(1, SeqCst);
@@ -483,15 +492,15 @@ pub struct Marked;
 struct Nowhere;
 
 impl CommandSender for Nowhere {
-    fn send(&self, _: &'static str, _: Value) -> BoxFuture<'static, Result<Value>> {
+    fn send(&self, _: &'static str, _: JsonText) -> BoxFuture<'static, Result<JsonText>> {
         Box::pin(async { Err(ApiError::not_found()) })
     }
 
     fn stream(
         &self,
         _: &'static str,
-        _: Value,
-    ) -> BoxFuture<'static, Result<CommandStream<Value>>> {
+        _: JsonText,
+    ) -> BoxFuture<'static, Result<CommandStream<JsonText>>> {
         Box::pin(async { Err(ApiError::not_found()) })
     }
 }

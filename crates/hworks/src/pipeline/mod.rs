@@ -1,4 +1,6 @@
+mod arriving;
 mod body;
+mod caller;
 mod hooks;
 mod processor;
 mod state;
@@ -19,16 +21,22 @@ use crate::auth::{Accounts, DynAuthenticator, Principal, RequestHead};
 use crate::binding::{Incoming, RequestInfo, bind};
 use crate::endpoint::{Endpoint, EndpointMeta};
 use crate::errors::{ApiError, ErrorMaps};
+use crate::rate_limit::Limits;
 use crate::response::{Reply, Respond, error_reply};
 use crate::services::Services;
 use crate::services::inject::Scope;
 use crate::testing::TakenAsGiven;
 use crate::validation::Validate;
 
+pub(crate) use arriving::Arriving;
+use arriving::Holder;
 pub use body::BodyLimit;
+#[cfg(feature = "remote")]
+pub(crate) use body::read_remote;
 pub(crate) use body::watch_bodies;
 pub(crate) use body::{DEFAULT_BODY_LIMIT, Payload, check_length, exceeds_limit, too_large};
 pub(crate) use body::{Timed, TooSlow, stalled};
+pub(crate) use caller::{Caller, passed_on};
 pub(crate) use hooks::Progress;
 pub use hooks::{Around, BeforeAuth, BeforeRequest, Call, Finisher, Next};
 pub(crate) use hooks::{DynAround, DynBeforeAuth};
@@ -46,6 +54,8 @@ pub(crate) struct Runtime {
     pub(crate) challenges: Vec<HeaderValue>,
     pub(crate) accounts: Option<Arc<dyn Accounts>>,
     pub(crate) error_maps: ErrorMaps,
+    pub(crate) limits: Limits,
+    pub(crate) arriving: Arc<Arriving>,
     pub(crate) pre_before: Vec<Arc<dyn ErasedGlobalPre>>,
     pub(crate) pre_after: Vec<Arc<dyn ErasedGlobalPre>>,
     pub(crate) post_before: Vec<Arc<dyn ErasedGlobalPost>>,
@@ -141,7 +151,10 @@ async fn admit(
 
     let principal = sign_in(state, head).await?;
     let body = if state.read_body {
-        body::Payload::Read(body::read(body, head, state.body_limit).await?)
+        let runtime = &state.runtime;
+        let from = runtime.limits.client_address(&head.headers, client);
+        let memory = runtime.arriving.body(Holder::Client(from));
+        body::Payload::Read(body::read(body, &head.headers, state.body_limit, memory).await?)
     } else {
         body::Payload::Unread(body)
     };
@@ -279,6 +292,7 @@ impl<E: Endpoint> Typed<E> {
         } = invocation;
         let runtime = &*state.runtime;
         let meta = &*state.meta;
+        let caller = Caller::of(principal.as_ref(), &head, &runtime.limits);
         let scope = Scope::new(runtime.services.clone(), principal);
 
         let incoming = Incoming {
@@ -338,11 +352,11 @@ impl<E: Endpoint> Typed<E> {
             let given_up = "the request was given up before it reached `handle`";
             return Err(ApiError::conflict(given_up));
         }
-        let mut result = AssertUnwindSafe(async {
+        let mut result = AssertUnwindSafe(caller.serve(async {
             let mut response = endpoint.handle(request).await?;
             response.prepare(&head).await?;
             Ok(response)
-        })
+        }))
         .catch_unwind()
         .await
         .unwrap_or_else(|panic| Err(panicked(panic)))

@@ -68,7 +68,7 @@ fn stream(
     limit: usize,
 ) -> Result<Fields, ApiError> {
     let boundary = boundary(head)?;
-    check_length(head, limit)?;
+    check_length(&head.headers, limit)?;
     let Some(field) = info.fields.iter().find(|f| f.kind == FieldKind::Upload) else {
         return Ok(Fields::new());
     };

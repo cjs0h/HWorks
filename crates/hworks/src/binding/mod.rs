@@ -1,5 +1,6 @@
 mod bind;
 mod budget;
+mod costly;
 mod de;
 mod flatten;
 mod form;
@@ -20,6 +21,8 @@ use crate::validation::Validate;
 
 pub use bind::{Binder, Slot, outside_binding};
 pub(crate) use bind::{Incoming, bind};
+#[cfg(feature = "remote")]
+pub(crate) use bind::{Unfit, within};
 pub use de::{BindError, Node, Renamed};
 pub use hworks_macros::FlattenType;
 
@@ -27,6 +30,8 @@ pub use budget::{Budget, current};
 pub use shim::{
     FromAdjacent, FromBuffer, counted, counted_adjacent, is_counted, sized, tagged, untagged,
 };
+
+pub(crate) use json::too_deep;
 
 pub use flatten::{Flat, FlatProbe, Flatten, Shape, ViaFlatten, ViaOpaque, flat};
 pub(crate) use resolve::{Target, resolve, route_params};

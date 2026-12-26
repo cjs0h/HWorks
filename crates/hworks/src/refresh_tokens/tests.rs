@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use futures_util::future::BoxFuture;
 
-use super::store::PER_USER;
+use super::store::{Begun, PER_USER};
 use super::*;
 use crate::StartOptions;
 use crate::testing::TestApp;
@@ -69,7 +69,7 @@ impl TokenStore for IgnoresCase {
         &'a self,
         hash: TokenHash,
         user_id: &'a str,
-    ) -> BoxFuture<'a, Result<Option<String>, ApiError>> {
+    ) -> BoxFuture<'a, Result<Option<Begun>, ApiError>> {
         Box::pin(async move { self.0.begin(hash, &user_id.to_lowercase()).await })
     }
 
@@ -85,7 +85,7 @@ impl TokenStore for IgnoresCase {
         &'a self,
         old: TokenHash,
         new: Hashes,
-        lifetime: Duration,
+        lifetime: Lifetime,
     ) -> BoxFuture<'a, Result<bool, ApiError>> {
         self.0.replace(old, new, lifetime)
     }
@@ -113,7 +113,7 @@ async fn a_renewal_names_the_user_as_stored() {
         jwt: Jwt::hs256(SECRET),
         store: Arc::new(IgnoresCase(MemoryStore::default())),
         access: Duration::from_secs(60),
-        refresh: Duration::from_secs(60),
+        refresh: lasting(secs(60)),
     };
     let pair = tokens.issue(&Principal::new("ann")).await.unwrap();
     let request = TokenRequest {
@@ -167,6 +167,14 @@ fn secs(seconds: u64) -> Duration {
     Duration::from_secs(seconds)
 }
 
+// Of tokens whose sign-in may be renewed for good.
+fn lasting(token: Duration) -> Lifetime {
+    Lifetime {
+        token,
+        sign_in: None,
+    }
+}
+
 // A store whose records can be made older, as if the time had passed.
 trait Aging: TokenStore {
     async fn age(&self, time: Duration);
@@ -203,7 +211,7 @@ async fn begin(store: &dyn TokenStore, user: &str, n: usize) -> bool {
 
 async fn replace(store: &dyn TokenStore, old: usize, new: usize) -> bool {
     store
-        .replace(numbered(old), of_family(new, old), HOUR)
+        .replace(numbered(old), of_family(new, old), lasting(HOUR))
         .await
         .unwrap()
 }
@@ -332,7 +340,8 @@ async fn ends_a_sign_in_whose_used_token_comes_back(store: &impl Aging) {
     let renew = async |old: usize, new: usize, family: usize| {
         assert!(begin(store, "ivy", old).await);
         let new = of_family(new, family);
-        assert!(store.replace(numbered(old), new, HOUR).await.unwrap());
+        let replaced = store.replace(numbered(old), new, lasting(HOUR)).await;
+        assert!(replaced.unwrap());
     };
     save(store, "ivy", 7900, HOUR).await;
 
@@ -372,6 +381,52 @@ async fn ends_a_sign_in_whose_used_token_comes_back(store: &impl Aging) {
     assert!(begin(store, "ivy", 7900).await, "another sign-in");
 }
 
+// Renewed every half an hour, with tokens that last an hour, for two hours in all.
+async fn ends_a_sign_in_on_time(store: &impl Aging) {
+    let half = HOUR / 2;
+    let two_hours = Lifetime {
+        token: HOUR,
+        sign_in: Some(2 * HOUR),
+    };
+    let renew = async |old: usize, lifetime: Lifetime| {
+        let begun = store.begin(numbered(old), "jan").await.unwrap().unwrap();
+        let new = of_family(old + 1, old / 100 * 100);
+        let replaced = store.replace(numbered(old), new, lifetime).await;
+        assert!(replaced.unwrap());
+        begun.age.unwrap()
+    };
+    save(store, "jan", 8000, HOUR).await;
+    for renewed in 0..3 {
+        store.age(half).await;
+        let age = renew(8000 + renewed, two_hours).await;
+        let expected = half * (renewed as u32 + 1);
+        assert!(age >= expected && age < expected + secs(60), "{age:?}");
+    }
+    // An hour and a half in: the token would last longer than the sign-in.
+    store.age(half - secs(60)).await;
+    assert!(find(store, "jan", 8003).await.is_some());
+    store.age(secs(60)).await;
+    assert!(!begin(store, "jan", 8003).await, "the sign-in is over");
+
+    // A setting that is shorter than the sign-in has lasted ends it at once.
+    save(store, "jan", 8100, HOUR).await;
+    store.age(half).await;
+    let shorter = Lifetime {
+        token: secs(60),
+        sign_in: Some(secs(60)),
+    };
+    renew(8100, shorter).await;
+    assert_eq!(find(store, "jan", 8101).await, None);
+
+    save(store, "jan", 8200, HOUR).await;
+    let longest = Lifetime {
+        token: Duration::MAX,
+        sign_in: Some(Duration::MAX),
+    };
+    renew(8200, longest).await;
+    assert!(begin(store, "jan", 8201).await, "the longest lifetimes");
+}
+
 async fn keeps_the_contract(store: &impl Aging) {
     save(store, "eve", 1, HOUR).await;
     assert!(!replace(store, 1, 2).await, "not begun");
@@ -388,6 +443,7 @@ async fn keeps_the_contract(store: &impl Aging) {
     keeps_records_for_their_lifetime(store).await;
     finds_live_records(store).await;
     ends_a_sign_in_whose_used_token_comes_back(store).await;
+    ends_a_sign_in_on_time(store).await;
 }
 
 #[tokio::test]
@@ -414,6 +470,43 @@ async fn the_tokens_of_one_sign_in_share_their_first_half_and_no_more() {
 }
 
 #[tokio::test]
+async fn a_sign_in_ends_however_often_its_tokens_are_renewed() {
+    // How long each token that a client gets is said to last, renewing it every fifty minutes.
+    async fn lifetimes(settings: RefreshTokens) -> Vec<u64> {
+        let app = TestApp::new(app(HOUR).refresh_tokens(settings)).await;
+        let tokens = app.services().get::<Tokens>().unwrap();
+        let memory = app.services().get::<Arc<MemoryStore>>().unwrap();
+        let ann = Principal::new("ann");
+        let mut pair = tokens.issue(&ann).await.unwrap();
+        let mut lifetimes = vec![pair.refresh_expires_in];
+        while lifetimes.len() < 10 {
+            memory.pass(secs(50 * 60));
+            let request = TokenRequest {
+                user_id: "ann".into(),
+                refresh_token: pair.refresh_token,
+            };
+            let Ok(renewal) = tokens.redeem(&request).await else {
+                break;
+            };
+            pair = renewal.issue(&ann).await.unwrap();
+            lifetimes.push(pair.refresh_expires_in);
+        }
+        lifetimes
+    }
+
+    let settings = RefreshTokens::new()
+        .access_valid_for(secs(60))
+        .refresh_valid_for(HOUR);
+    assert_eq!(lifetimes(settings).await, [3600; 10]);
+
+    // After 150 minutes, half an hour is left of the three hours.
+    let limited = lifetimes(settings.sign_in_valid_for(3 * HOUR)).await;
+    assert_eq!(limited[..3], [3600; 3]);
+    assert_eq!(limited.len(), 4, "{limited:?}");
+    assert!((1790..=1800).contains(&limited[3]), "{limited:?}");
+}
+
+#[tokio::test]
 async fn the_memory_store_keeps_the_contract() {
     keeps_the_contract(&MemoryStore::default()).await;
 }
@@ -425,7 +518,7 @@ async fn a_user_id_over_255_bytes_is_refused_before_anything_is_written() {
         jwt: Jwt::hs256(SECRET),
         store: memory.clone(),
         access: Duration::from_secs(60),
-        refresh: Duration::from_secs(60),
+        refresh: lasting(secs(60)),
     };
     // 256 bytes each, the second of 128 characters.
     for id in ["a".repeat(256), "\u{e9}".repeat(128)] {
@@ -463,6 +556,7 @@ mod in_a_database {
                 .col_expr(Column::ExpiresAt, back(Column::ExpiresAt))
                 .col_expr(Column::RedeemingSince, back(Column::RedeemingSince))
                 .col_expr(Column::ReplacedAt, back(Column::ReplacedAt))
+                .col_expr(Column::SignedInAt, back(Column::SignedInAt))
                 .exec(&self.0)
                 .await
                 .unwrap();
@@ -546,6 +640,37 @@ mod in_a_database {
         assert!(tokens.redeem(&holding(&new)).await.is_err(), "ended");
     }
     super::databases::on_every_database!(the_table_and_tokens_of_0_1_0_go_on_working);
+
+    async fn a_sign_in_whose_time_is_not_known_is_counted_from_its_next_renewal(url: String) {
+        let (_app, store) = table(url).await;
+        let lifetime = Lifetime {
+            token: HOUR,
+            sign_in: Some(HOUR + secs(60)),
+        };
+        save(&store, "ann", 1, 2 * HOUR).await;
+        // As 0.1.1 wrote it.
+        Entity::update_many()
+            .col_expr(Column::SignedInAt, Expr::value(None::<i64>))
+            .exec(&store.0)
+            .await
+            .unwrap();
+        store.age(HOUR + secs(90)).await;
+
+        let begun = store.begin(numbered(1), "ann").await.unwrap().unwrap();
+        assert_eq!(begun.age, None);
+        let replaced = store.replace(numbered(1), of_family(2, 1), lifetime).await;
+        assert!(replaced.unwrap());
+        store.age(HOUR - secs(60)).await;
+        let begun = store.begin(numbered(2), "ann").await.unwrap().unwrap();
+        assert!(begun.age.unwrap() >= HOUR - secs(60), "{:?}", begun.age);
+        let replaced = store.replace(numbered(2), of_family(3, 1), lifetime).await;
+        assert!(replaced.unwrap());
+        store.age(secs(120)).await;
+        assert_eq!(find(&store, "ann", 3).await, None, "the sign-in is over");
+    }
+    super::databases::on_every_database!(
+        a_sign_in_whose_time_is_not_known_is_counted_from_its_next_renewal
+    );
 
     async fn the_cap_leaves_a_record_renewed_after_it_was_chosen(url: String) {
         let (_app, store) = table(url).await;

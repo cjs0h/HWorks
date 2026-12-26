@@ -294,7 +294,7 @@ impl Endpoint for Login {
 
 ### An idempotent endpoint with a rate limit
 
-Only a `customer` may call this. It needs an `Idempotency-Key` header, a repeat with the same key gets the first answer back without running `handle` again, and one address gets 10 calls a minute.
+Only a `customer` may call this. It needs an `Idempotency-Key` header, a repeat with the same key gets the first answer back without running `handle` again, and one address gets 10 calls a minute. A repeat with another body, or from a caller whose roles, permissions or claims have changed since, is refused with a 422.
 
 ```rust
 use std::time::Duration;
@@ -498,8 +498,11 @@ The `Cache` service also keeps values of your own, with `get`, `set`, `get_or_se
 
 - An endpoint needs a signed-in caller unless it says `allow_anonymous()`.
 - A request body is at most 2 MiB (`c.max_body` changes it per endpoint). Reading it into your types has a memory budget (16.8 MB at that size) and a work limit; past either the answer is 413.
+- Some values are small to send and costly to use, so they have limits of their own: a `BigDecimal` is out of range when it takes more than 16,384 digits to write out, and a `Url` is refused when its host is longer than any host can be. These limits, and the memory budget, reach inside a type of your own when it is a `#[dto]`. They do not reach inside one with serde's own `#[derive(Deserialize)]` that is untagged, tagged or has a flattened field: only the copy that serde makes of it first is counted there.
+- Request bodies that are still arriving may take 640 MiB of memory together, one client address a tenth of it, and remote calls half; past that the answer is 503. `App::max_body_memory` changes it. Neither is ever less than one body of the largest `c.max_body`, and uploads that are streamed do not count.
 - Slow clients are cut off: 30 seconds for the request head, and 408 for a body that stays silent for 30 seconds.
 - `serve` holds at most 10,000 connections, and one client address at most a tenth of them.
+- What is kept in memory without a database is shared out, so that one caller cannot fill it for the others. The requests of one caller queue at most half of the jobs that fit. For idempotent endpoints a caller may hold a quarter of the room the others leave, and callers who are not signed in, who are told apart by address, have half of all of it between them.
 - A rule written in `#[validate]` runs, or the build fails.
 - A panic or an unexpected error answers 500, and the client is not told the cause.
 - HWorks itself writes no request body, header value or binding-error text to its logs. The cause of a 500 is logged for you and never sent to the client, so a cause that quotes a request value (a database error can) shows it in the log. Logs go to stderr at `info`; `RUST_LOG` sets the level.
@@ -507,13 +510,14 @@ The `Cache` service also keeps values of your own, with `get`, `set`, `get_or_se
 - `Users` stores passwords as argon2id hashes. `Users::verify` gives one answer for an unknown address, a wrong password and a disabled account, and checks a password in each case.
 - A change of password, role or address through `Users`, and disabling or deleting an account, ends the account's refresh tokens.
 - A refresh token works once. When a used one comes back, the sign-in it belongs to ends, and the account's others stay. For ten seconds after its renewal the token used last is only refused, because a client may send a refresh twice.
+- A sign-in goes on for as long as its client renews the tokens, unless `RefreshTokens::sign_in_valid_for` sets when it ends, as `make auth` does: 90 days.
 - With `App::users`, which `make auth` sets up, the caller's account is read for every request with a token or sign-in cookie. Disabling or deleting an account, or changing its role, counts from the next request on.
 - CORS is off until `App::cors` is called. It has to name an origin or call `allow_any_origin()`, and credentials cannot be allowed for any origin.
 - A stored response is given only to the caller it was made for, unless the endpoint says `shared()`. Callers who are not signed in share one. Sign-in, the access check, rate limits, validation and pre-processors run on a hit too.
 - The key shared between two applications is compared in constant time.
 - The framework's crates declare `#![forbid(unsafe_code)]`.
 
-What is open without a signed-in caller: endpoints with `allow_anonymous()`, `/openapi.json` and `/docs` once you call `App::openapi`, `/openapi/{release}.json` for each `App::openapi_release`, and routes you add with `App::route`. The routes for remote calls (`/_hworks/remote/...`, feature `remote`) have no sign-in either: they ask for the key the two applications share. Behind a reverse proxy every caller has the proxy's address. `App::trust_forwarded_for()` makes rate limits read `X-Forwarded-For` and turns off the per-address connection limit; call it only when every request comes through the proxy.
+What is open without a signed-in caller: endpoints with `allow_anonymous()`, `/openapi.json` and `/docs` once you call `App::openapi`, `/openapi/{release}.json` for each `App::openapi_release`, and routes you add with `App::route`. The routes for remote calls (`/_hworks/remote/...`, feature `remote`) have no sign-in either: they ask for the key the two applications share. Behind a reverse proxy every caller has the proxy's address. `App::trust_forwarded_for()` makes rate limits and the memory limit of request bodies read `X-Forwarded-For`, and turns off the per-address connection limit; call it only when every request comes through the proxy.
 
 ## Examples
 
@@ -536,7 +540,8 @@ Tests that need a database server or Node are marked `ignore` and do not run by 
 ## Before you deploy
 
 - `serve` speaks HTTP/1.1 without TLS. Put a reverse proxy in front for TLS and HTTP/2.
-- Rate limits and the cache are kept in memory, in each instance; `App::cache_storage` takes a shared store for the cache. Without a database, jobs, refresh tokens and idempotency records are in memory too, and lost on restart.
+- Rate limits and the cache are kept in memory, in each instance; `App::cache_storage` takes a shared store for the cache. Without a database, jobs, refresh tokens and idempotency records are in memory too, and lost on restart. When large answers of idempotent endpoints fill that memory, a retry is told that the request was completed, without its answer.
+- Limits for each client address, and the shares of callers who are not signed in, need the address of the client: behind a reverse proxy call `App::trust_forwarded_for()`, or all clients count as one.
 - A new password or a sign-out does not end the access tokens and sign-in cookies already issued. Keep their lifetimes short.
 - Cookie sign-in relies on `SameSite=Lax`; there is no CSRF token. A front end on another site needs bearer tokens.
 - HWorks sends no mail: e-mail verification and password reset are yours to build.

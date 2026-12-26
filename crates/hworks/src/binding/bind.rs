@@ -15,6 +15,7 @@ use super::json::{self, Refused};
 use super::{FieldInfo, FieldSource, Request, RequestInfo, Text, form, stacked};
 use crate::auth::{Principal, RequestHead};
 use crate::errors::{ApiError, cut_key, cut_path};
+use crate::validation::MAX_INTERNATIONAL_BYTES;
 
 // Room on the stack for each level of a body, for the recursion of a type that binding does not
 // count, such as serde's own over what it has buffered for a type without `#[dto]`.
@@ -235,6 +236,45 @@ pub(crate) async fn bind<R: Request>(
     })
 }
 
+// Why `within` read nothing.
+#[cfg(feature = "remote")]
+pub(crate) enum Unfit {
+    // It would take too much memory or time.
+    TooMuch,
+    Invalid(serde_json::Error),
+}
+
+// Reads JSON that no endpoint reads, as `what`, within what a request with a body of up to
+// `body_limit` bytes may take.
+#[cfg(feature = "remote")]
+pub(crate) fn within<T: DeserializeOwned>(
+    text: &[u8],
+    what: &str,
+    body_limit: usize,
+) -> Result<T, Unfit> {
+    let (depth, spaces) = json::depth(text);
+    let budget = Rc::new(Budget::new(body_limit, text.len() - spaces));
+    let room = depth.min(MOST_LEVELS) * STACK_PER_LEVEL;
+    let deep = MOST_LEVELS * STACK_PER_LEVEL;
+    let value = budget::during(budget.clone(), || {
+        stacker::maybe_grow(room, deep, || {
+            let mut json = serde_json::Deserializer::from_slice(text);
+            let counted = Counted::new(&mut json, &budget);
+            let value = budget.read(size_of::<T>(), || T::deserialize(counted))?;
+            json.end()?;
+            Ok(value)
+        })
+    });
+    let Some(limit) = budget.refused() else {
+        return value.map_err(Unfit::Invalid);
+    };
+    report(what, body_limit, &budget, limit);
+    Err(match limit {
+        Limit::Depth => Unfit::Invalid(de::Error::custom(json::TOO_DEEP)),
+        _ => Unfit::TooMuch,
+    })
+}
+
 const NOT_JSON: &str = "the request body is not valid JSON";
 
 // Says which limit a request came to, for whoever runs the application.
@@ -253,6 +293,11 @@ fn report(endpoint: &str, body_limit: usize, budget: &Budget, limit: Limit) {
              not white space, and never fewer than {LEAST_WORK}. An untagged enum reads a value \
              again for each variant that it tries",
             budget.limit(),
+        ),
+        Limit::Hosts => tracing::debug!(
+            target: "hworks",
+            "`{endpoint}`: a request had more than {MAX_INTERNATIONAL_BYTES} bytes of \
+             international host names in its URLs, which cost far more to read than other text",
         ),
         Limit::Untagged => tracing::debug!(
             target: "hworks",

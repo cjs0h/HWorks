@@ -1,14 +1,15 @@
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
-use sea_orm::sea_query::{Expr, ExprTrait, Query};
+use sea_orm::sea_query::{Expr, ExprTrait, Func, Query};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, PaginatorTrait, QueryFilter,
     QueryOrder, QuerySelect, RuntimeErr, Select,
 };
 
 use super::store::{
-    BATCH, GRACE, Hashes, IN_FLIGHT, PER_USER, TokenHash, TokenStore, full, millis,
+    BATCH, Begun, GRACE, Hashes, IN_FLIGHT, Lifetime, PER_USER, TokenHash, TokenStore, duration,
+    full, millis,
 };
 use crate::database::Db;
 use crate::database::clock::now_millis;
@@ -42,6 +43,8 @@ pub(super) mod entity {
         #[sea_orm(column_type = "VarBinary(StringLen::N(32))")]
         pub previous: Option<Vec<u8>>,
         pub replaced_at: Option<i64>,
+        // Empty in what 0.1.1 wrote, until the token is replaced.
+        pub signed_in_at: Option<i64>,
     }
 
     impl ActiveModelBehavior for ActiveModel {}
@@ -99,17 +102,22 @@ impl DatabaseStore {
             .await?)
     }
 
-    // The user id of the first record found.
-    async fn user_of(&self, records: Select<Entity>) -> Result<Option<String>, ApiError> {
-        let stored: Option<Vec<u8>> = records
+    // Whose the first record found is.
+    async fn user_of(&self, records: Select<Entity>) -> Result<Option<Begun>, ApiError> {
+        let stored: Option<(Vec<u8>, Option<i64>)> = records
             .select_only()
             .column(Column::UserId)
+            .expr(self.now().sub(Expr::col(Column::SignedInAt)))
             .into_tuple()
             .one(&self.0)
             .await?;
-        stored
-            .map(|id| String::from_utf8(id).map_err(ApiError::internal))
-            .transpose()
+        let Some((user_id, age)) = stored else {
+            return Ok(None);
+        };
+        Ok(Some(Begun {
+            user_id: String::from_utf8(user_id).map_err(ApiError::internal)?,
+            age: age.map(duration),
+        }))
     }
 
     // What the cap drops among the user's records other than `saved`, in the order
@@ -216,12 +224,14 @@ impl TokenStore for DatabaseStore {
                     Column::Hash,
                     Column::Family,
                     Column::UserId,
+                    Column::SignedInAt,
                     Column::ExpiresAt,
                 ])
                 .values_panic([
                     Expr::value(new.token.to_vec()),
                     Expr::value(new.family.to_vec()),
                     Expr::value(user_id.as_bytes().to_vec()),
+                    self.now(),
                     self.now().add(millis(lifetime)),
                 ])
                 .to_owned();
@@ -235,7 +245,7 @@ impl TokenStore for DatabaseStore {
         &'a self,
         hash: TokenHash,
         user_id: &'a str,
-    ) -> BoxFuture<'a, Result<Option<String>, ApiError>> {
+    ) -> BoxFuture<'a, Result<Option<Begun>, ApiError>> {
         Box::pin(async move {
             let marked = retried(|| {
                 Entity::update_many()
@@ -266,7 +276,7 @@ impl TokenStore for DatabaseStore {
                 .filter(Column::Hash.eq(hash.as_slice()))
                 .filter(Column::UserId.eq(user_id.as_bytes()))
                 .filter(Expr::col(Column::ExpiresAt).gt(self.now()));
-            self.user_of(live).await
+            Ok(self.user_of(live).await?.map(|found| found.user_id))
         })
     }
 
@@ -274,16 +284,32 @@ impl TokenStore for DatabaseStore {
         &'a self,
         old: TokenHash,
         new: Hashes,
-        lifetime: Duration,
+        lifetime: Lifetime,
     ) -> BoxFuture<'a, Result<bool, ApiError>> {
         Box::pin(async move {
+            // MySQL gives an expression what the ones before it have set, which is the same here.
+            let signed_in_at = || {
+                let known = Expr::col(Column::SignedInAt);
+                Expr::expr(Func::coalesce([known, self.now()]))
+            };
+            let token_ends = || self.now().add(millis(lifetime.token));
+            let expires_at = match lifetime.sign_in {
+                None => token_ends(),
+                Some(sign_in) => {
+                    let sign_in_ends = || signed_in_at().add(millis(sign_in));
+                    Expr::case(sign_in_ends().lt(token_ends()), sign_in_ends())
+                        .finally(token_ends())
+                        .into()
+                }
+            };
             let replaced = retried(|| {
                 Entity::update_many()
                     .col_expr(Column::Hash, Expr::value(new.token.to_vec()))
                     .col_expr(Column::Family, Expr::value(new.family.to_vec()))
                     .col_expr(Column::Previous, Expr::value(old.to_vec()))
                     .col_expr(Column::ReplacedAt, self.now())
-                    .col_expr(Column::ExpiresAt, self.now().add(millis(lifetime)))
+                    .col_expr(Column::SignedInAt, signed_in_at())
+                    .col_expr(Column::ExpiresAt, expires_at.clone())
                     .col_expr(Column::RedeemingSince, Expr::value(None::<i64>))
                     .filter(Column::Hash.eq(old.as_slice()))
                     .filter(Column::RedeemingSince.is_not_null())

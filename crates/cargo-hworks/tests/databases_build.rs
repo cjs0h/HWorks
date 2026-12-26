@@ -284,7 +284,8 @@ fn edges(server: &Server) {
         ("i", json!("-99999999999.9999")),
         ("i", json!("0.0001")),
         ("r", nested(31)),
-        ("r", json!({ "k".repeat(65_535): u64::MAX })),
+        // 65,535 bytes written out, and one more below.
+        ("r", json!({ "k".repeat(65_510): u64::MAX })),
         ("r", json!(["é 中 🙂", i64::MIN, 1.5, -0.5])),
     ];
     for (field, value) in accepted {
@@ -324,7 +325,7 @@ fn edges(server: &Server) {
         ("r", nested(200)),
         ("r", json!(["\u{0}"])),
         ("r", json!({ "\u{0}": 1 })),
-        ("r", json!({ "k".repeat(65_536): 1 })),
+        ("r", json!({ "k".repeat(65_511): u64::MAX })),
         // 2 to the 64th, the first integer that comes back rounded.
         ("r", json!([18_446_744_073_709_551_616.0])),
         ("s", json!(-1.797_693_134_862_315_7e308)),
@@ -515,6 +516,18 @@ fn ledger_takes_what_its_entity_says(server: &Server) {
     }
 }
 
+// What `--anonymous` lets one address write in a minute is less than these tests do.
+fn many_calls(project: &Path) {
+    for group in ["authors", "ledgers", "things"] {
+        for file in ["create", "update", "delete"] {
+            let path = project.join(format!("src/features/{group}/{file}.rs"));
+            let source = fs::read_to_string(&path).unwrap();
+            assert_eq!(source.matches(".throttle(30, ").count(), 1, "{path:?}");
+            fs::write(&path, source.replace(".throttle(30, ", ".throttle(9_000, ")).unwrap();
+        }
+    }
+}
+
 // Two projects, as MySQL has columns of its own: one for SQLite and PostgreSQL, one for MySQL
 // and MariaDB.
 #[tokio::test]
@@ -537,6 +550,7 @@ async fn every_type_of_field_migrates_up_down_up_and_keeps_what_it_is_given_on_e
         for step in ["make resource Ledger --anonymous", AUTHOR, THING] {
             hworks(&project, step, None);
         }
+        many_calls(&project);
         gain(&project, kind);
         fs::write(
             project.join("src/there_and_back.rs"),

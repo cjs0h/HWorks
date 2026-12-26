@@ -1,0 +1,30 @@
+// What every database keeps: no NUL (PostgreSQL), no more than 31 levels (MariaDB) and no number
+// beyond 64 bits, which would come back rounded. And no more than 65535 bytes: a list reads many
+// rows at once, and a key of MySQL is no longer.
+fn storable_json(value: &Json) -> Result<(), ValidationError> {
+    fn fits(value: &Json, levels: u8) -> bool {
+        match value {
+            Json::String(text) => !text.contains('\0'),
+            Json::Number(number) => {
+                number.is_i64()
+                    || number.is_u64()
+                    || number
+                        .as_f64()
+                        .is_some_and(|number| number > -(2_f64.powi(63)) && number < 2_f64.powi(64))
+            }
+            Json::Array(items) => levels > 0 && items.iter().all(|item| fits(item, levels - 1)),
+            Json::Object(members) => {
+                levels > 0
+                    && members
+                        .iter()
+                        .all(|(key, item)| !key.contains('\0') && fits(item, levels - 1))
+            }
+            Json::Null | Json::Bool(_) => true,
+        }
+    }
+    if fits(value, 31) && value.to_string().len() <= 65_535 {
+        Ok(())
+    } else {
+        Err(ValidationError::new("json"))
+    }
+}

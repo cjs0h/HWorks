@@ -560,6 +560,31 @@ impl Endpoint for ByTenant {
     }
 }
 
+#[request]
+pub struct ByTokenRequest {
+    #[claim("jti")]
+    pub jti: String,
+}
+
+#[endpoint]
+pub struct ByToken {
+    probe: Probe,
+}
+
+impl Endpoint for ByToken {
+    type Request = ByTokenRequest;
+    type Response = String;
+
+    fn configure(c: &mut Config<Self>) {
+        c.post("/by-token").idempotent();
+    }
+
+    async fn handle(&self, req: ByTokenRequest) -> Result<String> {
+        self.probe.run();
+        Ok(req.jti)
+    }
+}
+
 #[endpoint]
 pub struct Plain {
     probe: Probe,
@@ -598,6 +623,7 @@ fn app(probe: &Probe) -> App {
         .endpoint::<Keyed>()
         .endpoint::<Statement>()
         .endpoint::<ByTenant>()
+        .endpoint::<ByToken>()
         .endpoint::<Streamed>()
 }
 
@@ -1055,6 +1081,38 @@ async fn multipart_bodies_are_compared_part_by_part() {
     assert_eq!(probe.runs(), 1);
 }
 
+// `UploadedFile::content_type` hands it to `handle`.
+#[tokio::test]
+async fn the_content_type_of_each_part_is_compared() {
+    let (probe, app) = start().await;
+    let post = async |boundary: &str, kinds: [Option<&str>; 2]| {
+        let [first, second] = kinds.map(|kind| {
+            let kind = kind.map(|kind| format!("\r\nContent-Type: {kind}"));
+            format!(r#"name="file"; filename="a"{}"#, kind.unwrap_or_default())
+        });
+        app.request(Method::POST, "/open")
+            .header("idempotency-key", "k")
+            .header("content-type", format!("{BOUNDARY_TEXT}{boundary}"))
+            .body(form(boundary, &[(&first, "[]"), (&second, "[]")]))
+            .send()
+            .await
+    };
+    let (text, json) = (Some("text/plain"), Some("application/json"));
+    assert_eq!(post("first", [text, None]).await.status(), 200);
+    assert!(replayed(&post("second", [text, None]).await));
+    for changed in [
+        [json, None],
+        [None, None],
+        [Some(""), None],
+        [text, text],
+        [text, Some("")],
+        [None, text],
+    ] {
+        assert_eq!(post("first", changed).await.status(), 422, "{changed:?}");
+    }
+    assert_eq!(probe.runs(), 1);
+}
+
 // The first delimiter is split, and the rest is not there at once: a parser that was handed
 // the body as it arrived would call it incomplete, and only the bytes would be compared.
 #[tokio::test]
@@ -1320,15 +1378,67 @@ async fn the_values_of_header_fields_are_part_of_the_comparison() {
 }
 
 #[tokio::test]
-async fn claims_are_not_compared() {
+async fn an_answer_for_one_tenant_is_not_given_to_another() {
     let (probe, app) = start().await;
-    for (tenant, replay) in [("one", false), ("two", true)] {
+    let in_tenant = async |tenant: &str| {
         let ann = app.as_user(Principal::new("ann").claim("tenant", tenant));
-        let res = send(&ann, "/by-tenant", "k", json!({})).await;
-        assert_eq!(res.json(), "one");
-        assert_eq!(replayed(&res), replay);
-    }
+        send(&ann, "/by-tenant", "k", json!({})).await
+    };
+    assert_eq!(in_tenant("one").await.json(), "one");
+    let other = in_tenant("two").await;
+    assert_eq!(other.status(), 422);
+    assert!(!replayed(&other));
+    let again = in_tenant("one").await;
+    assert_eq!(again.json(), "one");
+    assert!(replayed(&again));
     assert_eq!(probe.runs(), 1);
+}
+
+// `handle` may ask for any of it, whatever the request type takes.
+#[tokio::test]
+async fn what_a_caller_may_do_and_is_known_by_is_compared() {
+    let (probe, app) = start().await;
+    let ann = || Principal::new("ann").claim("tenant", "one");
+    let ann = || ann().role("clerk").role("buyer").permission("read");
+    let post = async |caller: Principal, path: &str| {
+        send(&app.as_user(caller), path, "k", json!({})).await
+    };
+    // One endpoint for signed-in callers, and one for anyone.
+    for path in ["/orders/1", "/open"] {
+        assert_eq!(post(ann(), path).await.status(), 200, "{path}");
+        for (what, caller) in [
+            ("a role more", ann().role("admin")),
+            ("a permission more", ann().permission("write")),
+            ("another tenant", ann().claim("tenant", "two")),
+            ("a claim more", ann().claim("region", "north")),
+            ("nothing", Principal::new("ann")),
+        ] {
+            // Refused, and not run: a caller whose role changed may be sending a retry.
+            assert_eq!(post(caller, path).await.status(), 422, "{path}: {what}");
+        }
+        let same = Principal::new("ann").permission("read").role("buyer");
+        let same = same.role("clerk").claim("tenant", "one");
+        assert!(replayed(&post(same, path).await), "{path}: another order");
+    }
+    assert_eq!(probe.runs(), 2);
+}
+
+#[tokio::test]
+async fn a_retry_with_a_new_token_of_the_same_caller_is_replayed() {
+    let (probe, app) = start().await;
+    let post = async |path: &str, token: u32| {
+        let ann = Principal::new("ann").claim("tenant", "one");
+        let ann = ann.claim("jti", token.to_string()).claim("nbf", token);
+        send(&app.as_user(ann), path, "k", json!({})).await
+    };
+    assert_eq!(post("/by-tenant", 1).await.json(), "one");
+    assert!(replayed(&post("/by-tenant", 2).await));
+
+    // Unless the request takes what changed.
+    assert_eq!(post("/by-token", 1).await.json(), "1");
+    assert_eq!(post("/by-token", 2).await.status(), 422);
+    assert!(replayed(&post("/by-token", 1).await));
+    assert_eq!(probe.runs(), 2);
 }
 
 #[tokio::test]

@@ -14,9 +14,12 @@ use super::{Assembled, Model, Queued, StartStep, Wrapper, command, with_method_f
 use crate::auth::{DynAuthenticator, Jwt, SignInScheme};
 use crate::binding::FieldKind;
 use crate::cors::Cors;
+use crate::endpoint::EndpointMeta;
 use crate::errors::StartupError;
 use crate::log;
-use crate::pipeline::{self, BodyLimit, DEFAULT_BODY_LIMIT, EndpointState, Order, Runtime};
+use crate::pipeline::{
+    self, Arriving, BodyLimit, DEFAULT_BODY_LIMIT, EndpointState, Order, Runtime,
+};
 use crate::services::walk::short_name;
 use crate::services::{Registry, Services, Startup, Tasks};
 
@@ -282,7 +285,26 @@ impl Assembled {
         };
         let (pre_before, post_before) = ordered(Order::Before);
         let (pre_after, post_after) = ordered(Order::After);
+        // What streams its body holds little of it, however large that may be.
+        let read_whole = |meta: &EndpointMeta| {
+            let around = app.around.iter().any(|h| h.applies(meta));
+            let mut fields = meta.request.fields.iter();
+            !fields.any(|f| f.kind == FieldKind::Upload) && (meta.request.reads_body() || around)
+        };
+        let largest = handlers
+            .iter()
+            .filter(|(meta, _)| read_whole(meta))
+            .map(|(meta, _)| body_limit(meta))
+            .chain(remote_body_limit(&model))
+            .max();
+        let arriving = Arc::new(Arriving::new(
+            app.max_body_memory,
+            largest.unwrap_or_default(),
+        ));
+        startup.insert(arriving.clone());
         let runtime = Arc::new(Runtime {
+            limits: model.extensions().get().cloned().unwrap_or_default(),
+            arriving,
             services: startup.services(),
             authenticators,
             challenges,
@@ -305,22 +327,14 @@ impl Assembled {
                 .cloned()
                 .collect();
             let finishers = app.finishers.iter().filter(|h| h.applies(&meta));
-            let uploads = meta
-                .request
-                .fields
-                .iter()
-                .any(|f| f.kind == FieldKind::Upload);
             let filter = MethodFilter::try_from(meta.method.clone())
                 .map_err(|e| StartupError::new(e.to_string()))?;
             let path = meta.path.clone();
             let state = Arc::new(EndpointState {
                 before: before.cloned().collect(),
                 finishers: finishers.cloned().collect(),
-                body_limit: meta
-                    .extensions
-                    .get::<BodyLimit>()
-                    .map_or(DEFAULT_BODY_LIMIT, |limit| limit.0),
-                read_body: !uploads && (meta.request.reads_body() || !around.is_empty()),
+                body_limit: body_limit(&meta),
+                read_body: read_whole(&meta),
                 around,
                 handler,
                 runtime: runtime.clone(),
@@ -373,4 +387,17 @@ impl Assembled {
             stops: Mutex::new(app.stops),
         })
     }
+}
+
+// The largest call that a `RemoteServer` takes.
+fn remote_body_limit(_model: &Model) -> Option<usize> {
+    #[cfg(feature = "remote")]
+    return crate::remote::max_body(_model);
+    #[cfg(not(feature = "remote"))]
+    None
+}
+
+fn body_limit(meta: &EndpointMeta) -> usize {
+    let limit = meta.extensions.get::<BodyLimit>();
+    limit.map_or(DEFAULT_BODY_LIMIT, |limit| limit.0)
 }

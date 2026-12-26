@@ -3,12 +3,11 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use serde_json::Value;
 
 use super::seams::{send_json, stream_json};
 use super::{
     AnyCommand, Command, CommandHandler, CommandMiddleware, CommandNext, CommandOutcome,
-    CommandStream, Core, Event, EventHandler, Sender, StreamCommand, StreamHandler,
+    CommandStream, Core, Event, EventHandler, JsonText, Sender, StreamCommand, StreamHandler,
 };
 use crate::app::{App, Model};
 use crate::discovery::{self, Discovered};
@@ -33,8 +32,8 @@ pub(super) type RunStream<C> = fn(
 
 #[derive(Clone, Copy)]
 pub(super) enum ByName {
-    Send(fn(Arc<Core>, Value) -> Answer<Value>),
-    Stream(fn(Arc<Core>, Value) -> Answer<CommandStream<Value>>),
+    Send(fn(Arc<Core>, JsonText) -> Answer<JsonText>),
+    Stream(fn(Arc<Core>, JsonText) -> Answer<CommandStream<JsonText>>),
 }
 
 pub struct CommandDef {
@@ -72,7 +71,7 @@ pub(super) struct EventDef {
     pub(super) handler_type: &'static str,
     pub(super) dependencies: fn() -> Vec<Dependency>,
     pub(super) run: fn(Scope, AnyEvent) -> Answer<()>,
-    pub(super) decode: fn(Value) -> serde_json::Result<AnyEvent>,
+    pub(super) decode: fn(JsonText) -> serde_json::Result<AnyEvent>,
 }
 
 pub(super) struct Middleware {
@@ -148,8 +147,8 @@ fn run_event<H: EventHandler>(scope: Scope, event: AnyEvent) -> Answer<()> {
     })
 }
 
-fn decode<E: Event>(payload: Value) -> serde_json::Result<AnyEvent> {
-    let event: E = serde_json::from_value(payload)?;
+fn decode<E: Event>(payload: JsonText) -> serde_json::Result<AnyEvent> {
+    let event: E = payload.read()?;
     Ok(Arc::new(event))
 }
 

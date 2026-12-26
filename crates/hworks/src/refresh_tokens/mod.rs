@@ -24,12 +24,13 @@ use crate::response::{Reply, Respond, ResponseDoc};
 use crate::services::Startup;
 use crate::services::inject::{Dependency, Provide, Scope};
 use hworks_macros::request;
-use store::{Hashes, MemoryStore, TokenHash, TokenStore};
+use store::{Hashes, Lifetime, MemoryStore, TokenHash, TokenStore};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RefreshTokens {
     access: Option<Duration>,
     refresh: Option<Duration>,
+    sign_in: Option<Duration>,
 }
 
 impl RefreshTokens {
@@ -44,6 +45,13 @@ impl RefreshTokens {
 
     pub fn refresh_valid_for(mut self, lifetime: Duration) -> Self {
         self.refresh = Some(lifetime);
+        self
+    }
+
+    /// Ends a sign-in this long after it was made, however often its tokens are renewed. Without
+    /// it a client that goes on renewing them stays signed in for good.
+    pub fn sign_in_valid_for(mut self, lifetime: Duration) -> Self {
+        self.sign_in = Some(lifetime);
         self
     }
 }
@@ -76,7 +84,11 @@ pub(crate) fn install(app: App) -> App {
             .model()
             .extensions()
             .get::<RefreshTokens>()
-            .and_then(|settings| Some((settings.access?, settings.refresh?)))
+            .and_then(|settings| {
+                let token = settings.refresh?;
+                let sign_in = settings.sign_in;
+                Some((settings.access?, Lifetime { token, sign_in }))
+            })
             .ok_or("App::refresh_tokens needs both lifetimes")?;
         Ok(Tokens {
             jwt: startup.get::<Jwt>()?,
@@ -89,7 +101,7 @@ pub(crate) fn install(app: App) -> App {
         let Ok(tokens) = startup.get::<Tokens>() else {
             return;
         };
-        let every = tokens.refresh.min(SWEEP_EVERY);
+        let every = tokens.refresh.token.min(SWEEP_EVERY);
         while tokio::time::timeout(every, startup.tasks().stopping())
             .await
             .is_err()
@@ -141,6 +153,16 @@ fn check(model: &Model, problems: &mut Vec<String>) {
             ));
         }
     }
+    if settings
+        .sign_in
+        .is_some_and(|sign_in| Some(sign_in) < settings.refresh)
+    {
+        problems.push(
+            "App::refresh_tokens: a sign-in would end before its first refresh token does: call \
+             RefreshTokens::sign_in_valid_for(..) with no less than refresh_valid_for(..)"
+                .to_owned(),
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -148,7 +170,7 @@ pub struct Tokens {
     jwt: Jwt,
     store: Arc<dyn TokenStore>,
     access: Duration,
-    refresh: Duration,
+    refresh: Lifetime,
 }
 
 // What the database's column holds. MySQL outside strict mode would cut a longer id to this,
@@ -167,8 +189,9 @@ fn check_id(user_id: &str) -> Result<(), ApiError> {
 impl Tokens {
     pub async fn issue(&self, principal: &Principal) -> Result<TokenPair, ApiError> {
         check_id(principal.id())?;
-        let (pair, new) = self.pair(principal, "")?;
-        self.store.save(new, principal.id(), self.refresh).await?;
+        let lifetime = self.refresh.token;
+        let (pair, new) = self.pair(principal, "", lifetime)?;
+        self.store.save(new, principal.id(), lifetime).await?;
         Ok(pair)
     }
 
@@ -180,15 +203,27 @@ impl Tokens {
             return Err(refused());
         }
         let old = hash(&request.refresh_token);
-        let Some(user_id) = self.store.begin(old, &request.user_id).await? else {
+        let Some(begun) = self.store.begin(old, &request.user_id).await? else {
             self.end_if_used(request).await?;
             return Err(refused());
         };
+        let left = match self.refresh.sign_in {
+            None => self.refresh.token,
+            Some(sign_in) => {
+                let left = sign_in.saturating_sub(begun.age.unwrap_or_default());
+                left.min(self.refresh.token)
+            }
+        };
+        // The setting may be newer than the sign-in, or shorter than it was.
+        if left.is_zero() {
+            return Err(refused());
+        }
         Ok(Renewal {
             tokens: self.clone(),
             old,
             family: family(&request.refresh_token).to_owned(),
-            user_id,
+            user_id: begun.user_id,
+            left,
         })
     }
 
@@ -223,7 +258,12 @@ impl Tokens {
     }
 
     // `family` is that of the token this one replaces, and empty at a sign-in.
-    fn pair(&self, principal: &Principal, family: &str) -> Result<(TokenPair, Hashes), ApiError> {
+    fn pair(
+        &self,
+        principal: &Principal,
+        family: &str,
+        lifetime: Duration,
+    ) -> Result<(TokenPair, Hashes), ApiError> {
         let access_token = self.jwt.issue(principal, self.access)?;
         let mut random = [0u8; 32];
         rand::fill(&mut random).map_err(ApiError::internal)?;
@@ -235,7 +275,7 @@ impl Tokens {
             access_token,
             refresh_token,
             access_expires_in: self.access.as_secs(),
-            refresh_expires_in: self.refresh.as_secs(),
+            refresh_expires_in: lifetime.as_secs(),
         };
         Ok((pair, hashes))
     }
@@ -249,6 +289,8 @@ pub struct Renewal {
     old: TokenHash,
     family: String,
     user_id: String,
+    // How long the next token will be valid.
+    left: Duration,
 }
 
 impl Renewal {
@@ -262,7 +304,7 @@ impl Renewal {
                 "Renewal::issue was given a principal whose id is not renewal.user_id()",
             ));
         }
-        let (pair, new) = self.tokens.pair(principal, &self.family)?;
+        let (pair, new) = self.tokens.pair(principal, &self.family, self.left)?;
         let lifetime = self.tokens.refresh;
         if self.tokens.store.replace(self.old, new, lifetime).await? {
             Ok(pair)

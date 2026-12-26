@@ -9,7 +9,8 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, BodyDataStream, Bytes, HttpBody};
 use axum::extract::Request;
-use axum::http::{HeaderValue, StatusCode, header::CONNECTION, header::CONTENT_LENGTH};
+use axum::http::header::{CONNECTION, CONTENT_LENGTH};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::routing::Route;
 use futures_util::StreamExt;
 use futures_util::future::{Either, poll_fn};
@@ -18,7 +19,9 @@ use http_body_util::LengthLimitError;
 use tokio::time::{Instant, Sleep, sleep_until};
 use tower::{Service, layer::layer_fn};
 
-use crate::auth::RequestHead;
+use super::arriving::Part;
+#[cfg(feature = "remote")]
+use super::arriving::{Arriving, Holder};
 use crate::endpoint::{Config, Endpoint};
 use crate::errors::ApiError;
 use crate::response::Reply;
@@ -41,11 +44,14 @@ pub(crate) enum Payload {
     Read(Bytes),
 }
 
+// The rest of the body is not read, so the connection ends with this answer. A client that is not
+// told sends its next request over it, which is then lost.
 pub(crate) fn too_large(limit: usize) -> ApiError {
     ApiError::new(
         StatusCode::PAYLOAD_TOO_LARGE,
         format!("the request body is larger than {limit} bytes"),
     )
+    .with_header(CONNECTION, HeaderValue::from_static("close"))
 }
 
 // How long a client may send nothing while its body is being waited for.
@@ -194,25 +200,44 @@ fn watched(body: Body, flags: Arc<Flags>) -> Body {
     }))
 }
 
-fn declared_length(head: &RequestHead) -> Option<u64> {
-    head.headers
+fn declared_length(headers: &HeaderMap) -> Option<u64> {
+    headers
         .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok())
 }
 
 // Refuses a body that says it is too large before any of it is read.
-pub(crate) fn check_length(head: &RequestHead, limit: usize) -> Result<(), ApiError> {
-    if declared_length(head).is_some_and(|length| length > limit as u64) {
+pub(crate) fn check_length(headers: &HeaderMap, limit: usize) -> Result<(), ApiError> {
+    if declared_length(headers).is_some_and(|length| length > limit as u64) {
         return Err(too_large(limit));
     }
     Ok(())
 }
 
+// The body of a call from another application, whose key has been seen.
+#[cfg(feature = "remote")]
+pub(crate) async fn read_remote(
+    request: Request,
+    limit: usize,
+    arriving: &Arriving,
+) -> Result<Bytes, ApiError> {
+    let (parts, body) = request.into_parts();
+    if let Some(watch) = parts.extensions.get::<Watch>() {
+        watch.release();
+    }
+    read(body, &parts.headers, limit, arriving.body(Holder::Remote)).await
+}
+
 // The body as one buffer, however many pieces it arrives in.
-pub(crate) async fn read(body: Body, head: &RequestHead, limit: usize) -> Result<Bytes, ApiError> {
-    check_length(head, limit)?;
-    let announced = declared_length(head).or_else(|| body.size_hint().upper());
+pub(crate) async fn read(
+    body: Body,
+    headers: &HeaderMap,
+    limit: usize,
+    mut memory: Part<'_>,
+) -> Result<Bytes, ApiError> {
+    check_length(headers, limit)?;
+    let announced = declared_length(headers).or_else(|| body.size_hint().upper());
     let announced = announced.and_then(|length| usize::try_from(length).ok());
     let announced = announced.map(|length| length.min(limit));
     let mut frames = Timed::new(body);
@@ -236,6 +261,7 @@ pub(crate) async fn read(body: Body, head: &RequestHead, limit: usize) -> Result
         if length > limit {
             return Err(too_large(limit));
         }
+        memory.grow_to(length)?;
         if first.is_empty() && all.is_empty() {
             first = frame;
             continue;

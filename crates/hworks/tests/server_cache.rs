@@ -1846,6 +1846,24 @@ async fn a_value_that_can_be_neither_stored_nor_removed_is_an_error() {
     assert_eq!(loaded.await.unwrap(), 7);
 }
 
+// The key holds no body, because nothing of a GET is ever read from one.
+#[tokio::test]
+async fn a_body_sent_with_a_get_changes_no_answer() {
+    let (probe, app) = start().await;
+    let sent = async |path: &str, org: &str| {
+        let json = app.request(Method::GET, path);
+        let json = json.json(&serde_json::json!({ "org": org }));
+        let form = app.request(Method::GET, path).body(format!("org={org}"));
+        let form = form.header("content-type", "application/x-www-form-urlencoded");
+        [json.send().await.json(), form.send().await.json()]
+    };
+    assert_eq!(sent("/org", "one").await, ["run 1 "; 2]);
+    assert_eq!(sent("/org", "two").await, ["run 1 "; 2]);
+    // Nor when it runs for the request that has the body.
+    assert_eq!(sent("/org?org=url", "one").await, ["run 2 url"; 2]);
+    assert_eq!(probe.runs(), 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_body_that_stalls_holds_no_one_for_ever() {
     let (probe, app) = start().await;

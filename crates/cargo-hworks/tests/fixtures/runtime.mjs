@@ -329,12 +329,14 @@ const second = createServer((incoming, outgoing) => {
 });
 await new Promise((resolve) => second.listen(0, "127.0.0.1", resolve));
 reply = (outgoing) => {
-  outgoing.writeHead(302, { location: `http://127.0.0.1:${second.address().port}/` });
+  outgoing.writeHead(307, { location: `http://127.0.0.1:${second.address().port}/` });
   outgoing.end();
 };
 const refused = {
   name: "TypeError",
-  message: "a redirect was refused because the call sends a key",
+  message:
+    "a redirect was refused because the call sends a body or headers of its own: " +
+    "set baseUrl to the address that answers",
 };
 const keys = { partner: "secret-key", legacy: "secret-raw" };
 
@@ -342,6 +344,13 @@ await assert.rejects(createKeyedClient({ baseUrl, keys }).partner(), refused);
 await assert.rejects(createKeyedClient({ baseUrl, token: "t", keys }).either(), refused);
 await assert.rejects(createKeyedClient({ baseUrl }).either({ partnerKey: "secret-key" }), refused);
 await assert.rejects(createKeyedClient({ baseUrl, keys }).legacyOnly(), refused);
+for (const call of [
+  () => createClient({ baseUrl }).createUser({ name: "Ada", role: "admin" }),
+  () => createClient({ baseUrl }).getUser({ id: 7, tenant: "acme" }),
+  () => createClient({ baseUrl, token: "t" }).placeOrder({ item: "a" }, { idempotencyKey: "k" }),
+]) {
+  await assert.rejects(call(), refused);
+}
 assert.equal(elsewhere.length, 0);
 
 for (const call of [

@@ -1139,6 +1139,14 @@ async fn a_body_may_arrive_in_the_smallest_pieces() {
     assert_eq!(problem["detail"], "the request body could not be read");
 }
 
+// The rest of a body that is too large is not read, so the connection ends with the answer.
+#[track_caller]
+fn assert_limited(res: &TestResponse<Value>, status: u16, what: &str) {
+    assert_eq!(res.status(), status, "{what}");
+    let ends = (status == 413).then_some("close");
+    assert_eq!(res.header("connection"), ends, "{what}");
+}
+
 #[tokio::test]
 async fn the_body_limit_applies_to_json() {
     let app = app().await;
@@ -1156,7 +1164,7 @@ async fn the_body_limit_applies_to_json() {
             .json(&note(size))
             .send()
             .await;
-        assert_eq!(res.status(), status, "{path} {size}");
+        assert_limited(&res, status, &format!("{path} {size}"));
     }
 }
 
@@ -1171,9 +1179,9 @@ async fn the_body_limit_applies_to_forms() {
     ] {
         let text = "n".repeat(size);
         let res = post_pairs(&app, path, &[("text", &text)]).await;
-        assert_eq!(res.status(), status, "{path} {size}");
+        assert_limited(&res, status, &format!("{path} {size}"));
         let res = post_parts(&app, path, &[text_part("text", &text)]).await;
-        assert_eq!(res.status(), status, "{path} {size}");
+        assert_limited(&res, status, &format!("{path} {size}"));
     }
     for (path, size, status) in [
         ("/blobs", MB, 204),
@@ -1183,7 +1191,7 @@ async fn the_body_limit_applies_to_forms() {
     ] {
         let data = vec![1; size];
         let res = post_parts(&app, path, &[file_part("data", "d", &data)]).await;
-        assert_eq!(res.status(), status, "{path} {size}");
+        assert_limited(&res, status, &format!("{path} {size}"));
     }
 }
 
@@ -1198,7 +1206,7 @@ async fn the_body_limit_applies_while_a_stream_is_read() {
         ("/big-streams/a", 8 * MB, 413),
     ] {
         let res = post_parts(&app, path, &file(size)).await;
-        assert_eq!(res.status(), status, "{path} {size}");
+        assert_limited(&res, status, &format!("{path} {size}"));
     }
     let res = post_parts(&app, "/streams/a", &file(2 * MB)).await;
     assert_detail(&res, 413, "the request body is larger than 2097152 bytes");
@@ -1214,7 +1222,7 @@ async fn the_body_limit_applies_while_a_stream_is_read() {
         .body(closed(&file(1)))
         .send()
         .await;
-    assert_status(&res, 413);
+    assert_limited(&res, 413, "declared");
 
     // A stream that failed stays failed, so a cut-off upload never looks complete.
     let res = post_parts(&app, "/persist", &file(2 * MB)).await;

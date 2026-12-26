@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::CommandStream;
+use super::JsonText;
 use super::seams::{CommandSender, at_depth, catalog, depth};
 use super::stream::Sender;
 use crate::log::captured;
@@ -132,7 +133,7 @@ fn app() -> App {
         .map_error(|_: Gone| ApiError::new(StatusCode::GONE, "it is gone"))
 }
 
-async fn all(mut items: CommandStream<Value>) -> (Vec<Value>, Option<ApiError>) {
+async fn all(mut items: CommandStream<JsonText>) -> (Vec<JsonText>, Option<ApiError>) {
     let mut got = Vec::new();
     while let Some(item) = items.next().await {
         match item {
@@ -147,10 +148,16 @@ async fn all(mut items: CommandStream<Value>) -> (Vec<Value>, Option<ApiError>) 
 async fn a_command_runs_by_name_from_json() {
     let app = TestApp::new(app()).await;
     let bus = app.bus();
-    let result = bus.send_by_name("Double", json!({ "number": 4 })).await;
+    let result = bus
+        .send_by_name("Double", json!({ "number": 4 }).into())
+        .await;
     assert_eq!(result.unwrap(), json!(8));
 
-    let run = async |payload| bus.send_by_name("Double", payload).await.unwrap_err();
+    let run = async |payload: serde_json::Value| {
+        bus.send_by_name("Double", payload.into())
+            .await
+            .unwrap_err()
+    };
     let error = run(json!({ "number": 13 })).await;
     assert_eq!(error.status(), StatusCode::BAD_REQUEST);
     assert_eq!(error.errors().get("number").unwrap(), ["is unlucky"]);
@@ -167,7 +174,7 @@ async fn a_command_runs_by_name_from_json() {
     assert!(!format!("{error:?}").contains("hunter2"), "{error:?}");
 
     for name in ["Nothing", "seam.count"] {
-        let error = bus.send_by_name(name, json!({ "to": 1 })).await;
+        let error = bus.send_by_name(name, json!({ "to": 1 }).into()).await;
         assert_eq!(
             error.unwrap_err().status(),
             StatusCode::INTERNAL_SERVER_ERROR
@@ -179,12 +186,16 @@ async fn a_command_runs_by_name_from_json() {
 async fn a_streaming_command_runs_by_name_from_json() {
     let app = TestApp::new(app()).await;
     let bus = app.bus();
-    let items = bus.stream_by_name("seam.count", json!({ "to": 2 })).await;
+    let items = bus
+        .stream_by_name("seam.count", json!({ "to": 2 }).into())
+        .await;
     let (items, error) = all(items.unwrap()).await;
     assert_eq!(items, [json!(0), json!(1)]);
     assert!(error.is_none());
 
-    let items = bus.stream_by_name("seam.count", json!({ "to": 3 })).await;
+    let items = bus
+        .stream_by_name("seam.count", json!({ "to": 3 }).into())
+        .await;
     let (items, error) = all(items.unwrap()).await;
     assert_eq!(items.len(), 3);
     assert_eq!(error.unwrap().status(), StatusCode::GONE);
@@ -194,7 +205,10 @@ async fn a_streaming_command_runs_by_name_from_json() {
         ("Double", json!({})),
         ("No", json!(1)),
     ] {
-        assert!(bus.stream_by_name(name, payload).await.is_err(), "{name}");
+        assert!(
+            bus.stream_by_name(name, payload.into()).await.is_err(),
+            "{name}"
+        );
     }
 }
 
@@ -211,23 +225,23 @@ async fn an_event_is_delivered_by_name_from_json() {
     .unwrap();
 
     assert!(
-        bus.deliver("seam.arrived", json!({ "number": 101 }))
+        bus.deliver("seam.arrived", json!({ "number": 101 }).into())
             .await
             .is_ok()
     );
     assert!(arrived(101));
     assert!(
-        bus.deliver("seam.arrived", json!({ "number": 0 }))
+        bus.deliver("seam.arrived", json!({ "number": 0 }).into())
             .await
             .is_err()
     );
     assert!(
-        bus.deliver("seam.arrived", json!({ "number": "x" }))
+        bus.deliver("seam.arrived", json!({ "number": "x" }).into())
             .await
             .is_err()
     );
     assert!(
-        bus.deliver("Unknown", json!({})).await.is_ok(),
+        bus.deliver("Unknown", json!({}).into()).await.is_ok(),
         "nothing failed"
     );
     assert!(
@@ -247,6 +261,7 @@ async fn a_tap_receives_each_published_event() {
         Box::pin(async move {
             // `publish` waits for this.
             tokio::task::yield_now().await;
+            let payload = payload.value();
             if payload["number"] == 103 {
                 return Err(ApiError::conflict("the queue is full"));
             }
@@ -284,15 +299,15 @@ async fn a_tap_receives_each_published_event() {
 }
 
 // A stand-in for another service.
-struct Remote(Arc<Mutex<Vec<(&'static str, Value)>>>);
+struct Remote(Arc<Mutex<Vec<(&'static str, JsonText)>>>);
 
 impl CommandSender for Remote {
-    fn send(&self, name: &'static str, payload: Value) -> BoxFuture<'static, Result<Value>> {
+    fn send(&self, name: &'static str, payload: JsonText) -> BoxFuture<'static, Result<JsonText>> {
         self.0.lock().unwrap().push((name, payload.clone()));
         Box::pin(async move {
-            match payload["text"].as_str() {
+            match payload.value()["text"].as_str() {
                 Some("refuse") => Err(ApiError::invalid("text", "refused over there")),
-                _ => Ok(json!("from afar")),
+                _ => Ok(json!("from afar").into()),
             }
         })
     }
@@ -300,13 +315,13 @@ impl CommandSender for Remote {
     fn stream(
         &self,
         name: &'static str,
-        payload: Value,
-    ) -> BoxFuture<'static, Result<CommandStream<Value>>> {
+        payload: JsonText,
+    ) -> BoxFuture<'static, Result<CommandStream<JsonText>>> {
         self.0.lock().unwrap().push((name, payload));
         Box::pin(async {
             let items = [
-                Ok(json!("a")),
-                Ok(json!("b")),
+                Ok(json!("a").into()),
+                Ok(json!("b").into()),
                 Err(ApiError::conflict("over there")),
             ];
             Ok(CommandStream::new(futures_util::stream::iter(items)))
@@ -336,10 +351,13 @@ async fn a_sender_takes_over_a_command() {
     assert_eq!(bus.send(text("hi")).await.unwrap(), "from afar");
     let error = bus.send(text("refuse")).await.unwrap_err();
     assert_eq!(error.errors().get("text").unwrap(), ["refused over there"]);
-    let result = bus.send_by_name("Elsewhere", json!({ "text": "n" })).await;
+    let result = bus
+        .send_by_name("Elsewhere", json!({ "text": "n" }).into())
+        .await;
     assert_eq!(result.unwrap(), json!("from afar"));
+    let (name, payload) = calls.lock().unwrap()[0].clone();
     assert_eq!(
-        calls.lock().unwrap()[0],
+        (name, payload.value()),
         ("Elsewhere", json!({ "text": "hi" }))
     );
     assert_eq!(calls.lock().unwrap().len(), 3);
@@ -364,13 +382,15 @@ async fn a_sender_takes_over_a_stream_inside_the_middleware() {
     assert_eq!(error.status(), StatusCode::CONFLICT);
     assert!(items.next().await.is_none());
 
-    let (items, error) = all(bus.stream_by_name("Far", json!(null)).await.unwrap()).await;
+    let (items, error) = all(bus.stream_by_name("Far", json!(null).into()).await.unwrap()).await;
     assert_eq!(items, [json!("a"), json!("b")]);
     assert!(error.is_some());
 
     let error = bus.stream(ElsewhereStream).await.err().unwrap();
     assert_eq!(error.status(), StatusCode::FORBIDDEN);
-    let error = bus.stream_by_name("ElsewhereStream", json!(null)).await;
+    let error = bus
+        .stream_by_name("ElsewhereStream", json!(null).into())
+        .await;
     assert_eq!(error.err().unwrap().status(), StatusCode::FORBIDDEN);
 }
 
@@ -490,14 +510,14 @@ async fn a_name_that_a_handled_command_has_is_given_to_no_other() {
 
     // What was refused is nowhere: the name and the type still run the handler here.
     assert!(!bus.can_send::<theirs::Same>());
-    let result = bus.send_by_name("seam.same", json!(null)).await;
+    let result = bus.send_by_name("seam.same", json!(null).into()).await;
     assert_eq!(result.unwrap(), json!("local"));
     assert_eq!(bus.send(Ours).await.unwrap(), "local");
     assert!(calls.lock().unwrap().is_empty());
 
     let fake = AssertUnwindSafe(|| app.fake_handler::<theirs::Same>(|_| Ok("faked".into())));
     assert!(std::panic::catch_unwind(fake).is_err());
-    let result = bus.send_by_name("seam.same", json!(null)).await;
+    let result = bus.send_by_name("seam.same", json!(null).into()).await;
     assert_eq!(result.unwrap(), json!("local"));
 }
 
@@ -521,7 +541,7 @@ async fn a_name_that_a_sender_a_fake_or_a_tap_has_is_given_to_no_other() {
     let why = refusal(bus.set_sender::<Other>(remote()));
     names_both(&why, "theirs::Other`", "tests::Other`");
 
-    let tap = |_: Value| -> BoxFuture<'static, Result<()>> { Box::pin(async { Ok(()) }) };
+    let tap = |_: JsonText| -> BoxFuture<'static, Result<()>> { Box::pin(async { Ok(()) }) };
     bus.set_tap::<theirs::News>(tap).unwrap();
     bus.set_tap::<theirs::News>(tap)
         .expect("the same type again");
@@ -648,10 +668,14 @@ async fn nothing_of_a_sender_runs_unless_the_middleware_lets_the_command_through
 
     let refused = |error: ApiError| assert_eq!(error.status(), StatusCode::FORBIDDEN);
     refused(bus.send(text("x")).await.unwrap_err());
-    let by_name = bus.send_by_name("Elsewhere", json!({ "text": "x" })).await;
+    let by_name = bus
+        .send_by_name("Elsewhere", json!({ "text": "x" }).into())
+        .await;
     refused(by_name.unwrap_err());
     refused(bus.stream(ElsewhereStream).await.err().unwrap());
-    let by_name = bus.stream_by_name("ElsewhereStream", json!(null)).await;
+    let by_name = bus
+        .stream_by_name("ElsewhereStream", json!(null).into())
+        .await;
     refused(by_name.err().unwrap());
     assert!(calls.lock().unwrap().is_empty(), "{:?}", calls.lock());
 }
@@ -713,7 +737,7 @@ async fn a_decoder_that_panics_is_a_logged_failure() {
     let app = TestApp::new(app).await;
     let bus = app.bus();
     assert!(
-        bus.deliver("seam.mine", json!({ "part": 1 }))
+        bus.deliver("seam.mine", json!({ "part": 1 }).into())
             .await
             .is_err()
     );
@@ -721,7 +745,9 @@ async fn a_decoder_that_panics_is_a_logged_failure() {
         "the payload of the event `seam.mine` cannot be read: the code that reads or writes it \
          panicked"
     ));
-    let error = bus.send_by_name("seam.defuse", json!({ "part": 1 })).await;
+    let error = bus
+        .send_by_name("seam.defuse", json!({ "part": 1 }).into())
+        .await;
     assert_eq!(
         error.unwrap_err().status(),
         StatusCode::INTERNAL_SERVER_ERROR
@@ -739,15 +765,15 @@ async fn a_decoder_that_panics_is_a_logged_failure() {
 struct Broken;
 
 impl CommandSender for Broken {
-    fn send(&self, _: &'static str, _: Value) -> BoxFuture<'static, Result<Value>> {
+    fn send(&self, _: &'static str, _: JsonText) -> BoxFuture<'static, Result<JsonText>> {
         panic!("the sender broke")
     }
 
     fn stream(
         &self,
         _: &'static str,
-        _: Value,
-    ) -> BoxFuture<'static, Result<CommandStream<Value>>> {
+        _: JsonText,
+    ) -> BoxFuture<'static, Result<CommandStream<JsonText>>> {
         panic!("the sender broke")
     }
 }
@@ -764,9 +790,16 @@ async fn a_sender_that_panics_is_a_logged_failure() {
     bus.set_sender::<Elsewhere>(Broken).unwrap();
     let failed = |error: ApiError| assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
     failed(bus.stream(Lost).await.err().unwrap());
-    failed(bus.stream_by_name("Lost", json!(null)).await.err().unwrap());
+    failed(
+        bus.stream_by_name("Lost", json!(null).into())
+            .await
+            .err()
+            .unwrap(),
+    );
     failed(bus.send(text("x")).await.unwrap_err());
-    let by_name = bus.send_by_name("Elsewhere", json!({ "text": "x" })).await;
+    let by_name = bus
+        .send_by_name("Elsewhere", json!({ "text": "x" }).into())
+        .await;
     failed(by_name.unwrap_err());
     assert!(logged("`the remote sender` panicked while handling `Lost`"));
     assert!(!logged("the sender broke"), "what it panics with may quote");
@@ -784,11 +817,15 @@ async fn a_fake_wins_over_a_sender() {
     app.fake_stream_handler::<ElsewhereStream>(|_| Ok(vec!["faked".into()]));
 
     assert_eq!(bus.send(text("x")).await.unwrap(), "faked");
-    let by_name = bus.send_by_name("Elsewhere", json!({ "text": "x" })).await;
+    let by_name = bus
+        .send_by_name("Elsewhere", json!({ "text": "x" }).into())
+        .await;
     assert_eq!(by_name.unwrap(), json!("faked"));
     let mut items = bus.stream(ElsewhereStream).await.unwrap();
     assert_eq!(items.next().await.unwrap().unwrap(), "faked");
-    let items = bus.stream_by_name("ElsewhereStream", json!(null)).await;
+    let items = bus
+        .stream_by_name("ElsewhereStream", json!(null).into())
+        .await;
     assert_eq!(all(items.unwrap()).await.0, [json!("faked")]);
     assert!(calls.lock().unwrap().is_empty());
 }
@@ -819,15 +856,15 @@ impl Back {
 }
 
 impl CommandSender for Back {
-    fn send(&self, name: &'static str, payload: Value) -> BoxFuture<'static, Result<Value>> {
+    fn send(&self, name: &'static str, payload: JsonText) -> BoxFuture<'static, Result<JsonText>> {
         self.over(|bus| async move { bus.send_by_name(name, payload).await })
     }
 
     fn stream(
         &self,
         name: &'static str,
-        payload: Value,
-    ) -> BoxFuture<'static, Result<CommandStream<Value>>> {
+        payload: JsonText,
+    ) -> BoxFuture<'static, Result<CommandStream<JsonText>>> {
         self.over(|bus| async move { bus.stream_by_name(name, payload).await })
     }
 }
@@ -858,10 +895,14 @@ async fn a_loop_through_two_applications_ends_at_the_depth_of_a_chain() {
             assert_eq!(hops.swap(0, Ordering::SeqCst), 32, "crosses: {crosses}");
         };
         ends(bus.send(text("x")).await.unwrap_err());
-        let by_name = bus.send_by_name("Elsewhere", json!({ "text": "x" })).await;
+        let by_name = bus
+            .send_by_name("Elsewhere", json!({ "text": "x" }).into())
+            .await;
         ends(by_name.unwrap_err());
         ends(bus.stream(ElsewhereStream).await.err().unwrap());
-        let by_name = bus.stream_by_name("ElsewhereStream", json!(null)).await;
+        let by_name = bus
+            .stream_by_name("ElsewhereStream", json!(null).into())
+            .await;
         ends(by_name.err().unwrap());
     }
 }
@@ -888,13 +929,13 @@ async fn the_depth_of_a_chain_can_be_read_and_set() {
 
     let payload = json!({ "number": 106 });
     assert!(
-        at_depth(32, bus.deliver("seam.arrived", payload))
+        at_depth(32, bus.deliver("seam.arrived", payload.into()))
             .await
             .is_err()
     );
     let payload = json!({ "number": 107 });
     assert!(
-        at_depth(31, bus.deliver("seam.arrived", payload))
+        at_depth(31, bus.deliver("seam.arrived", payload.into()))
             .await
             .is_ok()
     );
@@ -949,7 +990,7 @@ async fn a_publish_past_the_limit_is_not_passed_on_either() {
         );
     }
     assert!(
-        bus.deliver("seam.arrived", json!({ "number": 109 }))
+        bus.deliver("seam.arrived", json!({ "number": 109 }).into())
             .await
             .is_err()
     );
@@ -987,17 +1028,18 @@ fn says_nothing_of_it(errors: &[ApiError]) {
 struct Mistyped;
 
 impl CommandSender for Mistyped {
-    fn send(&self, _: &'static str, _: Value) -> BoxFuture<'static, Result<Value>> {
-        Box::pin(async { Ok(json!(large())) })
+    fn send(&self, _: &'static str, _: JsonText) -> BoxFuture<'static, Result<JsonText>> {
+        Box::pin(async { Ok(json!(large()).into()) })
     }
 
     fn stream(
         &self,
         _: &'static str,
-        _: Value,
-    ) -> BoxFuture<'static, Result<CommandStream<Value>>> {
+        _: JsonText,
+    ) -> BoxFuture<'static, Result<CommandStream<JsonText>>> {
         Box::pin(async {
-            let items = futures_util::stream::iter([Ok(json!(7)), Ok(json!(large()))]);
+            let items =
+                futures_util::stream::iter([Ok(json!(7).into()), Ok(json!(large()).into())]);
             Ok(CommandStream::new(items))
         })
     }
@@ -1038,7 +1080,7 @@ struct Clumsy {
 }
 
 impl CommandSender for Clumsy {
-    fn send(&self, _: &'static str, _: Value) -> BoxFuture<'static, Result<Value>> {
+    fn send(&self, _: &'static str, _: JsonText) -> BoxFuture<'static, Result<JsonText>> {
         let panics = self.panics;
         Box::pin(async move {
             assert!(!panics, "{MARKER}");
@@ -1049,8 +1091,8 @@ impl CommandSender for Clumsy {
     fn stream(
         &self,
         _: &'static str,
-        _: Value,
-    ) -> BoxFuture<'static, Result<CommandStream<Value>>> {
+        _: JsonText,
+    ) -> BoxFuture<'static, Result<CommandStream<JsonText>>> {
         let panics = self.panics;
         Box::pin(async move {
             let items = futures_util::stream::once(async move {
@@ -1179,28 +1221,37 @@ async fn nothing_else_that_carries_a_payload_quotes_it() {
     let number = || json!({ "number": large() });
 
     // By name: a payload of the wrong type, and a name as long as a caller likes.
-    let error = bus.send_by_name("Double", number()).await.unwrap_err();
+    let error = bus
+        .send_by_name("Double", number().into())
+        .await
+        .unwrap_err();
     assert_eq!(error.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        error.detail(),
-        Some("the payload is not a valid `Double`: data error")
-    );
+    let why = "the payload is not a valid `Double`: data error at line 1 column ";
+    assert!(error.detail().unwrap().starts_with(why), "{error:?}");
     errors.push(error);
     let payload = json!({ "to": large() });
-    let opened = bus.stream_by_name("seam.count", payload).await;
+    let opened = bus.stream_by_name("seam.count", payload.into()).await;
     errors.push(opened.err().unwrap());
-    errors.push(bus.send_by_name(&large(), json!(1)).await.unwrap_err());
-    let opened = bus.stream_by_name(&large(), json!(1)).await;
+    errors.push(
+        bus.send_by_name(&large(), json!(1).into())
+            .await
+            .unwrap_err(),
+    );
+    let opened = bus.stream_by_name(&large(), json!(1).into()).await;
     errors.push(opened.err().unwrap());
-    assert!(bus.deliver("seam.odd", number()).await.is_err());
+    assert!(bus.deliver("seam.odd", number().into()).await.is_err());
     assert!(logged(
         "the payload of the event `seam.odd` cannot be read: data error"
     ));
 
     // A decoder of the application's own that panics.
     let leaky = || json!({ "leaky": 1 });
-    errors.push(bus.send_by_name("seam.takes", leaky()).await.unwrap_err());
-    assert!(bus.deliver("seam.spills", leaky()).await.is_err());
+    errors.push(
+        bus.send_by_name("seam.takes", leaky().into())
+            .await
+            .unwrap_err(),
+    );
+    assert!(bus.deliver("seam.spills", leaky().into()).await.is_err());
 
     // What cannot be written, on the way out and on the way back.
     bus.set_sender::<Leaks>(Mistyped).unwrap();
@@ -1208,9 +1259,9 @@ async fn nothing_else_that_carries_a_payload_quotes_it() {
     errors.push(bus.send(Leaks { leaky: Leaky }).await.unwrap_err());
     let opened = bus.stream(Pours { leaky: Leaky }).await;
     errors.push(opened.err().unwrap());
-    let answered = bus.send_by_name("seam.answers", json!(null)).await;
+    let answered = bus.send_by_name("seam.answers", json!(null).into()).await;
     errors.push(answered.unwrap_err());
-    let opened = bus.stream_by_name("seam.lists", json!(null)).await;
+    let opened = bus.stream_by_name("seam.lists", json!(null).into()).await;
     let (_, error) = all(opened.unwrap()).await;
     errors.push(error.unwrap());
     bus.set_tap::<Spills>(|_| Box::pin(async { Ok(()) }))
@@ -1223,11 +1274,11 @@ async fn nothing_else_that_carries_a_payload_quotes_it() {
         bus.set_sender::<Counted>(Clumsy { panics }).unwrap();
         bus.set_sender::<Ticks>(Clumsy { panics }).unwrap();
         errors.push(bus.send(Counted).await.unwrap_err());
-        let by_name = bus.send_by_name("Counted", json!(null)).await;
+        let by_name = bus.send_by_name("Counted", json!(null).into()).await;
         errors.push(by_name.unwrap_err());
         let mut items = bus.stream(Ticks).await.unwrap();
         errors.push(items.next().await.unwrap().unwrap_err());
-        let opened = bus.stream_by_name("Ticks", json!(null)).await;
+        let opened = bus.stream_by_name("Ticks", json!(null).into()).await;
         let (_, error) = all(opened.unwrap()).await;
         errors.push(error.unwrap());
         bus.set_tap::<Arrived>(move |_| {

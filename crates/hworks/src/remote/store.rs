@@ -8,12 +8,12 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
-use serde_json::Value;
 use subtle::ConstantTimeEq;
 use tokio::time::Instant;
 
 use super::Throttles;
 use super::wire::unreadable;
+use crate::bus::JsonText;
 use crate::errors::BoxError;
 use crate::log;
 
@@ -29,7 +29,7 @@ pub(super) struct Claimed {
     pub(super) id: i64,
     pub(super) claim: String,
     pub(super) event: String,
-    pub(super) payload: Value,
+    pub(super) payload: JsonText,
     // How deep the call that published it was nested.
     pub(super) depth: u32,
 }

@@ -28,6 +28,17 @@ pub use make::{Make, make};
 pub use new::{New, new_project};
 
 // Fills the `@@key@@` places of a template. One pass, so a value is never read as a template.
+// What an endpoint that is open to everyone says of itself, and what its file imports for it. Anyone
+// may call it, so it limits how often one client address does.
+fn open_to_all(method: &str) -> String {
+    let calls = if method == "get" { 300 } else { 30 };
+    format!(
+        "\n            .allow_anonymous()\n            .throttle({calls}, Duration::from_secs(60))"
+    )
+}
+
+const FOR_OPEN: &str = "use std::time::Duration;\n\n";
+
 fn render(template: &str, values: &[(&str, &str)]) -> String {
     let parts = template.split("@@").enumerate();
     parts

@@ -227,13 +227,13 @@ Every query inside a transaction goes through `&transaction`. One on `&self.db` 
 | `allow_anonymous()` | no sign-in needed; without it every endpoint needs a signed-in caller |
 | `roles(["admin"])`, `permissions(["orders.write"])` | any one of the list; a second call must pass too |
 | `policy(\|caller\| caller.has_role("admin"))` | your own rule on the `Principal` |
-| `throttle(10, Duration::from_secs(60))` | rate limit, or `throttle_by_header(name, hits, window)`; one of the two |
-| `idempotent()` | the client must send `Idempotency-Key`; `idempotent_for(duration)` |
+| `throttle(10, Duration::from_secs(60))` | rate limit for each client address; give one to every endpoint with `allow_anonymous()`, as the generators do; or `throttle_by_header(name, hits, window)`; one of the two |
+| `idempotent()` | the client must send `Idempotency-Key`; a repeat that differs, or whose caller has other roles, permissions or claims by then, answers 422; `idempotent_for(duration)` |
 | `cache(Duration::from_secs(60))` | sends `Cache-Control` and nothing is kept on the server; GET only; `cache_with(CacheSettings::..)` |
 | `output_cache(Duration::from_secs(60))` | the server keeps the answer and skips `handle`; GET only; `output_cache_with(OutputCache::new(..))`, see Caching |
 | `version(2)`, `deprecate_at(3)`, `unversioned()` | API versions |
 | `summary(..)`, `description(..)`, `tag(..)`, `responds(404, "..")` | OpenAPI |
-| `max_body(bytes)` | request size limit, 2 MiB unless set |
+| `max_body(bytes)` | request size limit, 2 MiB unless set; `App::max_body_memory(bytes)` is for all bodies still arriving, a tenth of it for one client address, past which they answer 503 |
 | `pre_processor::<P>()`, `post_processor::<P>()` | run `P` before or after `handle` |
 
 ### Where request fields come from
@@ -351,7 +351,7 @@ Run `cargo hworks make auth` (or `new --auth`). `app()` needs `.database(..)`, a
 - `src/features/auth/`: `POST /auth/register`, `/auth/login`, `/auth/refresh`, `/auth/logout`, `/auth/password` and `GET /auth/me`, with tests.
 - `.jwt(..)`, `.refresh_tokens(..)` and `.users::<user::Entity>()` in `app()`.
 
-Access tokens last 15 minutes, refresh tokens 7 days, and new users have the role `user`. Clients send `Authorization: Bearer <access_token>`. `POST /auth/password` takes `current_password` and `new_password` and ends every session, the caller's too.
+Access tokens last 15 minutes, refresh tokens 7 days, a sign-in at most 90 days however often it is renewed, and new users have the role `user`. Clients send `Authorization: Bearer <access_token>`. `POST /auth/password` takes `current_password` and `new_password` and ends every session, the caller's too.
 
 `.users::<user::Entity>()` reads the caller's account for every request with a token or sign-in cookie: a changed role, and a disabled or deleted account, count from the next request on. The caller then has the roles, permissions and claims that `UserEntity::principal` gives now; others put into a token or cookie are dropped. Callers who are not in the table, such as another service, need an `Authenticator` of their own. Without this call a token or cookie allows what it did when it was made, until it expires.
 
@@ -379,6 +379,7 @@ In tests give the secret to the app and call protected endpoints with `as_user`,
 
 - The calls from `change_password` down end the user's refresh tokens. With `.users::<..>()` a new role, `disable` and `delete` also count for the access tokens and sign-in cookies already issued. A new password, a new address and a sign-out do not end those: they stay valid until they expire. Go on with the row a call returns.
 - A refresh token works once: the client keeps the one from the latest answer. When a used one comes back, its sign-in ends, and the account's others stay. For ten seconds after its renewal the token used last is only refused, so two refreshes sent at once do not sign anyone out.
+- `RefreshTokens::sign_in_valid_for(duration)` ends a sign-in that long after it was made; without it, renewing goes on for good. The `refresh_expires_in` of a pair says how long is left when the sign-in ends first.
 - After `verify` always call `users.issue`, and for a refresh `users.refresh`. Never call `tokens.issue` or `tokens.redeem` for this. `issue` answers 401 when the password, role or address has changed, or the account was disabled, since the user was read, so no session of the old state is left. `refresh` checks that the account may still sign in and takes its role as it is now.
 - Addresses are stored trimmed and lower-case. Put `#[serde(deserialize_with = "hworks::trimmed_lowercase")]` on the field of a request.
 - For passwords of something that is not a user table, declare `passwords: Passwords`. `hash(password).await?` gives a `PasswordHash` (8 to 128 characters). `verify(password, hash.as_ref()).await?` gives a `bool`; pass `None` when there is no account, so that it takes as long.
@@ -533,6 +534,7 @@ Build the application as the test above does: `TestApp::new(crate::app().databas
 ## Common mistakes
 
 - Do not derive `Deserialize` on a `#[request]` or `#[dto]` type. The macro writes it: "remove `Deserialize` from the derive".
+- Do not take a type into a request with serde's own `#[derive(Deserialize)]` when it is untagged, tagged or has a flattened field: make it a `#[dto]`. In such a type the memory budget and the limits of `BigDecimal` and `Url` do not hold.
 - Do not put `derive(Serialize)` above `#[response]`. The macro derives it: `error[E0119]: conflicting implementations`.
 - Do not put `#[validate]` on a response: "a response is not validated, so this rule would never run".
 - Do not expect an endpoint to be public. Without `allow_anonymous()` it answers 401, or, when `app()` has no sign-in method, the application does not start: "no sign-in method is configured".

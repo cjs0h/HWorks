@@ -237,6 +237,32 @@ endpoint!(PostLayered, Layered, "/layered");
 endpoint!(PostDefaults, Defaults, "/defaults");
 endpoint!(PostDrawing, Drawing, "/drawing");
 
+// A `BigDecimal` holds exactly what a float does: 750 digits of `1e-300`.
+#[cfg(feature = "bigdecimal")]
+#[request]
+pub struct Exact {
+    pub amounts: Vec<hworks::bigdecimal::BigDecimal>,
+}
+
+#[cfg(feature = "bigdecimal")]
+endpoint!(PostExact, Exact, "/exact");
+
+#[endpoint]
+pub struct PostOnce;
+
+impl Endpoint for PostOnce {
+    type Request = Note;
+    type Response = NoContent;
+
+    fn configure(c: &mut Config<Self>) {
+        c.post("/once").allow_anonymous().idempotent();
+    }
+
+    async fn handle(&self, _: Note) -> Result<NoContent> {
+        Ok(NoContent)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Frames {
     Whole,
@@ -267,7 +293,9 @@ async fn cost(
             Ok::<_, std::io::Error>(body.slice(start..end))
         })))
     };
-    let mut request = Request::post(path).header("content-type", content_type);
+    let mut request = Request::post(path)
+        .header("content-type", content_type)
+        .header("idempotency-key", "k");
     let body = match frames {
         Frames::Whole => Body::from(body.clone()),
         Frames::Of(size) => pieces(size),
@@ -322,7 +350,10 @@ async fn hostile_bodies_cost_little_memory() {
         .endpoint::<PostFree>()
         .endpoint::<PostLayered>()
         .endpoint::<PostDefaults>()
-        .endpoint::<PostDrawing>();
+        .endpoint::<PostDrawing>()
+        .endpoint::<PostOnce>();
+    #[cfg(feature = "bigdecimal")]
+    let app = app.endpoint::<PostExact>();
     let app = TestApp::new(app).await;
     let json = "application/json";
 
@@ -363,6 +394,15 @@ async fn hostile_bodies_cost_little_memory() {
         );
     }
 
+    // A repeat is told by what is in the parts of a form, which are read before it is refused.
+    let part = "--x\r\na:\r\n\r\n\r\n";
+    let parts = filled("", part, "--x--\r\n");
+    let size = parts.len();
+    let form = "multipart/form-data; boundary=x";
+    let (answered, extra) = cost(&app, "/once", form, parts, Frames::Whole).await;
+    assert_eq!(answered, 400);
+    assert!(extra < 2 * size, "{extra} bytes for a form of {size}");
+
     // What a list's items take in Rust has a budget, so it cannot grow far past the body.
     let numbers = {
         let ones = "1,".repeat(MB / 2 - 16);
@@ -378,6 +418,19 @@ async fn hostile_bodies_cost_little_memory() {
         assert_eq!(answered, status);
         // Twenty times the default limit.
         assert!(extra < 20 * 2 * MB, "{extra} bytes for a body of {size}");
+    }
+
+    #[cfg(feature = "bigdecimal")]
+    for (status, number) in [
+        (413, "1e-300,"),
+        (413, "1e300,"),
+        (413, "0.1,"),
+        (413, "1,"),
+    ] {
+        let body = filled("{\"amounts\":[", number, "1]}");
+        let (answered, extra) = cost(&app, "/exact", json, body, Frames::Whole).await;
+        assert_eq!(answered, status, "{number}");
+        assert!(extra < 20 * 2 * MB, "{number} {extra} bytes");
     }
 
     // What is buffered before it is built pays at once, for what it may become.

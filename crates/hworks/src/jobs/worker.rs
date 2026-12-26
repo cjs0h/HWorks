@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 use super::database::transient;
 use super::{Core, Job, JobId, JobState, Jobs, lock};
+use crate::bus::JsonText;
 use crate::errors::{ApiError, Result};
 use crate::log;
 use crate::services::Tasks;
@@ -483,7 +484,7 @@ impl Jobs {
 }
 
 enum Ended {
-    Ran(Result<Value>),
+    Ran(Result<JsonText>),
     // By `Jobs::cancel` here.
     Cancelled,
     Lost(Lost),
@@ -650,7 +651,7 @@ impl<'a> Run<'a> {
         let fail = |why: Option<String>| store.fail(id, self.token, why);
         let failure = match ended {
             Ended::Ran(Ok(result)) => {
-                let result = result.to_string();
+                let result = result.text().to_owned();
                 let (size, limit) = (result.len(), self.core.size_limit());
                 if size > limit {
                     log::error(&format!(
@@ -809,7 +810,7 @@ async fn run(jobs: Jobs, job: Job, slot: Slot, tasks: Tasks, claimed: Instant) {
     // A task of its own, so that a handler that does not yield cannot stop the claim from
     // being renewed.
     let mut handler = tasks.spawn(as_blocking(async move {
-        let payload =
+        let payload: JsonText =
             serde_json::from_str(&payload).map_err(|_| ApiError::bad_request(unreadable(&name)))?;
         bus.send_queued_by_name(&name, payload).await
     }));

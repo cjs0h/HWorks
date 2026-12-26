@@ -9,13 +9,11 @@ mod tests;
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::net::SocketAddr;
 use std::panic::resume_unwind;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::ConnectInfo;
 use axum::http::header::RETRY_AFTER;
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use futures_util::future::BoxFuture;
@@ -31,7 +29,7 @@ use crate::endpoint::{Config, Endpoint, EndpointMeta};
 use crate::errors::{ApiError, BoxError, StartupError};
 use crate::log;
 use crate::openapi::RequiredHeaders;
-use crate::pipeline::{Around, Call, Next, Progress, Runtime};
+use crate::pipeline::{Around, Call, Caller, Next, Progress, Runtime};
 use crate::rate_limit::Limits;
 use crate::response::{REPLAYED, Reply, Unread, error_reply, kept_headers, read_whole};
 use crate::services::walk::short_name;
@@ -68,6 +66,10 @@ pub(crate) struct Idempotent(pub(crate) Duration);
 impl<E: Endpoint> Config<E> {
     /// Asks for an `Idempotency-Key` and answers a repeat with the first answer, for a day.
     ///
+    /// A repeat that differs from the first request is refused with a 422, and so is one whose
+    /// caller has other roles, permissions or claims by then. The claims `exp`, `iat`, `nbf` and
+    /// `jti`, which change with each token, count only when a field of the request takes them.
+    ///
     /// A request goes on when its client has left, so that the repeat finds its answer, and does
     /// not count against the connection limits then: put `throttle` on the endpoint too. Without
     /// a database the answers are kept in memory, in each instance, and lost on restart.
@@ -100,6 +102,7 @@ pub(crate) fn install(mut app: App) -> App {
         limits,
         running,
         silences: silences.clone(),
+        refusals: Arc::default(),
     };
     app.around(gate)
         .check(check)
@@ -185,6 +188,8 @@ struct Idempotency {
     limits: Limits,
     running: Arc<Running>,
     silences: Arc<Silences>,
+    // Of keys for which there was no room.
+    refusals: Arc<log::Minutely>,
 }
 
 impl Around for Idempotency {
@@ -205,6 +210,7 @@ impl Around for Idempotency {
             }),
             tasks: tasks.clone(),
             running: self.running.clone(),
+            refusals: self.refusals.clone(),
             limits: self.limits.clone(),
             endpoint: call.endpoint.clone(),
             head: call.head.clone(),
@@ -243,6 +249,7 @@ struct Gate {
     store: Arc<dyn Store>,
     tasks: Tasks,
     running: Arc<Running>,
+    refusals: Arc<log::Minutely>,
     limits: Limits,
     endpoint: Arc<EndpointMeta>,
     head: Arc<RequestHead>,
@@ -279,10 +286,14 @@ impl Gate {
             Ok(Claim::Started) => {}
             Ok(Claim::Taken) => return self.repeat(ticket, &seal, None, &progress).await,
             Ok(Claim::Full) => {
-                return self.error(ApiError::new(
+                let error = ApiError::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "there is no room for another Idempotency-Key, try again later",
-                ));
+                );
+                return self.error(match self.refusals.due() {
+                    true => error,
+                    false => error.already_logged(),
+                });
             }
             Err(error) if unanswered(&error) => {
                 // The claim may have been made, or may yet be: giving up on it does not stop
@@ -347,6 +358,15 @@ impl Gate {
         let user = self.principal.as_deref().map(|user| user.id().as_bytes());
         let signed_in = [u8::from(user.is_some())];
         let caller = compare::digest([&signed_in[..], user.unwrap_or_default()]);
+        let fields = &self.endpoint.request.fields;
+        // What `handle` answers may depend on all that is known of the caller, so a repeat has to
+        // come from the same one. Only the id is part of the key and counts for the caps: a
+        // retry after a change of role is refused, and does not run `handle` a second time.
+        let known = self.principal.as_deref();
+        let known = match known.and_then(|user| compare::standing(user, fields)) {
+            Some(standing) => compare::digest([&caller[..], &standing]),
+            None => caller,
+        };
         // Where anyone may call, a key stands alone and the caller is compared with the rest of
         // the request. Elsewhere a key belongs to one caller.
         let scope: &[u8] = match self.endpoint.access.is_anonymous() {
@@ -359,27 +379,18 @@ impl Gate {
             .body
             .as_ref()
             .ok_or_else(|| ApiError::internal("the body of an idempotent request was not read"))?;
-        let sent = compare::request(&self.head, &self.endpoint.request.fields, body).await;
-        // For the caps, anonymous callers are told apart by address, where one is known.
-        let counted = match user {
-            Some(_) => caller,
-            None => {
-                let peer = self.head.extensions.get::<ConnectInfo<SocketAddr>>();
-                let peer = peer.map(|peer| peer.0);
-                let address = self.limits.client_address(&self.head.headers, peer);
-                let address = address.map(|address| address.to_string());
-                compare::digest([&signed_in[..], address.unwrap_or_default().as_bytes()])
-            }
-        };
+        let sent = compare::request(&self.head, fields, body).await;
+        let counted = Caller::of(self.principal.as_ref(), &self.head, &self.limits);
         let mut owner = [0; 16];
         aws_lc_rs::rand::fill(&mut owner)
             .map_err(|_| ApiError::internal("the system has no randomness"))?;
-        let request = seal::fingerprint(key, &sent, &caller);
-        let seal = Seal::new(key, id, request, caller)
+        let request = seal::fingerprint(key, &sent, &known);
+        let seal = Seal::new(key, id, request, known)
             .map_err(|_| ApiError::internal("no key for the stored outcome could be derived"))?;
         let ticket = Ticket {
             id,
-            caller: counted,
+            caller: counted.digest(),
+            site: user.is_none().then(|| counted.sharing().digest()),
             request,
             owner,
             keep: *keep,
@@ -408,7 +419,11 @@ impl Gate {
         let Some(outcome) = found.and_then(|found| found.outcome) else {
             return self.error(still_running());
         };
-        let outcome = seal.open(&outcome);
+        // The store had no room for it.
+        let outcome = match outcome.is_empty() {
+            true => Some(Outcome::NotKept),
+            false => seal.open(&outcome),
+        };
         if outcome.is_none() {
             let endpoint = &self.endpoint.name;
             log::error(&format!(
@@ -547,7 +562,7 @@ impl Claimed {
         {
             sealed = self.seal.seal(&too_large(endpoint, bytes.len() as u64));
         }
-        // Nothing does not open, so a retry is told of a failure and `handle` stays run once.
+        // With nothing stored a retry is told only that the request was completed.
         sealed.unwrap_or_else(|_| {
             log::error(&format!("an outcome of {endpoint} could not be sealed"));
             Bytes::new()

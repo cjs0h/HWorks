@@ -37,7 +37,7 @@ pub use text::{custom_message, length_message};
 const MAX_FAILURES: usize = 100;
 // Reading a host name outside ASCII costs far more for each byte than anything else does, and one
 // request can hold thousands of them. So it may hold only this many bytes of them.
-const MAX_INTERNATIONAL_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_INTERNATIONAL_BYTES: usize = 32 * 1024;
 const TOO_MANY_HOSTS: &str = "cannot be checked: too many international host names in one request";
 // Twice what a JSON body can nest, because a newtype adds a level that the body does not show.
 const MAX_DEPTH: usize = 256;

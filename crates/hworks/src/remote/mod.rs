@@ -19,9 +19,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use serde::de::DeserializeOwned;
-
 use crate::app::{App, Model};
+use crate::binding::{Unfit, within};
 use crate::bus::{AnyCommand, Bus, Event};
 use crate::errors::{ApiError, BoxError, StartupError};
 use crate::pipeline::DEFAULT_BODY_LIMIT;
@@ -76,14 +75,14 @@ struct Published {
 #[derive(Clone, Copy, Debug)]
 struct Served {
     command: Listed,
-    // Whether JSON can be read as this command, and if not why: `None` for a decoder that
-    // panicked.
-    accepts: fn(&[u8]) -> Result<(), Option<serde_json::Error>>,
+    // Whether a call with this body, of up to so many bytes, can be read as this command, and if
+    // not why: `None` for a decoder that panicked.
+    accepts: fn(&[u8], usize) -> Result<(), Option<Unfit>>,
 }
 
-fn accepts<C: DeserializeOwned>(json: &[u8]) -> Result<(), Option<serde_json::Error>> {
+fn accepts<C: AnyCommand>(json: &[u8], max_body: usize) -> Result<(), Option<Unfit>> {
     // A decoder of the application's own may panic.
-    let read = || serde_json::from_slice::<C>(json).map(drop).map_err(Some);
+    let read = || within::<C>(json, C::NAME, max_body).map(drop).map_err(Some);
     catch_unwind(AssertUnwindSafe(read)).unwrap_or(Err(None))
 }
 
@@ -372,6 +371,12 @@ struct Configured {
 
 fn configured(model: &Model) -> Option<&Configured> {
     model.extensions().get()
+}
+
+// The most that the body of a call to this application may be.
+pub(crate) fn max_body(model: &Model) -> Option<usize> {
+    let server = configured(model)?.server.as_ref()?;
+    Some(server.max_body)
 }
 
 // The commands with one result that are sent to another application, which are the ones that

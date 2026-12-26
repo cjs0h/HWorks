@@ -20,6 +20,7 @@ use tokio::time::sleep;
 use super::Throttles;
 use super::store::{Asking, Claimed, NAMES, Noted, Reason, Removals, Store, next_delay, token};
 use super::wire::unreadable;
+use crate::bus::JsonText;
 use crate::database::Db;
 use crate::database::clock::now_millis;
 use crate::database::tables::ExactText;
@@ -322,7 +323,7 @@ fn text(name: ExactText) -> String {
 }
 
 // What `push` wrote.
-fn written(stored: Value, event: &str) -> Result<Value, String> {
+fn written(stored: Value, event: &str) -> Result<JsonText, String> {
     let what = || format!("a queued event `{event}`");
     match stored {
         Value::String(text) => {

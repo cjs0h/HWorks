@@ -26,6 +26,8 @@ struct Inner {
     headers: HeaderMap,
     source: Option<BoxError>,
     mapped: bool,
+    // Whether what refuses the request has seen to the log itself.
+    logged: bool,
 }
 
 impl ApiError {
@@ -37,6 +39,7 @@ impl ApiError {
             headers: HeaderMap::new(),
             source: None,
             mapped: false,
+            logged: false,
         }))
     }
 
@@ -92,6 +95,17 @@ impl ApiError {
         self.0.source = Some(cause.into());
         self.0.mapped = true;
         self
+    }
+
+    // For a refusal that clients can cause as often as they like: whoever makes it logs it, and not
+    // each time.
+    pub(crate) fn already_logged(mut self) -> Self {
+        self.0.logged = true;
+        self
+    }
+
+    pub(crate) fn is_logged(&self) -> bool {
+        self.0.logged
     }
 
     pub fn status(&self) -> StatusCode {

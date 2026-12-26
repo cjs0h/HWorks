@@ -10,7 +10,7 @@ use super::entity::{self, FIELDS};
 use super::fields::{self, Field, Kind};
 use super::names::{self, kebab, pascal, plural};
 use super::reader::{self, Entity};
-use super::{chain, modules};
+use super::{FOR_OPEN, chain, modules, open_to_all};
 
 pub(super) const EXAMPLE: &str = "Example: cargo hworks make resource Post title:string body:text? author:ref:user --public-read";
 
@@ -435,7 +435,10 @@ fn rules(fields: &[Field]) -> String {
             }
             Kind::Date => code.push_str(IN_CALENDAR),
             Kind::Datetime => code.push_str(STORABLE_TIME),
-            Kind::Json => code.push_str(STORABLE_JSON),
+            Kind::Json => {
+                code.push('\n');
+                code.push_str(STORABLE_JSON);
+            }
             // No other field has a rule.
             _ => {}
         }
@@ -470,37 +473,7 @@ fn storable_time(value: &DateTimeUtc) -> Result<(), ValidationError> {
 }
 ";
 
-const STORABLE_JSON: &str = "
-// What every database keeps: no NUL (PostgreSQL), no more than 31 levels (MariaDB), no key over
-// 65535 bytes (MySQL) and no number beyond 64 bits, which would come back rounded.
-fn storable_json(value: &Json) -> Result<(), ValidationError> {
-    fn fits(value: &Json, levels: u8) -> bool {
-        match value {
-            Json::String(text) => !text.contains('\\0'),
-            Json::Number(number) => {
-                number.is_i64()
-                    || number.is_u64()
-                    || number
-                        .as_f64()
-                        .is_some_and(|number| number > -(2_f64.powi(63)) && number < 2_f64.powi(64))
-            }
-            Json::Array(items) => levels > 0 && items.iter().all(|item| fits(item, levels - 1)),
-            Json::Object(members) => {
-                levels > 0
-                    && members.iter().all(|(key, item)| {
-                        key.len() <= 65_535 && !key.contains('\\0') && fits(item, levels - 1)
-                    })
-            }
-            Json::Null | Json::Bool(_) => true,
-        }
-    }
-    if fits(value, 31) {
-        Ok(())
-    } else {
-        Err(ValidationError::new(\"json\"))
-    }
-}
-";
+const STORABLE_JSON: &str = include_str!("templates/storable_json.tmpl");
 
 // What a write that failed goes through, the same for each resource.
 const AFTER_A_WRITE: &str = "
@@ -838,20 +811,24 @@ impl Resource {
     }
 
     fn endpoint(&self, op: Op) -> String {
-        match op {
+        let code = match op {
             Op::Create => self.create(),
             Op::Get => self.get(),
             Op::List => self.list(),
             Op::Update => self.update(),
             Op::Delete => self.delete(),
+        };
+        match self.open(op) {
+            true => format!("{FOR_OPEN}{code}"),
+            false => code,
         }
     }
 
     fn configure(&self, op: Op, method: &str, path: &str) -> String {
         let access = if self.open(op) {
-            ".allow_anonymous()"
+            open_to_all(method)
         } else {
-            ""
+            String::new()
         };
         format!("fn configure(c: &mut Config<Self>) {{\nc.{method}(\"{path}\"){access};\n}}\n")
     }
@@ -1251,5 +1228,49 @@ impl Resource {
         code.push_str(&self.unauthorized(Op::Delete, &endpoint, &format!("{request} {{ id: 1 }}")));
         code.push_str("}\n");
         code
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value as Json, json};
+
+    // Stands for the one of the `validator` crate, which this crate does not use.
+    struct ValidationError;
+
+    impl ValidationError {
+        fn new(_: &str) -> Self {
+            Self
+        }
+    }
+
+    include!("templates/storable_json.tmpl");
+
+    #[test]
+    fn json_is_kept_only_as_every_database_gives_it_back_and_no_larger_than_a_text() {
+        let nested = |levels: usize| (0..levels).fold(json!(1), |inner, _| json!([inner]));
+        let long = |length: usize| json!("a".repeat(length - 2));
+        let numbers = |count: usize| json!(vec![1; count]);
+        for value in [
+            json!(null),
+            json!({"a": [1, -2.5, true, "b"]}),
+            nested(31),
+            long(65_535),
+            // Two bytes for each number, a bracket at each end and no comma after the last.
+            numbers(32_767),
+        ] {
+            assert!(storable_json(&value).is_ok(), "{:.40}", value.to_string());
+        }
+        for value in [
+            json!("a\0"),
+            json!({"a\0": 1}),
+            json!(1e30),
+            nested(32),
+            long(65_536),
+            numbers(32_768),
+            json!({"a".repeat(65_530): 1}),
+        ] {
+            assert!(storable_json(&value).is_err(), "{:.40}", value.to_string());
+        }
     }
 }

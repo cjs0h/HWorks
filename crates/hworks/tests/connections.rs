@@ -3,6 +3,7 @@
 // closes to make room and when it ends.
 
 use std::convert::Infallible;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +18,7 @@ use hworks::axum::routing::{get, post};
 use hworks::http::{Method, StatusCode};
 use hworks::prelude::*;
 use hyper_util::rt::TokioIo;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, timeout};
@@ -259,16 +260,10 @@ async fn a_kept_alive_connection_is_kept_for_75_seconds_by_default() {
     let server = serve(app()).await;
     let mut stream = connect(&server, PING).await;
     answer(&mut stream, "\"pong\"").await;
-    // The clock now jumps to the next thing that is due whenever there is nothing to do.
     tokio::time::pause();
-    let from = Instant::now();
-    assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
-    let kept = from.elapsed();
-    let default = Duration::from_secs(75);
-    assert!(
-        kept > default - Duration::from_secs(1) && kept < default + Duration::from_secs(1),
-        "{kept:?}"
-    );
+    silent_for(&stream, 74).await;
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(rest(&mut stream).await, "");
 }
 
 #[tokio::test]
@@ -536,11 +531,11 @@ impl Endpoint for Distracted {
     }
 }
 
-// Sends the head of a request, and waits until the body is asked for.
-async fn reading(server: &Server, path: &str, headers: &str) -> TcpStream {
+// Sends the head of a request with the start of its body, and waits until the body is asked for.
+async fn reading(server: &Server, path: &str, headers: &str, start: &str) -> TcpStream {
     let head = format!(
         "POST {path} HTTP/1.1\r\nhost: test\r\nconnection: close\r\nexpect: 100-continue\r\n\
-         {headers}\r\n\r\n"
+         {headers}\r\n\r\n{start}"
     );
     let mut stream = connect(server, head.as_bytes()).await;
     stream.set_nodelay(true).unwrap();
@@ -549,19 +544,38 @@ async fn reading(server: &Server, path: &str, headers: &str) -> TcpStream {
     stream
 }
 
-// Sends, and lets it arrive before a paused clock moves on: it stands while something blocks.
-async fn send(stream: &mut (impl AsyncWrite + Unpin), piece: &[u8]) -> std::io::Result<()> {
-    stream.write_all(piece).await?;
+// A paused clock jumps to the next timer as soon as nothing is ready, whatever is on its way
+// through a socket. It stands while something blocks, so this lets that arrive.
+async fn settle() {
     let settle = || std::thread::sleep(Duration::from_millis(5));
     tokio::task::spawn_blocking(settle).await.unwrap();
-    Ok(())
 }
 
-// Everything up to the end of the connection. For use under a paused clock.
-async fn rest(stream: &mut (impl AsyncRead + Unpin)) -> String {
+async fn send(stream: &mut TcpStream, piece: &[u8]) {
+    stream.write_all(piece).await.unwrap();
+    settle().await;
+}
+
+// Lets a paused clock go on for so many seconds, in which the server says nothing.
+async fn silent_for(stream: &TcpStream, seconds: u64) {
+    sleep(Duration::from_secs(seconds)).await;
+    settle().await;
+    let read = stream.try_read(&mut [0; 1]).map_err(|error| error.kind());
+    assert_eq!(read, Err(ErrorKind::WouldBlock), "within {seconds} seconds");
+}
+
+// Everything up to the end of the connection, which is due by now. A paused clock stands until
+// it has arrived, however long that takes on a busy machine.
+async fn rest(stream: &mut TcpStream) -> String {
+    let (arrived, waiting) = std::sync::mpsc::channel::<()>();
+    let limit = Duration::from_secs(10);
+    let late = tokio::task::spawn_blocking(move || waiting.recv_timeout(limit));
     let mut got = String::new();
-    let read = timeout(Duration::from_secs(600), stream.read_to_string(&mut got));
-    read.await.expect("still waited for").unwrap();
+    tokio::select! {
+        read = stream.read_to_string(&mut got) => read.unwrap(),
+        _ = late => panic!("the connection was left open"),
+    };
+    drop(arrived);
     got
 }
 
@@ -570,13 +584,11 @@ async fn a_body_that_stalls_is_answered_408_after_30_seconds() {
     let server = serve(app()).await;
     for path in ["/plain", "/repeat"] {
         let headers = "content-type: application/json\r\ncontent-length: 100";
-        let mut stream = reading(&server, path, headers).await;
-        stream.write_all(b"{").await.unwrap();
+        let mut stream = reading(&server, path, headers, "{").await;
         tokio::time::pause();
-        let from = Instant::now();
+        silent_for(&stream, 29).await;
+        sleep(Duration::from_secs(2)).await;
         let got = rest(&mut stream).await;
-        let waited = from.elapsed().as_secs();
-        assert!((29..=31).contains(&waited), "{path}: {waited}");
         assert!(got.starts_with("HTTP/1.1 408 "), "{path}: {got}");
         assert!(got.contains("application/problem+json"), "{path}: {got}");
         tokio::time::resume();
@@ -586,29 +598,28 @@ async fn a_body_that_stalls_is_answered_408_after_30_seconds() {
 #[tokio::test]
 async fn a_body_that_trickles_in_is_cut_and_a_steady_one_is_not() {
     let server = serve(app()).await;
-    // Never silent for long: a byte every 7 seconds, then 800 bytes a second.
-    for (every, size, pieces, status) in [(7, 1, 12, "408"), (5, 4000, 12, "200")] {
-        let length = format!("content-length: {}", size * pieces);
-        let (mut read, mut write) = reading(&server, "/plain", &length).await.into_split();
-        tokio::time::pause();
-        let from = Instant::now();
-        let sender = tokio::spawn(async move {
-            for _ in 0..pieces {
-                sleep(Duration::from_secs(every)).await;
-                if send(&mut write, &vec![b'a'; size]).await.is_err() {
-                    break;
-                }
-            }
-            write
-        });
-        let got = rest(&mut read).await;
-        let waited = from.elapsed().as_secs();
-        assert!(got.starts_with(&format!("HTTP/1.1 {status} ")), "{got}");
-        let expected = if status == "408" { 30 } else { 60 };
-        assert!((expected - 1..=expected + 1).contains(&waited), "{waited}");
-        sender.abort();
-        tokio::time::resume();
+    // Never silent for long: a byte every 7 seconds, which is cut after 30.
+    let mut stream = reading(&server, "/plain", "content-length: 12", "").await;
+    tokio::time::pause();
+    for _ in 0..4 {
+        silent_for(&stream, 7).await;
+        send(&mut stream, b"a").await;
     }
+    silent_for(&stream, 1).await;
+    sleep(Duration::from_secs(2)).await;
+    let got = rest(&mut stream).await;
+    assert!(got.starts_with("HTTP/1.1 408 "), "{got}");
+    tokio::time::resume();
+
+    // And 800 bytes a second, for a minute.
+    let mut stream = reading(&server, "/plain", "content-length: 48000", "").await;
+    tokio::time::pause();
+    for _ in 0..12 {
+        silent_for(&stream, 5).await;
+        send(&mut stream, &[b'a'; 4000]).await;
+    }
+    let got = rest(&mut stream).await;
+    assert!(got.starts_with("HTTP/1.1 200 "), "{got}");
 }
 
 #[tokio::test]
@@ -620,11 +631,11 @@ async fn an_endpoint_keeps_the_only_clocks_on_its_body() {
         "content-type: multipart/form-data; boundary=B\r\ncontent-length: {}",
         pieces.iter().map(|(_, piece)| piece.len()).sum::<usize>()
     );
-    let mut stream = reading(&server, "/distracted", &headers).await;
+    let mut stream = reading(&server, "/distracted", &headers, "").await;
     tokio::time::pause();
     for (wait, piece) in pieces {
         sleep(Duration::from_secs(wait)).await;
-        send(&mut stream, piece.as_bytes()).await.unwrap();
+        send(&mut stream, piece.as_bytes()).await;
     }
     let got = rest(&mut stream).await;
     assert!(got.starts_with("HTTP/1.1 200 "), "{got}");

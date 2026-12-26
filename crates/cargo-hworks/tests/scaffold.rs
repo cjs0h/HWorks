@@ -95,6 +95,10 @@ pub fn app() -> App {
 fn main() {}
 "#;
 
+// An endpoint that is open to everyone, for reading.
+const OPEN: &str =
+    "            .allow_anonymous()\n            .throttle(300, Duration::from_secs(60));";
+
 fn route_literal(source: &str, method: &str) -> String {
     let (_, rest) = source.split_once(&format!("c.{method}(")).unwrap();
     let (literal, _) = rest.rsplit_once("\n    }\n\n    async fn").unwrap();
@@ -152,7 +156,11 @@ fn new_writes_a_project_for_each_database() {
         assert!(main.contains(r#".sync_schema("my_api::entities::*")"#));
         assert!(main.contains(r#".openapi("my-api", "0.1.0")"#));
         let example = read(&project, "src/features/notes/list.rs");
-        assert!(example.contains("c.get(\"/notes\").allow_anonymous();"));
+        contains_all(
+            &project,
+            "src/features/notes/list.rs",
+            &["c.get(\"/notes\")\n", OPEN],
+        );
         assert!(example.contains("#[tokio::test]"));
 
         let manifest = read(&project, "Cargo.toml");
@@ -446,7 +454,7 @@ fn add_says_that_the_endpoint_needs_a_signed_in_user() {
     assert!(said[0].contains("--anonymous"), "{signed}");
     assert!(!open.contains("signed-in"), "{open}");
     let open = read(&folder, "src/features/users/get.rs");
-    assert!(open.contains(".allow_anonymous();"), "{open}");
+    assert!(open.contains(OPEN), "{open}");
     assert!(!open.contains("as_user"), "{open}");
 }
 
@@ -1047,13 +1055,14 @@ fn make_resource_writes_endpoints_that_follow_its_options() {
     contains_all(
         &folder,
         &format!("{at}/get.rs"),
-        &["c.get(\"/order-lines/{id}\").allow_anonymous();"],
+        &["c.get(\"/order-lines/{id}\")\n", OPEN],
     );
     contains_all(
         &folder,
         &format!("{at}/list.rs"),
         &[
-            "c.get(\"/order-lines\").allow_anonymous();",
+            "c.get(\"/order-lines\")\n",
+            OPEN,
             "#[validate(range(min = 1, max = 100))]",
             "unwrap_or(20)",
         ],
@@ -1090,6 +1099,51 @@ fn make_resource_writes_endpoints_that_follow_its_options() {
         .collect();
     files.sort();
     assert_eq!(files, ["create.rs", "list.rs", "mod.rs"]);
+}
+
+#[test]
+fn an_endpoint_that_is_open_to_everyone_limits_how_often_one_address_calls_it() {
+    let folder = database_project("open-throttled");
+    make(&folder, "resource Tag label:string --anonymous");
+    make(&folder, "resource Post title:string --public-read");
+    for method in ["get", "post", "put", "patch", "delete"] {
+        let path = format!("open/{method}_it");
+        let arguments = ["add", &path, "--method", method, "--anonymous"];
+        succeeds(&folder, &arguments);
+    }
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    for (sources, expected) in [
+        (folder.join("src"), 5 + 2 + 5),
+        (examples.join("users-api/src"), 4),
+        (examples.join("remote-orders/shop/src"), 2),
+    ] {
+        let open: Vec<_> = disk(&sources)
+            .into_iter()
+            .filter(|(_, source)| source.contains(".allow_anonymous()"))
+            .collect();
+        assert_eq!(open.len(), expected, "{sources:?}");
+        for (file, source) in open {
+            assert!(source.contains(".throttle("), "{file:?}:\n{source}");
+        }
+    }
+
+    for (file, throttled) in [
+        ("tags/list", Some(300)),
+        ("tags/create", Some(30)),
+        ("tags/delete", Some(30)),
+        ("open/get_it", Some(300)),
+        ("open/patch_it", Some(30)),
+        ("posts/list", Some(300)),
+        ("posts/create", None),
+    ] {
+        let source = read(&folder, &format!("src/features/{file}.rs"));
+        let throttle =
+            throttled.map(|calls| format!(".throttle({calls}, Duration::from_secs(60))"));
+        match throttle {
+            Some(throttle) => assert!(source.contains(&throttle), "{file}:\n{source}"),
+            None => assert!(!source.contains("Duration"), "{file}:\n{source}"),
+        }
+    }
 }
 
 #[test]

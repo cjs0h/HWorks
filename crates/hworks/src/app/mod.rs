@@ -86,6 +86,7 @@ pub struct App {
     address: Option<Setting>,
     max_connections: Option<usize>,
     max_connections_per_address: Option<usize>,
+    max_body_memory: Option<usize>,
     layers: Vec<Wrapper>,
 }
 
@@ -120,6 +121,7 @@ impl Default for App {
             address: None,
             max_connections: None,
             max_connections_per_address: None,
+            max_body_memory: None,
             layers: Vec::new(),
         }
     }
@@ -375,6 +377,14 @@ impl App {
     // its /64. It has no effect with `trust_forwarded_for`, where every peer is a proxy.
     pub fn max_connections_per_address(mut self, max: usize) -> Self {
         self.max_connections_per_address = Some(max);
+        self
+    }
+
+    // How much memory request bodies may take while they are still arriving, by default 640 MiB or
+    // 80 times the largest `max_body`, whichever is more. One client address may take a tenth of
+    // it. Neither is ever less than the largest `max_body`. Uploads that are streamed do not count.
+    pub fn max_body_memory(mut self, bytes: usize) -> Self {
+        self.max_body_memory = Some(bytes);
         self
     }
 

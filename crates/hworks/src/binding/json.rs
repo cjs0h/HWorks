@@ -14,7 +14,7 @@ use super::de::{BindError, Node, Segment, key};
 const MAX_DEPTH: usize = 127;
 pub(super) const TOO_DEEP: &str = "is nested too deeply";
 
-pub(super) fn too_deep(json: &[u8]) -> bool {
+pub(crate) fn too_deep(json: &[u8]) -> bool {
     depth(json).0 > MAX_DEPTH
 }
 

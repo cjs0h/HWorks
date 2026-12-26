@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use crate::entities::note;
 use hworks::prelude::*;
 
@@ -17,7 +19,9 @@ impl Endpoint for ListNotes {
     type Response = Vec<NoteResponse>;
 
     fn configure(c: &mut Config<Self>) {
-        c.get("/notes").allow_anonymous();
+        c.get("/notes")
+            .allow_anonymous()
+            .throttle(300, Duration::from_secs(60));
     }
 
     async fn handle(&self, _: ()) -> Result<Vec<NoteResponse>> {

@@ -1,13 +1,13 @@
 // What travels between two applications: JSON over HTTP, and newline-delimited JSON for what
-// comes in parts. serde_json's compact form holds no newline.
+// comes in parts.
 
 use std::time::Duration;
 
 use axum::http::HeaderName;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use serde_json::error::Category;
 
+use crate::bus::JsonText;
 use crate::errors::Problem;
 
 pub(super) const PREFIX: &str = "/_hworks/remote";
@@ -42,7 +42,7 @@ pub(super) const ENVELOPE: usize = 1024;
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Frame {
-    Item(Value),
+    Item(JsonText),
     End,
     Refused,
     Error(Problem),
@@ -66,7 +66,7 @@ pub(super) struct Delivery {
     // How deep the call that published it was nested. A server that says nothing means 0.
     #[serde(default)]
     pub(super) depth: u32,
-    pub(super) payload: Value,
+    pub(super) payload: JsonText,
 }
 
 // Renews or confirms one claimed event.
@@ -86,6 +86,10 @@ pub(super) struct Done {
 pub(super) fn line(value: &impl Serialize) -> Vec<u8> {
     // Only values that are already JSON, numbers and text are written here.
     let mut line = serde_json::to_vec(value).unwrap_or_default();
+    // JSON that another application wrote may have some, and only between values.
+    for byte in line.iter_mut().filter(|byte| **byte == b'\n') {
+        *byte = b' ';
+    }
     line.push(b'\n');
     line
 }

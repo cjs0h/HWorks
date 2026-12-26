@@ -5,6 +5,7 @@ mod stream;
 mod testing;
 #[cfg(test)]
 mod tests;
+mod text;
 mod traits;
 
 use std::any::{Any, TypeId, type_name};
@@ -30,6 +31,7 @@ use tokio::time::{sleep, timeout};
 use crate::app::{App, Phase};
 use crate::errors::{ApiError, ErrorMaps, Result};
 use crate::log;
+use crate::pipeline::passed_on;
 use crate::services::inject::{Dependency, Provide, Scope};
 use crate::services::walk::short_name;
 use crate::services::{Services, Startup, Tasks, WeakStartup};
@@ -43,6 +45,7 @@ use seams::{CommandSender, Tap};
 use stream::{CAPACITY, Message, cut_off};
 pub use stream::{CommandStream, Sender};
 use testing::{FakeFn, FakeStreamFn, Records};
+pub(crate) use text::JsonText;
 pub use traits::{
     AnyCommand, Command, CommandHandler, CommandMiddleware, CommandNext, CommandOutcome, Event,
     EventHandler, StreamCommand, StreamHandler,
@@ -535,13 +538,13 @@ impl Core {
                 let payload = json(
                     format_args!("the command `{name}` cannot be written as JSON"),
                     ApiError::internal,
-                    || serde_json::to_value(&command),
+                    || JsonText::of(&command),
                 )?;
                 let result = sender.send(name, payload).await?;
                 json(
                     format_args!("the result of `{name}` cannot be read"),
                     ApiError::internal,
-                    || serde_json::from_value::<C::Output>(result),
+                    || result.read::<C::Output>(),
                 )
             };
             self.chain(
@@ -579,7 +582,7 @@ impl Core {
                 let payload = json(
                     format_args!("the command `{name}` cannot be written as JSON"),
                     ApiError::internal,
-                    || serde_json::to_value(&command),
+                    || JsonText::of(&command),
                 )?;
                 sender.stream(name, payload).await
             };
@@ -587,7 +590,7 @@ impl Core {
                 json(
                     format_args!("an item of `{}` cannot be read", C::NAME),
                     ApiError::internal,
-                    || serde_json::from_value::<C::Item>(item),
+                    || item.read::<C::Item>(),
                 )
             });
             self.pipe(depth, "the remote sender", name, work).await
@@ -618,15 +621,18 @@ impl Core {
         let (ready, started) = oneshot::channel();
         let chain = self.chain(who, name, work(Sender(items.clone()), ready));
         let core = self.clone();
-        self.tasks.spawn(DEPTH.scope(depth, async move {
-            // The handler may be built after the caller has let go of the bus.
-            let _core = core;
-            let unread = pin!(items.closed());
-            // Asked first, so that a handler nobody reads is dropped, not run on.
-            if let Either::Right((result, _)) = select(unread, chain).await {
-                let _ = items.send(Message::End(result)).await;
-            }
-        }));
+        self.tasks.spawn(DEPTH.scope(
+            depth,
+            passed_on(async move {
+                // The handler may be built after the caller has let go of the bus.
+                let _core = core;
+                let unread = pin!(items.closed());
+                // Asked first, so that a handler nobody reads is dropped, not run on.
+                if let Either::Right((result, _)) = select(unread, chain).await {
+                    let _ = items.send(Message::End(result)).await;
+                }
+            }),
+        ));
         if started.await.is_ok() {
             return Ok(CommandStream::receive(receiver));
         }
@@ -654,27 +660,30 @@ impl Core {
                 let run = (def.run)(Scope::detached(services.clone()), event.clone());
                 let mut cut = CutOff(Some((name, cut_offs.clone())));
                 let held = (self.clone(), places.split(1));
-                self.tasks.spawn(DEPTH.scope(depth, async move {
-                    // The core, and the run's place, until the handler is done.
-                    let _held = held;
-                    let result = guarded(who, name, run).await;
-                    cut.finished();
-                    result.inspect_err(|error| {
-                        if refused(error) {
-                            return;
-                        }
-                        if let Some(since) = failures::FAILED.due(who) {
-                            let who = short_name(who);
-                            let why = match json_fault(error) {
-                                Some(fault) => format!("JSON {fault}"),
-                                None => format!("{error:?}"),
-                            };
-                            log::error(&format!(
-                                "the event handler `{who}` failed on `{name}`: {why}{since}"
-                            ));
-                        }
-                    })
-                }))
+                self.tasks.spawn(DEPTH.scope(
+                    depth,
+                    passed_on(async move {
+                        // The core, and the run's place, until the handler is done.
+                        let _held = held;
+                        let result = guarded(who, name, run).await;
+                        cut.finished();
+                        result.inspect_err(|error| {
+                            if refused(error) {
+                                return;
+                            }
+                            if let Some(since) = failures::FAILED.due(who) {
+                                let who = short_name(who);
+                                let why = match json_fault(error) {
+                                    Some(fault) => format!("JSON {fault}"),
+                                    None => format!("{error:?}"),
+                                };
+                                log::error(&format!(
+                                    "the event handler `{who}` failed on `{name}`: {why}{since}"
+                                ));
+                            }
+                        })
+                    }),
+                ))
             })
             .collect()
     }
@@ -739,7 +748,7 @@ impl Bus {
                     let payload = json(
                         format_args!("the event `{}` cannot be written as JSON", E::NAME),
                         ApiError::internal,
-                        || serde_json::to_value(&*event),
+                        || JsonText::of(&*event),
                     )?;
                     let passed = timeout(TAP_TIME, tap(payload)).await;
                     passed.unwrap_or_else(|_| {

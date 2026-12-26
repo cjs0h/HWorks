@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use futures_util::future::{BoxFuture, join_all};
-use serde_json::Value;
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
 use super::registry::{ByName, registered};
 use super::{
-    AnyCommand, Bus, Command, CommandStream, Core, DEEPEST, DEPTH, Event, Limit, PANICKED, Refused,
-    Remote, Sender, StreamCommand, carried, fault, json, lock, no_handler, read, settle, write,
+    AnyCommand, Bus, Command, CommandStream, Core, DEEPEST, DEPTH, Event, JsonText, Limit,
+    PANICKED, Refused, Remote, Sender, StreamCommand, carried, fault, json, lock, no_handler, read,
+    settle, write,
 };
 use crate::app::Model;
 use crate::errors::{ApiError, Result, StartupError};
@@ -25,22 +25,26 @@ use crate::services::walk::short_name;
 
 // Takes over `send` and `stream` for one command, such as a call to another service.
 pub(crate) trait CommandSender: Send + Sync + 'static {
-    fn send(&self, name: &'static str, payload: Value) -> BoxFuture<'static, Result<Value>>;
+    fn send(&self, name: &'static str, payload: JsonText) -> BoxFuture<'static, Result<JsonText>>;
 
     // A command that waited in a job queue, whose own time limit bounds it.
-    fn send_queued(&self, name: &'static str, payload: Value) -> BoxFuture<'static, Result<Value>> {
+    fn send_queued(
+        &self,
+        name: &'static str,
+        payload: JsonText,
+    ) -> BoxFuture<'static, Result<JsonText>> {
         self.send(name, payload)
     }
 
     fn stream(
         &self,
         name: &'static str,
-        payload: Value,
-    ) -> BoxFuture<'static, Result<CommandStream<Value>>>;
+        payload: JsonText,
+    ) -> BoxFuture<'static, Result<CommandStream<JsonText>>>;
 }
 
 // Receives every published event of one name, next to the local handlers.
-pub(crate) type Tap = Arc<dyn Fn(Value) -> BoxFuture<'static, Result<()>> + Send + Sync>;
+pub(crate) type Tap = Arc<dyn Fn(JsonText) -> BoxFuture<'static, Result<()>> + Send + Sync>;
 
 // How long a chain of calls and events led to this task: 0 outside every handler. A call that
 // leaves the process takes it along.
@@ -140,33 +144,33 @@ fn gone() -> StartupError {
 }
 
 // A command from its JSON.
-fn decoded<C: AnyCommand>(payload: Value) -> Result<C> {
+fn decoded<C: AnyCommand>(payload: JsonText) -> Result<C> {
     json(
         format_args!("the payload is not a valid `{}`", C::NAME),
         ApiError::bad_request,
-        || serde_json::from_value(payload),
+        || payload.read(),
     )
 }
 
 pub(super) fn send_json<C: Command>(
     core: Arc<Core>,
-    payload: Value,
-) -> BoxFuture<'static, Result<Value>> {
+    payload: JsonText,
+) -> BoxFuture<'static, Result<JsonText>> {
     Box::pin(async move {
         let command: C = decoded(payload)?;
         let result = core.execute(command).await?;
         json(
             format_args!("the result of `{}` cannot be written as JSON", C::NAME),
             ApiError::internal,
-            || serde_json::to_value(result),
+            || JsonText::of(&result),
         )
     })
 }
 
 pub(super) fn stream_json<C: StreamCommand>(
     core: Arc<Core>,
-    payload: Value,
-) -> BoxFuture<'static, Result<CommandStream<Value>>> {
+    payload: JsonText,
+) -> BoxFuture<'static, Result<CommandStream<JsonText>>> {
     Box::pin(async move {
         let command: C = decoded(payload)?;
         let items = core.open(command).await?;
@@ -175,7 +179,7 @@ pub(super) fn stream_json<C: StreamCommand>(
             json(
                 format_args!("an item of `{}` cannot be written as JSON", C::NAME),
                 ApiError::internal,
-                || serde_json::to_value(item),
+                || JsonText::of(&item),
             )
         })))
     })
@@ -185,8 +189,8 @@ pub(super) fn stream_json<C: StreamCommand>(
 // `answer` is polled, inside the middleware.
 pub(super) fn relay<T: Send + 'static>(
     name: &'static str,
-    answer: impl Future<Output = Result<CommandStream<Value>>> + Send + 'static,
-    convert: fn(Value) -> Result<T>,
+    answer: impl Future<Output = Result<CommandStream<JsonText>>> + Send + 'static,
+    convert: fn(JsonText) -> Result<T>,
 ) -> impl FnOnce(Sender<T>, oneshot::Sender<()>) -> BoxFuture<'static, Result<()>> {
     move |out, ready| {
         Box::pin(carried("the remote sender", name, async move {
@@ -270,7 +274,7 @@ impl Bus {
     // Passes on every published `E`. Refused for a name that another event has.
     pub(crate) fn set_tap<E: Event>(
         &self,
-        tap: impl Fn(Value) -> BoxFuture<'static, Result<()>> + Send + Sync + 'static,
+        tap: impl Fn(JsonText) -> BoxFuture<'static, Result<()>> + Send + Sync + 'static,
     ) -> std::result::Result<(), StartupError> {
         let core = self.core().map_err(|_| gone())?;
         core.claim::<E>("event", E::NAME)
@@ -280,16 +284,20 @@ impl Bus {
     }
 
     // Runs a command from its name and JSON, as `send` would.
-    pub(crate) async fn send_by_name(&self, name: &str, payload: Value) -> Result<Value> {
+    pub(crate) async fn send_by_name(&self, name: &str, payload: JsonText) -> Result<JsonText> {
         self.run_by_name(name, payload, false).await
     }
 
     // As `send_by_name`, for a command that waited in a job queue.
-    pub(crate) async fn send_queued_by_name(&self, name: &str, payload: Value) -> Result<Value> {
+    pub(crate) async fn send_queued_by_name(
+        &self,
+        name: &str,
+        payload: JsonText,
+    ) -> Result<JsonText> {
         self.run_by_name(name, payload, true).await
     }
 
-    async fn run_by_name(&self, name: &str, payload: Value, queued: bool) -> Result<Value> {
+    async fn run_by_name(&self, name: &str, payload: JsonText, queued: bool) -> Result<JsonText> {
         let core = self.core()?;
         let result = match core.by_name(name) {
             Some(ByName::Send(run)) => run(core.clone(), payload).await,
@@ -320,8 +328,8 @@ impl Bus {
     pub(crate) async fn stream_by_name(
         &self,
         name: &str,
-        payload: Value,
-    ) -> Result<CommandStream<Value>> {
+        payload: JsonText,
+    ) -> Result<CommandStream<JsonText>> {
         let core = self.core()?;
         let result = match core.by_name(name) {
             Some(ByName::Stream(run)) => run(core.clone(), payload).await,
@@ -352,7 +360,7 @@ impl Bus {
     // Runs the local handlers of an event from its name and JSON, and fails unless all of
     // them succeeded, with an error that has been logged. Dropping it stops them. Taps are left
     // out, so that a received event is not passed on again.
-    pub(crate) async fn deliver(&self, name: &str, payload: Value) -> Result<()> {
+    pub(crate) async fn deliver(&self, name: &str, payload: JsonText) -> Result<()> {
         let core = self.core()?;
         let Some((&name, id)) = core.event_names.get_key_value(name) else {
             return Ok(());

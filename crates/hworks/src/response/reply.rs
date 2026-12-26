@@ -130,7 +130,7 @@ pub(crate) fn error_reply(maps: &ErrorMaps, error: ApiError) -> Reply {
     let error = maps.apply(error);
     // The bus logs its refusals itself, and not each of them.
     let logged = error.status().is_server_error() || error.cause().is_some();
-    if logged && !crate::bus::refused(&error) {
+    if logged && !error.is_logged() && !crate::bus::refused(&error) {
         let mut message = format!("{}", error.status());
         // Not the detail either: the application may have made it of serde's text.
         if let Some(fault) = crate::bus::json_fault(&error) {

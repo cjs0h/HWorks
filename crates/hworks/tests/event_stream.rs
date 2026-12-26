@@ -554,6 +554,24 @@ async fn a_producer_with_nothing_to_send_ends_after_the_client_leaves() {
     assert!(left.elapsed() <= Duration::from_secs(6));
 }
 
+// It has the headers of a `GET`, and nobody reads the events.
+#[tokio::test]
+async fn a_head_request_starts_no_producer() {
+    let (app, mut told) = start().await;
+    let headers = async |method: Method| {
+        let request = Request::builder().method(method).uri("/idle");
+        let request = request.body(Body::empty()).unwrap();
+        let response = app.router().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), 200);
+        response.headers().clone()
+    };
+    let asked = headers(Method::HEAD).await;
+    // What the producer holds is dropped at once, not five seconds after the client has left.
+    assert_eq!(told.0.try_recv().unwrap(), "dropped");
+    assert_eq!(told.1.load(Ordering::SeqCst), 0);
+    assert_eq!(asked, headers(Method::GET).await);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_slow_client_slows_the_producer() {
     let (app, told) = start().await;

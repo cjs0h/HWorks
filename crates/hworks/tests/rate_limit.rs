@@ -401,7 +401,7 @@ fn answers_meanwhile(app: TestApp) -> bool {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_full_table_forgets_the_oldest_window_and_turns_nobody_away() {
+async fn a_full_table_turns_nobody_away_and_still_counts_who_made_room() {
     let log = Log::default();
     let _guard = tracing::subscriber::set_default(log.clone());
     let app = TestApp::new(app()).await;
@@ -427,7 +427,7 @@ async fn a_full_table_forgets_the_oldest_window_and_turns_nobody_away() {
 
     assert_eq!(get("late").await, 200, "a new client is never turned away");
     assert_eq!(get("second").await, 429, "still counted");
-    assert_eq!(get("first").await, 200, "forgotten to make room");
+    assert_eq!(get("first").await, 429, "still counted when it made room");
     assert_eq!(get("later").await, 200);
 
     let warnings = log.0.lock().unwrap();

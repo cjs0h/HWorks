@@ -17,6 +17,20 @@ pub(crate) struct Hashes {
     pub(crate) family: TokenHash,
 }
 
+// How long tokens are valid, and the sign-in that they are of, however often it is renewed.
+#[derive(Clone, Copy)]
+pub(crate) struct Lifetime {
+    pub(crate) token: Duration,
+    pub(crate) sign_in: Option<Duration>,
+}
+
+// A record that `begin` has marked.
+pub(crate) struct Begun {
+    pub(crate) user_id: String,
+    // How long ago its user signed in. 0.1.1 wrote no time of that.
+    pub(crate) age: Option<Duration>,
+}
+
 // A record is active until `begin` marks it as redeeming, and only a redeeming record can be
 // replaced. User ids are at most `MAX_USER_ID` bytes: `Tokens` refuses longer ones. Each change
 // is one atomic step, so that in SQL it is one statement with a row count. Only the store says
@@ -41,7 +55,7 @@ pub(crate) trait TokenStore: Send + Sync {
         &'a self,
         hash: TokenHash,
         user_id: &'a str,
-    ) -> BoxFuture<'a, Result<Option<String>, ApiError>>;
+    ) -> BoxFuture<'a, Result<Option<Begun>, ApiError>>;
 
     // The user id as stored, where `hash` and `user_id` match and the record has not expired,
     // whether or not it is redeeming. Changes nothing.
@@ -51,13 +65,14 @@ pub(crate) trait TokenStore: Send + Sync {
         user_id: &'a str,
     ) -> BoxFuture<'a, Result<Option<String>, ApiError>>;
 
-    // Turns the redeeming record `old` into an active one for `new` that expires `lifetime`
-    // from now, and remembers `old` as used now. False if there is none, as after `revoke`.
+    // Turns the redeeming record `old` into an active one for `new` that expires when the token
+    // or the sign-in does, whichever is first, and remembers `old` as used now. False if there is
+    // none, as after `revoke`.
     fn replace<'a>(
         &'a self,
         old: TokenHash,
         new: Hashes,
-        lifetime: Duration,
+        lifetime: Lifetime,
     ) -> BoxFuture<'a, Result<bool, ApiError>>;
 
     // Deletes the user's record of the family of `used` if that token was used before, unless
@@ -100,6 +115,10 @@ pub(super) fn millis(duration: Duration) -> i64 {
         .min(i64::MAX / 2)
 }
 
+pub(super) fn duration(millis: i64) -> Duration {
+    Duration::from_millis(u64::try_from(millis).unwrap_or_default())
+}
+
 // The most expired records removed at once.
 pub(super) const BATCH: usize = 1000;
 
@@ -132,6 +151,7 @@ struct Held {
 
 struct Record {
     user_id: String,
+    signed_in_at: i64,
     expires_at: i64,
     redeeming_since: Option<i64>,
     family: TokenHash,
@@ -244,6 +264,7 @@ impl TokenStore for MemoryStore {
             held.make_room(user_id, now)?;
             let record = Record {
                 user_id: user_id.to_owned(),
+                signed_in_at: now,
                 expires_at: now + millis(lifetime),
                 redeeming_since: None,
                 family: new.family,
@@ -258,7 +279,7 @@ impl TokenStore for MemoryStore {
         &'a self,
         hash: TokenHash,
         user_id: &'a str,
-    ) -> BoxFuture<'a, Result<Option<String>, ApiError>> {
+    ) -> BoxFuture<'a, Result<Option<Begun>, ApiError>> {
         Box::pin(async move {
             let (mut held, now) = self.held();
             held.drop_expired(now);
@@ -269,7 +290,10 @@ impl TokenStore for MemoryStore {
                         && record.expires_at > now =>
                 {
                     record.redeeming_since = Some(now);
-                    Some(record.user_id.clone())
+                    Some(Begun {
+                        user_id: record.user_id.clone(),
+                        age: Some(duration(now - record.signed_in_at)),
+                    })
                 }
                 _ => None,
             })
@@ -296,7 +320,7 @@ impl TokenStore for MemoryStore {
         &'a self,
         old: TokenHash,
         new: Hashes,
-        lifetime: Duration,
+        lifetime: Lifetime,
     ) -> BoxFuture<'a, Result<bool, ApiError>> {
         Box::pin(async move {
             let (mut held, now) = self.held();
@@ -305,9 +329,14 @@ impl TokenStore for MemoryStore {
                 return Ok(false);
             }
             if let Some(record) = held.remove(&old) {
+                let signed_in_at = record.signed_in_at;
+                let ends = lifetime
+                    .sign_in
+                    .map(|sign_in| signed_in_at + millis(sign_in));
                 let record = Record {
                     user_id: record.user_id,
-                    expires_at: now + millis(lifetime),
+                    signed_in_at,
+                    expires_at: (now + millis(lifetime.token)).min(ends.unwrap_or(i64::MAX)),
                     redeeming_since: None,
                     family: new.family,
                     previous: Some((old, now)),
@@ -406,6 +435,13 @@ mod tests {
         Duration::from_secs(seconds)
     }
 
+    fn lasting(token: Duration) -> Lifetime {
+        Lifetime {
+            token,
+            sign_in: None,
+        }
+    }
+
     fn assert_empty(store: &MemoryStore) {
         let held = store.held().0;
         assert!(held.records.is_empty());
@@ -452,11 +488,19 @@ mod tests {
         assert_eq!(store.held().0.expiries.len(), 3);
 
         assert!(now_of(store.begin([2; 32], "ben")).is_some());
-        assert!(now_of(store.replace([2; 32], alone([5; 32]), secs(30))));
+        assert!(now_of(store.replace(
+            [2; 32],
+            alone([5; 32]),
+            lasting(secs(30))
+        )));
         assert_eq!(store.held().0.records.len(), 3);
-        assert!(!now_of(store.replace([2; 32], alone([6; 32]), HOUR)));
+        assert!(!now_of(store.replace(
+            [2; 32],
+            alone([6; 32]),
+            lasting(HOUR)
+        )));
         assert!(
-            !now_of(store.replace([3; 32], alone([6; 32]), HOUR)),
+            !now_of(store.replace([3; 32], alone([6; 32]), lasting(HOUR))),
             "not begun"
         );
 

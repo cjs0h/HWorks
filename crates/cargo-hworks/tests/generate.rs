@@ -598,7 +598,8 @@ fn header_keys_are_options_named_after_their_schemes() {
 #[test]
 fn documents_without_header_keys_have_no_key_support() {
     for code in [api().code, hostile().code] {
-        for absent in ["keys?:", "attach(", "$KEYS", "redirect", "//#"] {
+        has(&code, r#"redirect: "error""#);
+        for absent in ["keys?:", "attach(", "$KEYS", "//#"] {
             assert!(!code.contains(absent), "{absent}");
         }
     }

@@ -15,7 +15,6 @@ use axum::http::{HeaderValue, Request, StatusCode};
 use futures_util::future::BoxFuture;
 use futures_util::{Stream, StreamExt, stream};
 use serde::Serialize;
-use serde_json::Value;
 use subtle::ConstantTimeEq;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tower::ServiceExt;
@@ -30,7 +29,7 @@ use super::{
 };
 use crate::app::{App, Phase};
 use crate::bus::seams::{CommandSender, depth, refused_elsewhere};
-use crate::bus::{AnyCommand, Bus, CommandStream};
+use crate::bus::{AnyCommand, Bus, CommandStream, JsonText};
 use crate::errors::{ApiError, BoxError, Problem, Result, StartupError};
 use crate::log;
 use crate::services::Startup;
@@ -431,7 +430,7 @@ impl Target {
         ))
     }
 
-    async fn call(&self, name: &str, payload: Value) -> Result<Value> {
+    async fn call(&self, name: &str, payload: JsonText) -> Result<JsonText> {
         let deadline = after(self.timeout);
         let answer = self
             .post(&format!("{COMMANDS}{name}"), json(&payload), deadline)
@@ -456,7 +455,7 @@ impl Target {
     // A command from a job queue. Nothing bounds how long its handler may take but the job's
     // own time limit, which drops this call: the other application says that it is still at
     // work, and its silence ends the call.
-    async fn call_queued(&self, name: &str, payload: Value) -> Result<Value> {
+    async fn call_queued(&self, name: &str, payload: JsonText) -> Result<JsonText> {
         let deadline = after(self.timeout);
         let answer = self
             .post(&format!("{QUEUED}{name}"), json(&payload), deadline)
@@ -521,8 +520,8 @@ impl Target {
     async fn open(
         self: Arc<Self>,
         name: &'static str,
-        payload: Value,
-    ) -> Result<CommandStream<Value>> {
+        payload: JsonText,
+    ) -> Result<CommandStream<JsonText>> {
         let deadline = after(self.timeout);
         let answer = self
             .post(&format!("{STREAMS}{name}"), json(&payload), deadline)
@@ -540,7 +539,7 @@ impl Target {
         self: Arc<Self>,
         name: &'static str,
         body: Incoming,
-    ) -> impl Stream<Item = Result<Value>> + Send + 'static {
+    ) -> impl Stream<Item = Result<JsonText>> + Send + 'static {
         let lines = self.lines();
         stream::unfold(Some((body, lines)), move |state| {
             let target = self.clone();
@@ -650,12 +649,16 @@ pub(super) fn send_to<C: AnyCommand>(bus: &Bus, target: Arc<Target>) -> Result<(
 }
 
 impl CommandSender for Calls {
-    fn send(&self, name: &'static str, payload: Value) -> BoxFuture<'static, Result<Value>> {
+    fn send(&self, name: &'static str, payload: JsonText) -> BoxFuture<'static, Result<JsonText>> {
         let target = self.0.clone();
         Box::pin(async move { target.call(name, payload).await })
     }
 
-    fn send_queued(&self, name: &'static str, payload: Value) -> BoxFuture<'static, Result<Value>> {
+    fn send_queued(
+        &self,
+        name: &'static str,
+        payload: JsonText,
+    ) -> BoxFuture<'static, Result<JsonText>> {
         let target = self.0.clone();
         Box::pin(async move { target.call_queued(name, payload).await })
     }
@@ -663,8 +666,8 @@ impl CommandSender for Calls {
     fn stream(
         &self,
         name: &'static str,
-        payload: Value,
-    ) -> BoxFuture<'static, Result<CommandStream<Value>>> {
+        payload: JsonText,
+    ) -> BoxFuture<'static, Result<CommandStream<JsonText>>> {
         Box::pin(self.0.clone().open(name, payload))
     }
 }

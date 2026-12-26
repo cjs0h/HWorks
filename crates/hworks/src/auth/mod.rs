@@ -33,7 +33,9 @@ pub trait Authenticator: Send + Sync + 'static {
     fn applies(&self, head: &RequestHead) -> bool;
 
     // `Ok(None)` is bad or expired credentials. `Err` means the check could not be made, and
-    // then the request fails even on an anonymous endpoint.
+    // then the request fails even on an anonymous endpoint. Leave out claims that change with each
+    // token, other than `exp`, `iat`, `nbf` and `jti`: with one of them, a retry of an idempotent
+    // request that has a new token is refused.
     fn authenticate(
         &self,
         head: &RequestHead,

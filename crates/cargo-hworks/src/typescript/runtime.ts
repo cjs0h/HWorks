@@ -137,17 +137,18 @@ function connect(options: ClientOptions, credentials?: "include") {
     return attached;
   }
 
+//#end
   const refusingRedirects: typeof fetch = async (input, init) => {
     try {
       return await transport(input, { ...init, redirect: "error" });
     } catch (error) {
       const cause = error instanceof Error ? error.cause : undefined;
       if (!(cause instanceof Error) || cause.message !== "unexpected redirect") throw error;
-      throw new TypeError("a redirect was refused because the call sends a key", { cause: error });
+      const why = "a redirect was refused because the call sends a body or headers of its own";
+      throw new TypeError(`${why}: set baseUrl to the address that answers`, { cause: error });
     }
   };
 
-//#end
   async function problem(response: Response): Promise<Problem> {
     try {
       const body: unknown = await response.json();
@@ -163,22 +164,19 @@ function connect(options: ClientOptions, credentials?: "include") {
     for (const [name, property] of operation.headers ?? []) {
       for (const value of values(read(request, property))) headers.append(name, text(value));
     }
-//#keys
-    const called = operation.keys?.some(([, header]) => headers.has(header)) ?? false;
-//#end
     if (operation.idempotent) {
       headers.set("Idempotency-Key", given?.idempotencyKey ?? crypto.randomUUID());
     }
     const body = operation.body ? encode(operation.body, request, headers) : null;
     if (operation.bearer) await authorize(headers);
+    let sends = body !== null;
 //#keys
-    const keyed = (await attach(operation.keys ?? [], headers)) || called;
+    if (await attach(operation.keys ?? [], headers)) sends = true;
 //#end
-//#keys
-    const response = await (keyed ? refusingRedirects : transport)(url, {
-//#else
-    const response = await transport(url, {
-//#end
+    headers.forEach((_, name) => {
+      sends ||= name !== "authorization";
+    });
+    const response = await (sends ? refusingRedirects : transport)(url, {
       method: operation.method,
       headers,
       body,

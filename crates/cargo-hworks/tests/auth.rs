@@ -115,6 +115,11 @@ fn make_auth_adds_accounts_to_a_project_and_only_once() {
     ] {
         assert!(main.contains(added), "{added}: {main}");
     }
+    let settings = &after[Path::new("src/features/auth/mod.rs")];
+    assert!(
+        settings.contains(".sign_in_valid_for(Duration::from_secs(90 * 24 * 60 * 60))"),
+        "{settings}"
+    );
     // The accounts and the hashing are HWorks': the project needs no crate of its own.
     assert_eq!(
         after[Path::new("Cargo.toml")],

@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use hworks::prelude::*;
 
 use crate::entities::user::Users;
@@ -15,6 +17,7 @@ impl Endpoint for RefreshToken {
     fn configure(c: &mut Config<Self>) {
         c.post("/auth/refresh")
             .allow_anonymous()
+            .throttle(60, Duration::from_secs(60))
             .summary("Trade a refresh token for a new pair");
     }
 

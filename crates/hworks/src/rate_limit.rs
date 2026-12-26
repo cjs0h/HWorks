@@ -19,6 +19,9 @@ use crate::pipeline::{BeforeAuth, BeforeRequest};
 use crate::testing::{TestApp, TestRequest};
 
 const MAX_CLIENTS: usize = 100_000;
+// The places for what is left of clients that made room for others: 4 MiB for an endpoint that has
+// had to forget one.
+const TRACES: usize = 1 << 17;
 const FORWARDED_FOR: &str = "x-forwarded-for";
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
 const PROXY_AGAIN: Duration = Duration::from_secs(60);
@@ -48,17 +51,27 @@ enum Client {
     Header(u64),
 }
 
+#[derive(Clone, Copy)]
 struct Window {
     start: Instant,
     count: u32,
 }
 
+// The window of a client that made room for another, under the hash of the client.
+struct Trace {
+    client: u64,
+    window: Window,
+}
+
 // The clients of one endpoint. `order` holds the same clients, oldest window first, which is
-// also the order in which the windows end.
+// also the order in which the windows end, but for those of clients that came back.
 struct Counters {
     length: Duration,
     windows: HashMap<Client, Window>,
     order: VecDeque<Client>,
+    // Empty until a client has to make room. Anyone can invent a hundred thousand clients, and
+    // would otherwise start anew after that.
+    traces: Vec<Option<Trace>>,
     eviction_logged: Option<Instant>,
 }
 
@@ -68,13 +81,46 @@ impl Counters {
             length,
             windows: HashMap::new(),
             order: VecDeque::new(),
+            traces: Vec::new(),
             eviction_logged: None,
         }
     }
 
+    // The window lasts from its start until just before its length has passed.
+    fn lasts(&self, window: &Window, now: Instant) -> bool {
+        now.duration_since(window.start) < self.length
+    }
+
+    fn trace(&self, client: &Client) -> (u64, usize) {
+        // Seeded at random, so that nobody can tell which clients share a place.
+        let hash = self.windows.hasher().hash_one(client);
+        (hash, hash as usize % TRACES)
+    }
+
+    // Of two clients that share a place, the one nearer to its limit keeps it.
+    fn leave_trace(&mut self, client: &Client, window: Window, now: Instant) {
+        if self.traces.is_empty() {
+            self.traces.resize_with(TRACES, || None);
+        }
+        let (client, place) = self.trace(client);
+        let taken = self.traces[place].as_ref().is_some_and(|other| {
+            let more = other.window.count >= window.count;
+            other.client != client && more && self.lasts(&other.window, now)
+        });
+        if !taken {
+            self.traces[place] = Some(Trace { client, window });
+        }
+    }
+
+    fn traced(&self, client: &Client, now: Instant) -> Option<Window> {
+        let (client, place) = self.trace(client);
+        let trace = self.traces.get(place)?.as_ref()?;
+        (trace.client == client && self.lasts(&trace.window, now)).then_some(trace.window)
+    }
+
     fn drop_finished(&mut self, now: Instant) {
         while let Some(oldest) = self.order.front() {
-            if now.duration_since(self.windows[oldest].start) < self.length {
+            if self.lasts(&self.windows[oldest], now) {
                 break;
             }
             self.windows.remove(oldest);
@@ -87,22 +133,32 @@ impl Counters {
     fn hit(&mut self, client: Client, hits: u32) -> Result<bool, Duration> {
         let now = Instant::now();
         self.drop_finished(now);
-        if let Some(window) = self.windows.get_mut(&client) {
-            if window.count >= hits {
-                return Err(self.length.saturating_sub(now.duration_since(window.start)));
-            }
-            window.count = window.count.saturating_add(1);
+        let known = self.windows.get(&client).copied();
+        let held = known.is_some();
+        // One that came back may have ended behind others that have not.
+        let window = known
+            .filter(|window| self.lasts(window, now))
+            .or_else(|| self.traced(&client, now));
+        let mut window = window.unwrap_or(Window {
+            start: now,
+            count: 0,
+        });
+        if window.count >= hits {
+            return Err(self.length.saturating_sub(now.duration_since(window.start)));
+        }
+        window.count = window.count.saturating_add(1);
+        if held {
+            self.windows.insert(client, window);
             return Ok(false);
         }
         // A new client is never turned away: the window that ends soonest makes room.
         let full = self.windows.len() >= MAX_CLIENTS;
-        if full && let Some(oldest) = self.order.pop_front() {
-            self.windows.remove(&oldest);
+        if full
+            && let Some(oldest) = self.order.pop_front()
+            && let Some(window) = self.windows.remove(&oldest)
+        {
+            self.leave_trace(&oldest, window, now);
         }
-        let window = Window {
-            start: now,
-            count: 1,
-        };
         self.windows.insert(client.clone(), window);
         self.order.push_back(client);
         Ok(full)
@@ -245,6 +301,18 @@ pub(crate) fn network(address: IpAddr) -> IpAddr {
         v6.into()
     } else {
         Ipv6Addr::from_bits(bits & (u128::MAX << 64)).into()
+    }
+}
+
+// The site a client's network is of: whoever has one has up to 65,536 networks to call from. An
+// Internet provider may have as many customers in it, so this is only for what a site must not
+// fill, and not for how often one of them may call.
+pub(crate) fn site(network: IpAddr) -> IpAddr {
+    match network {
+        IpAddr::V6(v6) if !v6.is_unicast_link_local() => {
+            Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 80)).into()
+        }
+        network => network,
     }
 }
 
@@ -446,6 +514,8 @@ pub(crate) fn install(mut app: App) -> App {
 // What no request can show: the memory behind the counters, and a lock left poisoned.
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use axum::http::Method;
 
     use super::*;
@@ -592,6 +662,45 @@ mod tests {
             before.elapsed() < Duration::from_secs(1),
             "the sweeper stops"
         );
+    }
+
+    // Whoever has used up a limit cannot have that forgotten by making up clients.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_made_room_for_others_is_still_counted() {
+        let mut counters = Counters::new(LENGTH);
+        let invented = Cell::new(1000);
+        let crowd = |counters: &mut Counters| {
+            for _ in 0..MAX_CLIENTS + 1 {
+                invented.set(invented.get() + 1);
+                assert!(counters.hit(client(invented.get()), 3).is_ok());
+            }
+        };
+        for (n, hits) in [(1, 3), (2, 2)] {
+            for _ in 0..hits {
+                assert!(counters.hit(client(n), 3).is_ok());
+            }
+        }
+        tokio::time::advance(Duration::from_secs(4)).await;
+        for _ in 0..3 {
+            crowd(&mut counters);
+            assert!(!counters.windows.contains_key(&client(1)));
+            assert_eq!(counters.hit(client(1), 3), Err(Duration::from_secs(6)));
+        }
+        // The other has one call left.
+        assert!(counters.hit(client(2), 3).is_ok());
+        assert_eq!(counters.hit(client(2), 3), Err(Duration::from_secs(6)));
+        assert_eq!(counters.windows.len(), MAX_CLIENTS);
+        assert_eq!(counters.traces.len(), TRACES);
+        assert!(size_of::<Option<Trace>>() <= 32);
+
+        // Both windows end when they would have, though one is behind younger ones by now.
+        tokio::time::advance(Duration::from_secs(6)).await;
+        for n in [1, 2] {
+            for _ in 0..3 {
+                assert!(counters.hit(client(n), 3).is_ok(), "{n}");
+            }
+            assert_eq!(counters.hit(client(n), 3), Err(LENGTH), "{n}");
+        }
     }
 
     #[test]

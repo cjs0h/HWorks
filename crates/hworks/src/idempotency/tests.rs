@@ -54,16 +54,20 @@ pub(super) fn ticket(caller: u8, key: u8, request: u8) -> Ticket {
     Ticket {
         id: id(key),
         caller: id(caller),
+        site: None,
         request: id(request),
         owner: [0; 16],
         keep: HOUR,
     }
 }
 
-// A store whose whole room any one caller may take.
-fn shared(records: usize, bytes: usize) -> MemoryStore {
-    let cap = Cap { records, bytes };
-    MemoryStore::new(cap, cap)
+// A store with this much room for one caller, and more than enough for the others.
+fn roomy(records: usize, bytes: usize) -> MemoryStore {
+    let total = Cap {
+        records: 100 * records,
+        bytes: 100 * bytes,
+    };
+    MemoryStore::new(total, Cap { records, bytes })
 }
 
 pub(super) async fn claim_of(store: &impl Store, caller: u8, key: u8, request: u8) -> Claim {
@@ -272,7 +276,11 @@ async fn only_the_owner_of_a_claim_changes_it() {
 
 #[tokio::test(start_paused = true)]
 async fn a_full_store_refuses_new_keys_and_drops_none_it_holds() {
-    let store = shared(2, 1000);
+    let two = Cap {
+        records: 2,
+        bytes: 1000,
+    };
+    let store = MemoryStore::new(two, two);
     claim_of(&store, 1, 1, 1).await;
     claim_of(&store, 2, 2, 2).await;
     assert!(matches!(claim_of(&store, 3, 3, 3).await, Claim::Full));
@@ -286,7 +294,7 @@ async fn a_full_store_refuses_new_keys_and_drops_none_it_holds() {
 
 #[tokio::test(start_paused = true)]
 async fn the_bytes_held_are_capped_too() {
-    caps_the_bytes_held(&shared(10, 100)).await;
+    caps_the_bytes_held(&roomy(10, 100)).await;
 }
 
 // Its time passes while the request runs, so that the record is gone when it finishes.
@@ -307,7 +315,7 @@ async fn the_outcome_of_a_claim_that_was_removed_is_kept() {
 
 #[tokio::test]
 async fn storing_again_for_a_key_does_not_count_its_bytes_twice() {
-    let store = shared(10, 200);
+    let store = roomy(10, 200);
     claim(&store, 1, 1).await;
     finish(&store, 1, outcome(100)).await;
     finish(&store, 1, outcome(100)).await;
@@ -381,6 +389,86 @@ async fn one_caller_may_hold_ten_thousand_keys_of_the_store_in_memory() {
     assert!(matches!(claim, Claim::Full));
     let claim = store.claim(key(2, 10_001)).await.unwrap();
     assert!(matches!(claim, Claim::Started));
+}
+
+// A store as large as the default one, but for the zeros.
+fn small() -> MemoryStore {
+    let total = Cap {
+        records: 1000,
+        bytes: 64_000,
+    };
+    let per_caller = Cap {
+        records: 100,
+        bytes: 8000,
+    };
+    MemoryStore::new(total, per_caller)
+}
+
+// How many new keys this caller gets before it is refused one.
+async fn keys_for(store: &MemoryStore, caller: u16, anonymous: bool) -> usize {
+    for key in 0u16.. {
+        let mut ticket = ticket(0, 0, 0);
+        ticket.caller[..2].copy_from_slice(&caller.to_be_bytes());
+        ticket.site = anonymous.then_some(ticket.caller);
+        ticket.id[..2].copy_from_slice(&caller.to_be_bytes());
+        ticket.id[2..4].copy_from_slice(&key.to_be_bytes());
+        match store.claim(ticket).await.unwrap() {
+            Claim::Started => {}
+            Claim::Full => return key.into(),
+            Claim::Taken => panic!("{caller} {key}"),
+        }
+    }
+    unreachable!()
+}
+
+#[tokio::test]
+async fn callers_who_take_all_they_may_leave_room_for_one_more() {
+    let store = small();
+    let mut got = Vec::new();
+    for caller in 1..=20 {
+        got.push(keys_for(&store, caller, false).await);
+    }
+    // The first seven get all that one caller may ever hold, and ten do not fill the store.
+    assert_eq!(got[..7], [100; 7]);
+    assert_eq!(got[7..11], [75, 57, 42, 32]);
+    assert!(got[19] > 0, "{got:?}");
+}
+
+#[tokio::test]
+async fn callers_who_are_not_signed_in_leave_half_of_the_room() {
+    let store = small();
+    for caller in 1..=1000 {
+        keys_for(&store, caller, true).await;
+    }
+    assert_eq!(keys_for(&store, 1001, true).await, 0);
+    for caller in 1002..=1003 {
+        assert_eq!(keys_for(&store, caller, false).await, 100, "{caller}");
+    }
+}
+
+// All of them are let in before any has an outcome that counts.
+#[tokio::test]
+async fn overlapping_requests_of_callers_who_are_not_signed_in_leave_room_too() {
+    let store = small();
+    let tickets = (1..=200).map(|caller| Ticket {
+        site: Some(id(caller)),
+        ..ticket(caller, caller, 0)
+    });
+    for ticket in tickets.clone() {
+        assert!(matches!(store.claim(ticket).await, Ok(Claim::Started)));
+    }
+    for ticket in tickets {
+        assert!(store.finish(ticket, outcome(1000)).await.unwrap());
+    }
+    // Each has an outcome of 1000 bytes and may hold 8000 in all.
+    for key in 201..=208 {
+        assert!(matches!(
+            claim_of(&store, 201, key, key).await,
+            Claim::Started
+        ));
+        assert!(finish_of(&store, 201, key, outcome(1000)).await);
+        assert_eq!(finished(&store, key).await, Some(1000));
+    }
 }
 
 #[derive(Debug)]
@@ -633,7 +721,7 @@ fn logged(text: &str) -> usize {
 #[tokio::test(start_paused = true)]
 async fn a_nearly_full_store_refuses_new_keys_and_keeps_whole_what_ran() {
     let runs = Runs::default();
-    let store = IdempotencyStore(Arc::new(shared(100, 1000)));
+    let store = IdempotencyStore(Arc::new(roomy(100, 1000)));
     let app = TestApp::new(app_of::<Receipt>(&runs, store)).await;
     let keys = ["0", "1", "2", "3", "4"];
     // All are claimed before any has a response of its 300 bytes.
@@ -649,6 +737,97 @@ async fn a_nearly_full_store_refuses_new_keys_and_keeps_whole_what_ran() {
         assert_eq!(res.bytes().len(), 302);
     }
     assert_eq!(runs.count(), 5);
+}
+
+// All of them are let in before any has an outcome that counts.
+#[tokio::test]
+async fn overlapping_requests_of_one_caller_leave_room_for_the_others() {
+    const LARGEST: usize = 1024 * 1024;
+    let store = MemoryStore::default();
+    for key in 1..=80 {
+        assert!(matches!(
+            claim_of(&store, 1, key, key).await,
+            Claim::Started
+        ));
+    }
+    for key in 1..=80 {
+        assert!(finish_of(&store, 1, key, outcome(LARGEST)).await);
+    }
+    let mut held = 0;
+    for key in 1..=80 {
+        // Each key stays taken, whether its outcome was kept or not.
+        assert!(matches!(claim_of(&store, 1, key, key).await, Claim::Taken));
+        held += finished(&store, key).await.unwrap();
+    }
+    assert_eq!(held, 16 * LARGEST);
+    assert!(matches!(claim_of(&store, 1, 81, 81).await, Claim::Full));
+    assert!(matches!(claim_of(&store, 2, 82, 82).await, Claim::Started));
+    assert!(finish_of(&store, 2, 82, outcome(LARGEST)).await);
+    assert_eq!(finished(&store, 82).await, Some(LARGEST));
+}
+
+#[tokio::test]
+async fn overlapping_requests_of_many_callers_take_only_so_much_memory() {
+    let store = MemoryStore::new(
+        Cap {
+            records: 100,
+            bytes: 1000,
+        },
+        Cap {
+            records: 10,
+            bytes: 1000,
+        },
+    );
+    for key in 1..=50 {
+        claim_of(&store, key, key, key).await;
+    }
+    let mut held = 0;
+    for key in 1..=50 {
+        finish_of(&store, key, key, outcome(100)).await;
+        held += finished(&store, key).await.unwrap();
+    }
+    assert_eq!(held, 2000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_response_there_was_no_room_for_is_not_made_again() {
+    listen();
+    let runs = Runs::default();
+    // Three of a caller come to more than twice 600 bytes.
+    let total = Cap {
+        records: 100,
+        bytes: 10_000,
+    };
+    let per_caller = Cap {
+        records: 100,
+        bytes: 600,
+    };
+    let store = IdempotencyStore(Arc::new(MemoryStore::new(total, per_caller)));
+    let app = TestApp::new(app_of::<Receipt>(&runs, store)).await;
+    let keys = ["0", "1", "2", "3", "4", "5"];
+    let all = join_all(keys.map(|key| send(&app, "/receipt?wait=true", key))).await;
+    assert!(all.iter().all(|res| res.status() == 201));
+    let mut statuses = Vec::new();
+    for key in keys {
+        let res = send(&app, "/receipt?wait=true", key).await;
+        assert_eq!(res.header("idempotent-replayed"), Some("true"));
+        statuses.push(res.status().as_u16());
+        if res.status() == 500 {
+            let detail = res.problem().detail.unwrap_or_default();
+            assert!(detail.contains("the request was completed"), "{detail}");
+        }
+    }
+    statuses.sort_unstable();
+    assert_eq!(statuses, [201, 201, 201, 500, 500, 500]);
+    assert_eq!(runs.count(), 6);
+    assert_eq!(logged("WARN an idempotent response was not kept"), 1);
+    assert_eq!(send(&app, "/receipt", "6").await.status(), 503);
+    let other = app
+        .request(Method::POST, "/receipt")
+        .client_address("203.0.113.9:1".parse().unwrap())
+        .header("idempotency-key", "6");
+    let other: TestResponse<Value> = other.send().await;
+    assert_eq!(other.status(), 201);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1013,12 +1192,45 @@ async fn what_is_hashed_stays_the_same() {
     let read = hashed("POST", "multipart/form-data; boundary=x", form).await;
     let part: &[u8] = b"form-data; name=\"a\"";
     assert_eq!(read, of("POST", "form", &[part, b"1"]));
+    let typed = "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\
+                 Content-Type: text/plain\r\n\r\n1\r\n--x--\r\n";
+    let read = hashed("POST", "multipart/form-data; boundary=x", typed).await;
+    let part: &[u8] = b"form-data; name=\"a\"\r\ntext/plain";
+    assert_eq!(read, of("POST", "form", &[part, b"1"]));
     assert_ne!(plain, hashed("PUT", "text/plain", "body").await);
 
     let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, b"k");
     let message = [&b"hworks idempotency request"[..], &id(1), &id(2)].concat();
     let tag = aws_lc_rs::hmac::sign(&key, &message);
     assert_eq!(fingerprint("k", &id(1), &id(2)), tag.as_ref());
+}
+
+// The caps go by the id alone: another role makes no room for more keys.
+#[tokio::test]
+async fn a_caller_with_another_role_is_told_apart_and_counted_as_the_same() {
+    let (runs, kept) = (Runs::default(), Arc::new(Kept::default()));
+    let app = app_of::<Work>(&runs, IdempotencyStore(kept.clone()));
+    let app = app.jwt(Jwt::hs256("a-secret-for-tests-that-is-long-enough"));
+    let app = TestApp::new(app).await;
+    let ann = Principal::new("ann");
+    for (caller, status) in [(ann.clone(), 200), (ann.role("admin"), 422)] {
+        let res = send(&app.as_user(caller), "/work", "k").await;
+        assert_eq!(res.status(), status);
+    }
+    let [plain, admin] = kept.claimed()[..] else {
+        panic!("two requests claim the key");
+    };
+    assert_eq!(admin.caller, plain.caller);
+    assert_ne!(admin.request, plain.request);
+    assert_eq!(runs.count(), 1);
+
+    // Of a caller with nothing but an id, a database store may hold records from before the rest
+    // was compared.
+    let mut asked = head("POST", "text/plain");
+    asked.uri = "/work".parse().unwrap();
+    let sent = compare::request(&asked, &[], &Bytes::new()).await;
+    let id_alone = compare::digest([&[1][..], b"ann"]);
+    assert_eq!(plain.request, fingerprint("k", &sent, &id_alone));
 }
 
 // Behind an outer router the client's URI is kept, and the request is bound from another.
@@ -1235,7 +1447,7 @@ async fn an_older_answer_under_the_same_key_does_not_open_for_the_next_caller() 
 #[tokio::test]
 async fn a_full_store_answers_503() {
     let runs = Runs::default();
-    let app = TestApp::new(app(&runs, shared(1, 1000))).await;
+    let app = TestApp::new(app(&runs, roomy(1, 1000))).await;
     assert_eq!(send(&app, "/work", "a").await.status(), 200);
     let res = send(&app, "/work", "b").await;
     assert_eq!(res.status(), 503);
@@ -1247,11 +1459,26 @@ async fn a_full_store_answers_503() {
     assert_eq!(runs.count(), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn refused_keys_are_logged_once_a_minute() {
+    listen();
+    let runs = Runs::default();
+    let app = TestApp::new(app(&runs, roomy(1, 1000))).await;
+    assert_eq!(send(&app, "/work", "a").await.status(), 200);
+    for expected in 1..=2 {
+        for key in ["b", "c", "d"] {
+            assert_eq!(send(&app, "/work", key).await.status(), 503);
+        }
+        assert_eq!(logged("no room for another Idempotency-Key"), expected);
+        tokio::time::advance(Duration::from_secs(60)).await;
+    }
+}
+
 // A store with room for one key of each caller.
 fn one_each() -> MemoryStore {
     let total = Cap {
         records: 100,
-        bytes: 1000,
+        bytes: 100_000,
     };
     let per_caller = Cap {
         records: 1,
@@ -1278,12 +1505,13 @@ async fn anonymous_callers_are_counted_by_their_address() {
     assert_eq!(from("10.0.0.1:1", "a").await, 200);
     assert_eq!(from("10.0.0.1:2", "b").await, 503);
     assert_eq!(from("10.0.0.2:1", "b").await, 200);
-    // As the rate limiter has it: a mapped address is its IPv4 one, and one IPv6 host has a
-    // whole /64, unless the address is of a NAT64 gateway or of the link alone.
+    // A mapped address is its IPv4 one, and one IPv6 site has a whole /48, unless the address is
+    // of a NAT64 gateway or of the link alone.
     assert_eq!(from("[::ffff:10.0.0.1]:1", "c").await, 503);
     assert_eq!(from("[2001:db8::1]:1", "c").await, 200);
     assert_eq!(from("[2001:db8::2]:1", "d").await, 503);
-    assert_eq!(from("[2001:db8:0:1::1]:1", "d").await, 200);
+    assert_eq!(from("[2001:db8:0:1::1]:1", "d").await, 503);
+    assert_eq!(from("[2001:db8:1::1]:1", "d").await, 200);
     assert_eq!(from("[64:ff9b::a00:1]:1", "e").await, 503);
     assert_eq!(from("[64:ff9b::a00:3]:1", "e").await, 200);
     assert_eq!(from("[fe80::1]:1", "f").await, 200);

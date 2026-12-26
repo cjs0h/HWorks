@@ -38,6 +38,9 @@ use serde::de::{
     DeserializeSeed, Deserializer, EnumAccess, Error, MapAccess, SeqAccess, VariantAccess, Visitor,
 };
 
+use super::costly;
+use crate::validation::MAX_INTERNATIONAL_BYTES;
+
 const JSON_VALUE: &str = "serde_json::value::Value";
 
 // How a list or a map grows, which says how much room it has made beyond what it holds.
@@ -137,7 +140,7 @@ fn is_ours<V>() -> bool {
 }
 
 // The least that the allocator sets aside for anything.
-const LEAST_ALLOCATION: usize = 32;
+pub(super) const LEAST_ALLOCATION: usize = 32;
 
 // What a box takes beyond its place, when what it holds is no larger than that.
 fn boxed<V>() -> usize {
@@ -160,6 +163,7 @@ fn boxed<V>() -> usize {
 pub(super) enum Limit {
     Memory,
     Work,
+    Hosts,
     Depth,
     Untagged,
     Tagged,
@@ -182,6 +186,8 @@ pub struct Budget {
     twice: Cell<usize>,
     limit: usize,
     work: Cell<usize>,
+    // The bytes of international host names read.
+    hosts: Cell<usize>,
     // The untagged and the tagged enums being read, one inside another.
     untagged: Cell<usize>,
     tagged: Cell<usize>,
@@ -225,6 +231,7 @@ impl Budget {
             twice: Cell::default(),
             limit: input.saturating_mul(WORK_PER_BYTE).max(LEAST_WORK),
             work: Cell::default(),
+            hosts: Cell::default(),
             untagged: Cell::default(),
             tagged: Cell::default(),
             making: Cell::default(),
@@ -249,11 +256,12 @@ impl Budget {
     // A reading that is made again, to say what was wrong, if it gives nothing: what it built is
     // gone, so it is charged only once. The work was done, and counts twice.
     pub(super) fn attempt<T>(&self, read: impl FnOnce() -> Option<T>) -> Option<T> {
-        let before = (self.built.get(), self.held.get());
+        let before = (self.built.get(), self.held.get(), self.hosts.get());
         let value = read();
         if value.is_none() && self.refused.get().is_none() {
             self.built.set(before.0);
             self.held.set(before.1);
+            self.hosts.set(before.2);
         }
         value
     }
@@ -330,7 +338,7 @@ impl Budget {
     }
 
     // Buffers may hold half as much again as what is built and kept.
-    fn charge<E: Error>(&self, bytes: usize, held: bool) -> Result<(), E> {
+    pub(super) fn charge<E: Error>(&self, bytes: usize, held: bool) -> Result<(), E> {
         let cell = if held { &self.held } else { &self.built };
         cell.set(cell.get().saturating_add(bytes));
         let all = self.built.get().saturating_add(self.held.get());
@@ -345,13 +353,22 @@ impl Budget {
         self.work.set(self.work.get().saturating_add(units));
     }
 
-    fn work<E: Error>(&self, units: usize) -> Result<(), E> {
+    pub(super) fn work<E: Error>(&self, units: usize) -> Result<(), E> {
         if let Some(limit) = self.refused.get() {
             return self.refuse(limit);
         }
         self.touch(units);
         if self.work.get() > self.limit {
             return self.refuse(Limit::Work);
+        }
+        Ok(())
+    }
+
+    // An international host name costs far more to read than other text.
+    pub(super) fn international<E: Error>(&self, bytes: usize) -> Result<(), E> {
+        self.hosts.set(self.hosts.get().saturating_add(bytes));
+        if self.hosts.get() > MAX_INTERNATIONAL_BYTES {
+            return self.refuse(Limit::Hosts);
         }
         Ok(())
     }
@@ -543,17 +560,19 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for Counted<'_, D> {
 }
 
 macro_rules! visit {
-    ($($method:ident($ty:ty))*) => {$(
+    ($($method:ident($ty:ty) $check:ident)*) => {$(
         fn $method<E: Error>(self, value: $ty) -> Result<V::Value, E> {
+            costly::$check::<V::Value, E>(self.budget, value)?;
             self.inner.$method(value)
         }
     )*};
 }
 
 macro_rules! text {
-    ($($method:ident($ty:ty) $borrowed:literal $owned:literal)*) => {$(
+    ($($method:ident($ty:ty) $borrowed:literal $owned:literal $check:ident)*) => {$(
         fn $method<E: Error>(self, value: $ty) -> Result<V::Value, E> {
             self.budget.work(value.len())?;
+            costly::$check::<V::Value, E>(self.budget, &value)?;
             // A name that serde does not know it may keep, to give it to a flattened part.
             let kept = self.name && size_of::<V::Value>() >= size_of::<String>();
             let buffer = kept || self.buffered || is_buffer::<V::Value>();
@@ -585,18 +604,19 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Counted<'_, V> {
     }
 
     visit!(
-        visit_bool(bool) visit_i8(i8) visit_i16(i16) visit_i32(i32) visit_i64(i64)
-        visit_i128(i128) visit_u8(u8) visit_u16(u16) visit_u32(u32) visit_u64(u64)
-        visit_u128(u128) visit_f32(f32) visit_f64(f64) visit_char(char)
+        visit_bool(bool) whole visit_i8(i8) whole visit_i16(i16) whole visit_i32(i32) whole
+        visit_i64(i64) whole visit_i128(i128) whole visit_u8(u8) whole visit_u16(u16) whole
+        visit_u32(u32) whole visit_u64(u64) whole visit_u128(u128) whole visit_f32(f32) float
+        visit_f64(f64) float visit_char(char) whole
     );
 
     text!(
-        visit_str(&str) false false
-        visit_borrowed_str(&'de str) true false
-        visit_string(String) false true
-        visit_bytes(&[u8]) false false
-        visit_borrowed_bytes(&'de [u8]) true false
-        visit_byte_buf(Vec<u8>) false true
+        visit_str(&str) false false text
+        visit_borrowed_str(&'de str) true false text
+        visit_string(String) false true text
+        visit_bytes(&[u8]) false false whole
+        visit_borrowed_bytes(&'de [u8]) true false whole
+        visit_byte_buf(Vec<u8>) false true whole
     );
 
     fn visit_none<E: Error>(self) -> Result<V::Value, E> {

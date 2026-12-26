@@ -8,6 +8,7 @@
 - [Walkthrough](#walkthrough)
 - [Reference](#reference)
   - [What all generators have in common](#what-all-generators-have-in-common)
+  - [Endpoints that are open to everyone](#endpoints-that-are-open-to-everyone)
   - [Fields](#fields)
   - [new](#new)
   - [add, make endpoint](#add-make-endpoint)
@@ -102,7 +103,7 @@ cargo hworks make resource post title:string slug:string:unique 'body:text?' pub
 | `src/features/posts/update.rs` | `PUT /posts/{id}` and tests. |
 | `src/features/posts/delete.rs` | `DELETE /posts/{id}` and tests. |
 
-`--public-read` opens get and list to everyone. The other endpoints need a signed-in user, so the first resource also added `.jwt(Jwt::hs256(Env("JWT_SECRET")))` to `app()` in `src/main.rs`. There is nothing to register: the framework finds endpoints by itself.
+`--public-read` opens get and list to everyone, and lets one client address call each of them 300 times a minute. The other endpoints need a signed-in user, so the first resource also added `.jwt(Jwt::hs256(Env("JWT_SECRET")))` to `app()` in `src/main.rs`. There is nothing to register: the framework finds endpoints by itself.
 
 ### 3. Add sign-in
 
@@ -197,6 +198,8 @@ impl CommandHandler for CountPostsHandler {
 The endpoint in `src/features/categories/post_count.rs` sends the command:
 
 ```rust
+use std::time::Duration;
+
 use crate::commands::count_posts::CountPosts;
 use hworks::prelude::*;
 
@@ -220,7 +223,9 @@ impl Endpoint for CountCategoryPosts {
     type Response = CountCategoryPostsResponse;
 
     fn configure(c: &mut Config<Self>) {
-        c.get("/categories/{id}/post_count").allow_anonymous();
+        c.get("/categories/{id}/post_count")
+            .allow_anonymous()
+            .throttle(300, Duration::from_secs(60));
     }
 
     async fn handle(&self, req: CountCategoryPostsRequest) -> Result<CountCategoryPostsResponse> {
@@ -301,8 +306,8 @@ cargo hworks client typescript --out web/api.ts
 METHOD  PATH                         ENDPOINT            ACCESS     VERSION  ON
 POST    /auth/login                  Login               anonymous  -        throttle
 GET     /auth/me                     Me                  signed in  -        -
-GET     /categories/{id}/post_count  CountCategoryPosts  anonymous  -        -
-GET     /posts                       ListPosts           anonymous  -        -
+GET     /categories/{id}/post_count  CountCategoryPosts  anonymous  -        throttle
+GET     /posts                       ListPosts           anonymous  -        throttle
 POST    /posts                       CreatePost          signed in  -        -
 ```
 
@@ -330,6 +335,10 @@ error: "Result" cannot be used as a name: give an identifier in PascalCase or sn
 
 A command that fails prints `error: ..` and exits with a non-zero status.
 
+### Endpoints that are open to everyone
+
+Anyone may call what `--anonymous` and `--public-read` open, and the `GET /notes` of a new project. So each of these is written with a limit for each client address: 300 calls a minute of a `GET`, and 30 of any other method. Change the `.throttle(..)` line of the endpoint to change it. Behind a reverse proxy all callers share one address, and so one limit, until `app()` calls `.trust_forwarded_for()`.
+
 ### Fields
 
 `make entity`, `make resource`, `make command`, `make job` and `make event` take fields as `name:type`.
@@ -348,7 +357,7 @@ A command that fails prints `error: ..` and exits with a non-zero status.
 | `uuid` | `Uuid` | `uuid` | |
 | `datetime` | `DateTimeUtc` | `timestamp_with_time_zone`; `datetime(6)` on MySQL | 1970 to early 2106, to the microsecond |
 | `date` | `Date` | `date` | years 1 to 9999 |
-| `json` | `Json` | `json` | no NUL, at most 31 levels, keys at most 65,535 bytes, numbers within 64 bits |
+| `json` | `Json` | `json` | at most 65,535 bytes written out, no NUL, at most 31 levels, numbers within 64 bits |
 | `ref:<entity>` | `i32` or `i64`, as that entity's `id` | the column `<name>_id` with a foreign key | a row that must exist, else 422 |
 
 Quote a field that ends in `?` on a command line, as in `'body:text?'`: zsh takes an unquoted `?` for a file pattern and stops with `no matches found`.
@@ -431,7 +440,7 @@ cargo hworks add [OPTIONS] <group/action>
 | `--method <METHOD>` | `get` | `get`, `post`, `put`, `patch` or `delete`. |
 | `--route <ROUTE>` | `/<group>` | Parameters are written `{name}`, or `{*name}` for the rest. Each becomes a `String` field of the request. |
 | `--name <TypeName>` | from the path | `users/create` gives `CreateUser`, `users/list` gives `ListUsers`. |
-| `--anonymous` | off | Open to everyone. Without it a signed-in user is needed, and `.jwt(..)` is added to `app()` if there is no way to sign in. |
+| `--anonymous` | off | Open to everyone, with a [limit on the calls](#endpoints-that-are-open-to-everyone) of one client address. Without it a signed-in user is needed, and `.jwt(..)` is added to `app()` if there is no way to sign in. |
 | `--dry-run` | off | Write nothing. |
 
 Writes `src/features/<group>/<action>.rs` and the `mod` lines. The handler returns an empty response.
@@ -487,8 +496,8 @@ cargo hworks make resource [OPTIONS] <NAME> [FIELDS]...
 |---|---|---|
 | `NAME` | | Name of one row, such as `post`. The folder and route are the plural: `category` gives `/categories`, `blog_post` gives `/blog-posts`. |
 | `FIELDS` | none | See [Fields](#fields). Leave them out to use `src/entities/<name>.rs` as it is. |
-| `--anonymous` | off | All endpoints are open to everyone. |
-| `--public-read` | off | Get and list are open to everyone. |
+| `--anonymous` | off | All endpoints are [open to everyone](#endpoints-that-are-open-to-everyone). |
+| `--public-read` | off | Get and list are [open to everyone](#endpoints-that-are-open-to-everyone). |
 | `--only <list>` | all | Some of `create,get,list,update,delete`. |
 | `--timestamps` | off | As in `make entity`. Not for an existing entity. |
 | `--dry-run` | off | Write nothing. |
@@ -762,7 +771,7 @@ cargo hworks make auth [--dry-run]
 | Writes or changes | Holds |
 |---|---|
 | `src/entities/user.rs` | `email`, `password_hash`, `role`, `disabled`, `created_at`; `Users`, the account store of this table. |
-| `src/features/auth/` | The endpoints below, the token lifetimes (access 15 minutes, refresh 7 days) and tests. |
+| `src/features/auth/` | The endpoints below, the token lifetimes (access 15 minutes, refresh 7 days, a sign-in 90 days) and tests. |
 | `src/main.rs` | `.jwt(..)`, `.refresh_tokens(..)` and `.users::<..>()`. |
 | `src/migrations/` | A `create_user` migration, when the project has migrations. |
 
@@ -782,6 +791,8 @@ A new account has the role `user`; `UserEntity::principal` can add permissions a
 `POST /auth/password` answers 204 and ends every session of the account, the caller's too: sign in again with the new password. Access tokens issued before stay valid until they expire, also after a sign-out.
 
 A refresh token works once. When a used one comes back, to `/auth/refresh` or `/auth/logout`, somebody else may hold the tokens of that sign-in, so it ends: its user signs in again, and the account's other sign-ins stay. For ten seconds after its renewal the token used last is only refused, because a client may send a refresh twice.
+
+A sign-in ends 90 days after it was made, however often its tokens are renewed. `sign_in_valid_for` in `src/features/auth/mod.rs` changes that.
 
 Behind a reverse proxy, all callers share one address, and so one limit. The command prints what to do about it.
 
@@ -1053,7 +1064,7 @@ The client file has:
 - `createClient(options)`, with one method for each endpoint, named after its type: `CreatePost` is `createPost`.
 - `ApiError`, thrown for an answer outside 2xx, with `status` and `problem` (the problem details body, including `errors` by field).
 
-It uses `fetch` and has no dependencies. `ClientOptions` takes `baseUrl`, `token` (a string or a function that returns one), `fetch`, and `keys` when the document declares API keys sent in headers. A method of an endpoint with request fields takes the request and then the options, as in `listPosts(request, options?)`. A method of an endpoint without them takes the options only: `me(options?)`, `listNotes(options?)`. The options hold `signal`. Methods of idempotent endpoints also take `idempotencyKey`; event-stream endpoints return an async iterable with `opened` and `close()`.
+It uses `fetch` and has no dependencies. A call that sends a body or headers of its own does not follow a redirect, which would pass them on to another address: it fails, and `baseUrl` has to be the address that answers. `ClientOptions` takes `baseUrl`, `token` (a string or a function that returns one), `fetch`, and `keys` when the document declares API keys sent in headers. A method of an endpoint with request fields takes the request and then the options, as in `listPosts(request, options?)`. A method of an endpoint without them takes the options only: `me(options?)`, `listNotes(options?)`. The options hold `signal`. Methods of idempotent endpoints also take `idempotencyKey`; event-stream endpoints return an async iterable with `opened` and `close()`.
 
 This runs against the walkthrough's application with `node` 26:
 

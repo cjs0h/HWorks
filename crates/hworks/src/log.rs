@@ -1,7 +1,10 @@
 use std::borrow::Cow;
 use std::env;
 use std::fmt;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
+use tokio::time::Instant;
 use tracing::{Event, Level as Verbosity, Subscriber};
 use tracing_subscriber::Layer;
 use tracing_subscriber::filter::{LevelFilter, Targets, filter_fn};
@@ -100,6 +103,22 @@ pub(crate) fn warn(message: &str) {
 
 pub(crate) fn error(message: &str) {
     write(Level::Error, message);
+}
+
+// For a line that clients can cause as often as they like, which is written once a minute.
+#[derive(Default)]
+pub(crate) struct Minutely(Mutex<Option<Instant>>);
+
+impl Minutely {
+    pub(crate) fn due(&self) -> bool {
+        const MINUTE: Duration = Duration::from_secs(60);
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let due = last.is_none_or(|last| last.elapsed() >= MINUTE);
+        if due {
+            *last = Some(Instant::now());
+        }
+        due
+    }
 }
 
 fn write(level: Level, message: &str) {
