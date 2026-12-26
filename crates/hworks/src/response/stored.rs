@@ -10,7 +10,7 @@ use futures_util::FutureExt;
 use http_body_util::BodyExt;
 use tokio::time::{Instant, timeout_at};
 
-use super::Reply;
+use super::{Reply, Shaped};
 
 // The longest a response body may give nothing while it is read to be stored, and the longest
 // reading all of it may take.
@@ -88,7 +88,7 @@ pub(crate) async fn read_whole(response: Response, limit: usize) -> Result<Reply
 }
 
 async fn read(response: Response, limit: usize) -> Result<Reply, Unread> {
-    let (head, mut body) = response.into_parts();
+    let (mut head, mut body) = response.into_parts();
     let end = Instant::now() + READ;
     let mut bytes = Vec::new();
     let mut idle = Instant::now() + IDLE;
@@ -124,5 +124,7 @@ async fn read(response: Response, limit: usize) -> Result<Reply, Unread> {
     let mut headers = head.headers;
     // The one sent is made from the bytes.
     headers.remove(CONTENT_LENGTH);
-    Ok(Reply::new(head.status, headers, bytes))
+    let mut reply = Reply::new(head.status, headers, bytes);
+    reply.problem = head.extensions.remove().map(|Shaped(problem)| problem);
+    Ok(reply)
 }

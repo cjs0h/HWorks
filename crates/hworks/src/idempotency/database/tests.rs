@@ -439,10 +439,18 @@ on_every_database!(sends_the_database_no_time_of_its_own);
 mod with_clocks_that_disagree {
     use std::path::PathBuf;
     use std::process::Command;
-    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
+    use futures_util::future::BoxFuture;
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
+
+    use super::super::super::compare::Digest;
+    use super::super::super::store::{Found, IdempotencyStore};
     use super::preload::Preload;
     use super::*;
+    use crate::app::Phase;
+    use crate::errors::BoxError;
     use crate::testing::TestApp;
 
     // Set for the second process: the file with the seconds its clock is off by.
@@ -491,15 +499,60 @@ int clock_gettime(clockid_t clock, struct timespec *time) {
         assert!((off - seconds * 1000).abs() < 60_000, "{off} ms off");
     }
 
-    async fn instance(url: &str) -> (TestApp, Runs) {
+    struct Watched {
+        store: DatabaseStore,
+        renewed: Arc<Notify>,
+    }
+
+    impl Store for Watched {
+        fn claim(&self, ticket: Ticket) -> BoxFuture<'_, Result<Claim, BoxError>> {
+            self.store.claim(ticket)
+        }
+
+        fn find(&self, id: Digest) -> BoxFuture<'_, Result<Option<Found>, BoxError>> {
+            self.store.find(id)
+        }
+
+        fn renew(&self, ticket: Ticket) -> BoxFuture<'_, Result<bool, BoxError>> {
+            Box::pin(async move {
+                let renewed = self.store.renew(ticket).await;
+                if matches!(renewed, Ok(true)) {
+                    self.renewed.notify_one();
+                }
+                renewed
+            })
+        }
+
+        fn finish(&self, ticket: Ticket, outcome: Bytes) -> BoxFuture<'_, Result<bool, BoxError>> {
+            self.store.finish(ticket, outcome)
+        }
+
+        fn release(&self, ticket: Ticket) -> BoxFuture<'_, Result<bool, BoxError>> {
+            self.store.release(ticket)
+        }
+
+        fn sweep(&self) -> BoxFuture<'_, Result<(), BoxError>> {
+            self.store.sweep()
+        }
+    }
+
+    async fn instance(url: &str) -> (TestApp, Runs, Arc<Notify>) {
         let runs = Runs::default();
+        let renewed = Arc::new(Notify::new());
+        let answered = renewed.clone();
         let app = App::new()
             .without_discovery()
             .database(url)
+            .on_start(Phase::BeforeServices, |startup| async move {
+                let store = DatabaseStore::new(startup.get()?);
+                let renewed = answered;
+                startup.insert(IdempotencyStore(Arc::new(Watched { store, renewed })));
+                Ok(())
+            })
             .endpoint::<Receipt>()
             .service(runs.clone())
             .shutdown_grace(Duration::from_millis(10));
-        (TestApp::new(app).await, runs)
+        (TestApp::new(app).await, runs, renewed)
     }
 
     // As though `duration` passed, by the database's clock and by the monotonic one of the
@@ -512,12 +565,11 @@ int clock_gettime(clockid_t clock, struct timespec *time) {
     }
 
     // Until the running claim ends five minutes from the database's now again.
-    async fn renewed(db: &Db) {
-        let started = Instant::now();
-        while expires_at(db).await - now(db).await < CLAIM_MILLIS - 10_000 {
-            assert!(started.elapsed() < 10 * SECOND, "the claim was not renewed");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    async fn renewed(db: &Db, answered: &Notify) {
+        let answer = timeout(10 * SECOND, answered.notified()).await;
+        assert!(answer.is_ok(), "the claim was not renewed");
+        let left = expires_at(db).await - now(db).await;
+        assert!(left >= CLAIM_MILLIS - 10_000, "{left} ms left");
     }
 
     // The status of an answer to the key that another instance holds, which `handle` of the
@@ -533,8 +585,8 @@ int clock_gettime(clockid_t clock, struct timespec *time) {
     async fn hold_and_ask(url: &str, db: &Db, holder: i64, other: i64) {
         let store = DatabaseStore::new(db.clone());
         let rows = async || Entity::find().count(db).await.unwrap();
-        let (one, one_runs) = instance(url).await;
-        let (two, two_runs) = instance(url).await;
+        let (one, one_runs, answered) = instance(url).await;
+        let (two, two_runs, _) = instance(url).await;
 
         set_clock(holder);
         assert_off_by(db, holder).await;
@@ -549,7 +601,7 @@ int clock_gettime(clockid_t clock, struct timespec *time) {
         for step in 0..12 {
             set_clock([holder, other, holder + hours, holder - hours][step % 4]);
             pass(&store, 30 * SECOND).await;
-            renewed(db).await;
+            renewed(db, &answered).await;
             set_clock(other);
             store.sweep().await.unwrap();
             assert_eq!(rows().await, 1, "step {step}");

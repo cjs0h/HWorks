@@ -12,7 +12,7 @@ pub struct Reply {
     status: StatusCode,
     headers: HeaderMap,
     body: ReplyBody,
-    problem: Option<Box<Problem>>,
+    pub(crate) problem: Option<Box<Problem>>,
     pub(crate) handled: bool,
 }
 

@@ -104,6 +104,27 @@ impl Endpoint for Export {
     }
 }
 
+#[request]
+pub struct SignUpRequest {
+    pub name: String,
+}
+
+#[endpoint]
+pub struct SignUp;
+
+impl Endpoint for SignUp {
+    type Request = SignUpRequest;
+    type Response = NoContent;
+
+    fn configure(c: &mut Config<Self>) {
+        c.post("/sign-ups").allow_anonymous().idempotent();
+    }
+
+    async fn handle(&self, req: SignUpRequest) -> Result<NoContent> {
+        Err(ApiError::invalid("name", format!("{} is taken", req.name)))
+    }
+}
+
 #[endpoint]
 pub struct Slow;
 
@@ -386,4 +407,26 @@ async fn a_test_reads_the_problem_behind_the_shape() {
     assert_eq!(problem.errors["name"], ["is reserved"]);
     let missing = app.request(Method::GET, "/nowhere").send().await;
     assert_eq!(missing.problem().code, "not_found");
+}
+
+#[tokio::test]
+async fn a_test_reads_the_problem_of_an_idempotent_endpoint_and_of_its_replay() {
+    let app = TestApp::new(enveloped()).await;
+    let sign_up = async |key: &str, name: &str| {
+        app.request(Method::POST, "/sign-ups")
+            .header("idempotency-key", key)
+            .json(&json!({ "name": name }))
+            .send()
+            .await
+    };
+    for replayed in [None, Some("true")] {
+        for (key, name) in [("a", "Ada"), ("b", "Bob")] {
+            let response = sign_up(key, name).await;
+            assert_eq!(response.header("idempotent-replayed"), replayed);
+            assert_eq!(response.json()["error"]["code"], "validation_failed");
+            let problem = response.problem();
+            assert_eq!(problem.status, 400);
+            assert_eq!(problem.errors["name"], [format!("{name} is taken")]);
+        }
+    }
 }

@@ -26,7 +26,7 @@ use crate::auth::{Principal, RequestHead};
 use crate::binding::FieldKind;
 use crate::database::has_database;
 use crate::endpoint::{Config, Endpoint, EndpointMeta};
-use crate::errors::{ApiError, BoxError, ErrorFormat, StartupError};
+use crate::errors::{ApiError, BoxError, ErrorFormat, Problem, StartupError};
 use crate::log;
 use crate::openapi::RequiredHeaders;
 use crate::pipeline::{Around, Call, Caller, Next, Progress, Runtime};
@@ -110,6 +110,9 @@ pub(crate) fn install(mut app: App) -> App {
             if used(startup.model()) && !startup.contains(TypeId::of::<IdempotencyStore>()) {
                 startup.insert(IdempotencyStore(store(&startup)?));
             }
+            if startup.is_testing() {
+                startup.insert(KeptProblems::default());
+            }
             Ok(())
         })
         .background(|startup| async move {
@@ -184,6 +187,23 @@ fn check(model: &Model, problems: &mut Vec<String>) {
     }
 }
 
+#[derive(Clone, Default)]
+struct KeptProblems(Arc<Mutex<HashMap<Digest, Box<Problem>>>>);
+
+impl KeptProblems {
+    fn keep(&self, id: Digest, problem: Option<Box<Problem>>) {
+        let mut kept = locked(&self.0);
+        match problem {
+            Some(problem) => kept.insert(id, problem),
+            None => kept.remove(&id),
+        };
+    }
+
+    fn of(&self, id: Digest) -> Option<Box<Problem>> {
+        locked(&self.0).get(&id).cloned()
+    }
+}
+
 struct Idempotency {
     limits: Limits,
     running: Arc<Running>,
@@ -209,6 +229,7 @@ impl Around for Idempotency {
                 silences: self.silences.clone(),
             }),
             tasks: tasks.clone(),
+            problems: call.services.get(),
             running: self.running.clone(),
             refusals: self.refusals.clone(),
             limits: self.limits.clone(),
@@ -252,6 +273,7 @@ async fn joined(task: JoinHandle<Option<Reply>>, format: &ErrorFormat) -> Reply 
 struct Gate {
     store: Arc<dyn Store>,
     tasks: Tasks,
+    problems: Option<KeptProblems>,
     running: Arc<Running>,
     refusals: Arc<log::Minutely>,
     limits: Limits,
@@ -338,9 +360,12 @@ impl Gate {
             claim.release(held, &self.tasks).await;
             return reply;
         }
-        claim
-            .finish(reply, held, &self.tasks, &self.runtime.error_format)
-            .await
+        let format = &self.runtime.error_format;
+        let (reply, outcome) = outcome(&self.endpoint.name, reply, format).await;
+        if let Some(problems) = &self.problems {
+            problems.keep(ticket.id, reply.problem.clone());
+        }
+        claim.finish(reply, outcome, held, &self.tasks).await
     }
 
     fn error(&self, error: ApiError) -> Reply {
@@ -440,6 +465,9 @@ impl Gate {
         // What is replayed is of a request that was handled.
         progress.start();
         let mut reply = replay(outcome, &self.runtime.error_format);
+        if let (None, Some(problems)) = (&reply.problem, &self.problems) {
+            reply.problem = problems.of(ticket.id);
+        }
         reply.handled = true;
         reply
     }
@@ -525,8 +553,7 @@ impl Claimed {
         self.settle(None, held, tasks).await;
     }
 
-    async fn finish(&self, reply: Reply, held: Held, tasks: &Tasks, format: &ErrorFormat) -> Reply {
-        let (mut reply, outcome) = outcome(&self.endpoint, reply, format).await;
+    async fn finish(&self, mut reply: Reply, outcome: Outcome, held: Held, tasks: &Tasks) -> Reply {
         reply.handled = true;
         let sealed = self.sealed(outcome);
         // `handle` has run: from here on the key is not freed for a second run.
