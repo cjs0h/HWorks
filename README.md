@@ -7,7 +7,7 @@ HWorks is a web framework for Rust, built on axum and tokio. Every endpoint is o
 
 **Website and documentation: [hworks.dev](https://hworks.dev/)**. New here? [Get started](https://hworks.dev/docs/get-started/), or follow the [tutorial](https://hworks.dev/docs/tutorial/).
 
-Status: version 0.1, on [crates.io](https://crates.io/crates/hworks). Before 1.0, a new minor version can change the API. Requires Rust 1.98 or newer, and a C compiler, because two of its dependencies compile C code.
+Status: version 0.2, on [crates.io](https://crates.io/crates/hworks). Before 1.0, a new minor version can change the API. Requires Rust 1.98 or newer, and a C compiler, because two of its dependencies compile C code.
 
 ## A first endpoint
 
@@ -88,7 +88,7 @@ The dependencies:
 
 ```toml
 [dependencies]
-hworks = "0.1"
+hworks = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
