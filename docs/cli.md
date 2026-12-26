@@ -429,6 +429,7 @@ pub struct Model {
 ```
 
 - `make migration` reads the column of your own type from its definition, wherever in the project it is: an enum with `DeriveActiveEnum`, a struct with `DeriveValueType` or one with `FromJsonQueryResult`. `PasswordHash` and `TokenHash` of hworks are known too.
+- `FromJsonQueryResult` writes code that names `serde_json`. Put `use hworks::serde_json;` in that file, or it does not compile.
 - Where it cannot tell the column, it names the line. Give the field a `column_type`:
 
   ```text

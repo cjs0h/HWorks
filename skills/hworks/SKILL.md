@@ -81,7 +81,7 @@ Write fields as `name:type`, the name in `snake_case`.
 
 `--id uuid` makes a UUID v7 in `before_save` of the entity, when none is set. `row.insert(&db)` runs that; `Entity::insert(row)` and `insert_many` do not, so set the id there. With `--id string` you set the id of each row.
 
-For another key or column, write the entity by hand: `make migration` and `make resource` follow it, through enums (`DeriveActiveEnum`), newtypes (`DeriveValueType`) and JSON structs (`FromJsonQueryResult`) of the project. Put `#[dto]` on such a type for `make resource`. When a command says that the column of a type is not known, add `#[sea_orm(column_type = "..")]`. When it says to fill in `value_of_..`, do so: the tests need values of that type.
+For another key or column, write the entity by hand: `make migration` and `make resource` follow it, through enums (`DeriveActiveEnum`), newtypes (`DeriveValueType`) and JSON structs (`FromJsonQueryResult`, which needs `use hworks::serde_json;` in its file) of the project. Put `#[dto]` on such a type for `make resource`. When a command says that the column of a type is not known, add `#[sea_orm(column_type = "..")]`. When it says to fill in `value_of_..`, do so: the tests need values of that type.
 
 `?` after the type makes it optional, then `:unique` unique: `code:string?:unique`, `author:ref:user?`. Quote a field with `?`. Name a reference without `_id`: `category:ref:category`. `:unique` is refused on `bool`, on fields of commands, events and jobs, on PostgreSQL on `json` (use `jsonb`), and on MySQL on `json`, `jsonb`, `text` and `bytes`. Only `make resource` writes validation rules.
 
