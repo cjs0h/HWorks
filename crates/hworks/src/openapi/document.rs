@@ -11,7 +11,7 @@ use crate::app::Model;
 use crate::auth::SignInScheme;
 use crate::binding::{FieldInfo, FieldKind, FieldSource, RequestInfo};
 use crate::endpoint::EndpointMeta;
-use crate::errors::Problem;
+use crate::errors::ErrorFormat;
 use crate::services::walk::short_name;
 
 struct Draft<'a> {
@@ -24,7 +24,8 @@ struct Draft<'a> {
 pub(super) fn build(model: &Model, title: &str, version: &str, top: u32) -> (Value, Vec<String>) {
     let mut definitions = Definitions::default();
     let mut output = generator(Contract::Serialize);
-    let mut problem = output.subschema_for::<Problem>().to_value();
+    let format = ErrorFormat::of(model);
+    let mut problem = (format.schema)(&mut output).to_value();
     let found = components::take(&mut output, OUTPUT, [&mut problem]);
     definitions.add(OUTPUT, found, "the error responses");
 
@@ -82,7 +83,7 @@ pub(super) fn build(model: &Model, title: &str, version: &str, top: u32) -> (Val
         }
         operation.insert(
             "responses".into(),
-            answers(endpoint, response, &problem).into(),
+            answers(endpoint, response, format.content_type, &problem).into(),
         );
         if endpoint.access.is_anonymous() {
             operation.insert("security".into(), json!([]));
@@ -95,15 +96,16 @@ pub(super) fn build(model: &Model, title: &str, version: &str, top: u32) -> (Val
         item[endpoint.method.as_str().to_ascii_lowercase()] = operation.into();
     }
 
-    let mut paths = Value::Object(paths);
-    let (components, problems) = components::assemble(&mut paths, &definitions, &bodies);
-
-    let document = json!({
+    let mut document = json!({
         "openapi": "3.1.0",
         "info": { "title": title, "version": version },
         "paths": paths,
-        "components": { "schemas": components, "securitySchemes": schemes },
     });
+    if format.is_custom() {
+        document["x-hworks-error"] = problem;
+    }
+    let (components, problems) = components::assemble(&mut document, &definitions, &bodies);
+    document["components"] = json!({ "schemas": components, "securitySchemes": schemes });
     (document, problems)
 }
 
@@ -374,7 +376,12 @@ fn drop_null(schema: &mut Value) {
     }
 }
 
-fn answers(endpoint: &EndpointMeta, schema: Option<Value>, problem: &Value) -> Map<String, Value> {
+fn answers(
+    endpoint: &EndpointMeta,
+    schema: Option<Value>,
+    error_type: &str,
+    problem: &Value,
+) -> Map<String, Value> {
     let doc = &endpoint.response.doc;
     let reason = |status: StatusCode| status.canonical_reason().unwrap_or("Response");
     let mut success = json!({ "description": reason(doc.status) });
@@ -396,7 +403,7 @@ fn answers(endpoint: &EndpointMeta, schema: Option<Value>, problem: &Value) -> M
     let error = |description: &str| {
         json!({
             "description": description,
-            "content": { "application/problem+json": { "schema": problem } },
+            "content": { (error_type): { "schema": problem } },
         })
     };
     let mut answers = BTreeMap::from([(doc.status, success)]);

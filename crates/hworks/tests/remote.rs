@@ -204,6 +204,7 @@ impl CommandHandler for FailHandler {
         Err(match command.how.as_str() {
             "invalid" => ApiError::invalid("email", "is already registered"),
             "conflict" => ApiError::conflict("try later"),
+            "coded" => ApiError::conflict("try later").with_code("too_early"),
             "unauthorized" => ApiError::unauthorized(),
             "missing" => Missing.into(),
             "panic" => panic!("the secret cause"),
@@ -1158,6 +1159,22 @@ async fn a_call_that_does_not_fit_is_refused_and_logged() {
     let refused = "remote call `FullName` failed: 400 Bad Request: the payload is not a valid";
     assert!(logged(refused) >= 1);
     assert_eq!(logged("3141592653"), 0);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_error_arrives_whole_from_an_application_with_a_shape_of_its_own() {
+    let app = bare()
+        .command_handler::<FailHandler>()
+        .error_body(|problem: Problem| problem.title)
+        .remote_server(RemoteServer::new(KEY).command::<Fail>());
+    let server = serve(app).await;
+    let client = bare().remote(Remote::new(server.url.as_str(), KEY).command::<Fail>());
+    let client = TestApp::new(client).await;
+    let error = client.bus().send(fail("coded")).await.unwrap_err();
+    assert_eq!(error.status(), StatusCode::CONFLICT);
+    assert_eq!(error.code(), Some("too_early"));
+    assert_eq!(error.detail(), Some("try later"));
     server.stop().await;
 }
 
@@ -2914,6 +2931,7 @@ async fn a_problem_from_over_there_is_passed_on_at_a_bounded_length() {
         "type": "about:blank",
         "title": "x",
         "status": 409,
+        "code": "c".repeat(100_000),
         "detail": "d".repeat(100_000),
         "errors": {"first": ["e".repeat(60_000)], "second": ["e".repeat(60_000)]},
     });
@@ -2923,6 +2941,7 @@ async fn a_problem_from_over_there_is_passed_on_at_a_bounded_length() {
     let error = within(client.bus().send(john())).await.unwrap_err();
     assert_eq!(error.status(), StatusCode::CONFLICT);
     assert_eq!(error.detail().map(str::len), Some(2048 + 3));
+    assert_eq!(error.code().map(str::len), Some(2048 + 3));
     let passed_on = error.problem().errors;
     assert_eq!(passed_on.keys().collect::<Vec<_>>(), ["first"]);
 }

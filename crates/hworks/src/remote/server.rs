@@ -34,7 +34,7 @@ use crate::binding::{Unfit, within};
 use crate::bus::seams::{at_depth, depth};
 use crate::bus::{Bus, CommandStream, Event, JsonText, refused};
 use crate::database::has_database;
-use crate::errors::{ApiError, BoxError, StartupError};
+use crate::errors::{ApiError, BoxError, ErrorFormat, StartupError};
 use crate::log;
 use crate::pipeline::{Arriving, read_remote};
 use crate::response::Reply;
@@ -455,7 +455,7 @@ fn rejected(server: &Server, uri: &Uri, error: &ApiError) -> Response {
             &format!("{line} ({count} refused since the last such line)"),
         );
     }
-    let mut response = Reply::problem(error).into_response();
+    let mut response = Reply::error(&ErrorFormat::default(), error).into_response();
     // The connection ends with this answer when the body was not read to its end. A caller that
     // is not told sends its next call over it, which is then lost.
     response
@@ -572,7 +572,7 @@ fn as_error(error: ApiError) -> ApiError {
 
 // The answer for a command that failed, which the caller takes for the command's own.
 fn failed(error: &ApiError) -> Response {
-    let mut response = marked(Reply::problem(error));
+    let mut response = marked(Reply::error(&ErrorFormat::default(), error));
     if refused(error) {
         response
             .headers_mut()

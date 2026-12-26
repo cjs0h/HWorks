@@ -181,12 +181,7 @@ mod tests {
 
     #[tokio::test]
     async fn sells_a_product() {
-        let app = TestApp::new(
-            crate::app()
-                .database("sqlite::memory:")
-                .jwt(Jwt::hs256("a-test-secret-that-is-long-enough-for-hs256")),
-        )
-        .await;
+        let app = crate::test_app().await;
         let db: Db = app.services().get().unwrap();
         let tea = product::ActiveModel {
             name: Set("Tea".to_owned()),
@@ -315,6 +310,8 @@ A new project does not depend on `serde_json`, `tracing`, `chrono` or `uuid`: re
 
 Errors are `ApiError`, sent as problem details: `bad_request(message)`, `invalid(field, message)`, `unauthorized()`, `forbidden()`, `not_found()`, `conflict(message)`, `internal(cause)`, `new(StatusCode, message)`. `?` turns any other error into a 500 whose cause is logged and not sent, or a 503 when there was no database connection. Map an error type to a status once, with `.map_error(..)` in `app()`.
 
+Each error body has a `code` for clients, made from the status (`not_found`, `conflict`) or `validation_failed`. Give one of your own with `ApiError::conflict("the username is taken").with_code("username_taken")`. If clients need another shape than problem details, set it once in `app()`, not in a layer or in each endpoint: `.error_body(|problem: Problem| ErrorBody { .. })`. The type it returns is a `#[response]`; the OpenAPI document and the TypeScript client follow it.
+
 ## Injected values
 
 Declare a field on an `#[endpoint]`, a handler, a `#[service]` or a processor, and it is filled in:
@@ -361,7 +358,7 @@ impl CommandHandler for CountProductsHandler {
 
 An event is a struct marked `#[event]`, and its handler has `type Event = ..;` and `async fn handle(&self, event: &TheEvent) -> Result<()>`.
 
-A job is a command without a result, queued. It can run more than once, so make a second run harmless. A job that fails is retried with a growing delay until it expires, after 4 hours unless set. `publish` returns the error of a failed handler; `publish_with(event, Wait::None)` does not wait.
+A job is a command without a result, queued. It can run more than once, so make a second run harmless. A job that fails is retried with a growing delay until it expires, after 4 hours unless set. One whose process was killed is run again after 5 minutes; `.jobs(JobSettings::new().retry_after_crash(Duration::from_secs(60)))` in `app()` shortens that, to 30 seconds at least. `publish` returns the error of a failed handler; `publish_with(event, Wait::None)` does not wait.
 
 ## Sign-in
 
@@ -534,7 +531,7 @@ A required column added to a table that has rows stops the start (`Cannot add a 
 
 ## Testing
 
-Build the application as the test above does: `TestApp::new(crate::app().database("sqlite::memory:").jwt(..)).await`. Leave out `.jwt(..)` if `app()` has none. `TestApp` runs without a network.
+Start with `crate::test_app().await`, as the test above does. It is in the crate root and gives `app()` its test settings: a database in memory and a test secret. Set another there, once, when `app()` reads one more variable. A project without it: write `#[cfg(test)] pub async fn test_app() -> TestApp { TestApp::new(app().database("sqlite::memory:").jwt(Jwt::hs256("a-test-secret-that-is-long-enough-for-hs256"))).await }`, without `.jwt(..)` if `app()` has none; the generators then use it. `TestApp` runs without a network.
 
 | Need | Call |
 |---|---|

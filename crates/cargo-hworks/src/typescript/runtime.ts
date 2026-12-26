@@ -1,13 +1,27 @@
+//#standard
 export interface Problem {
   type?: string;
   title?: string;
   status?: number;
+  code?: string;
   detail?: string;
   errors?: { [field: string]: string[] };
 }
 
+//#end
 export class ApiError extends Error {
   status: number;
+//#custom
+  body: $ERROR | undefined;
+
+  constructor(status: number, body?: $ERROR) {
+    super(`HTTP ${status}`);
+    this.name = "ApiError";
+    this.status = status;
+    this.body = body;
+  }
+//#end
+//#standard
   problem: Problem;
 
   constructor(status: number, problem: Problem) {
@@ -16,6 +30,7 @@ export class ApiError extends Error {
     this.status = status;
     this.problem = problem;
   }
+//#end
 }
 
 export interface ClientOptions {
@@ -149,13 +164,24 @@ function connect(options: ClientOptions, credentials?: "include") {
     }
   };
 
-  async function problem(response: Response): Promise<Problem> {
+//#custom
+  async function failure(response: Response): Promise<$ERROR | undefined> {
+    try {
+      return (await response.json()) as $ERROR;
+    } catch {
+      return undefined;
+    }
+  }
+//#end
+//#standard
+  async function failure(response: Response): Promise<Problem> {
     try {
       const body: unknown = await response.json();
       if (typeof body === "object" && body !== null && !Array.isArray(body)) return body as Problem;
     } catch {}
     return { type: "about:blank", title: response.statusText, status: response.status };
   }
+//#end
 
   async function send(operation: Operation, input: unknown, given?: IdempotentOptions): Promise<Response> {
     const request = Object(input) as object;
@@ -183,7 +209,7 @@ function connect(options: ClientOptions, credentials?: "include") {
       signal: given?.signal ?? null,
       ...(credentials ? { credentials } : {}),
     });
-    if (!response.ok) throw new ApiError(response.status, await problem(response));
+    if (!response.ok) throw new ApiError(response.status, await failure(response));
     return response;
   }
 

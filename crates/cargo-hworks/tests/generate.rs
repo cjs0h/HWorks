@@ -205,7 +205,7 @@ fn success_responses_set_the_return_type() {
 fn failures_throw_the_problem_details() {
     let code = api().code;
     has(&code, "export class ApiError extends Error {");
-    for member in ["type", "title", "status", "detail"] {
+    for member in ["type", "title", "status", "code", "detail"] {
         has(declaration(&code, "Problem"), &format!("  {member}?: "));
     }
     has(
@@ -214,8 +214,22 @@ fn failures_throw_the_problem_details() {
     );
     has(
         &code,
-        "if (!response.ok) throw new ApiError(response.status, await problem(response));",
+        "if (!response.ok) throw new ApiError(response.status, await failure(response));",
     );
+}
+
+#[test]
+fn failures_throw_the_shape_of_the_application() {
+    let generated = fixture(include_str!("fixtures/errors.json"));
+    assert_eq!(generated.warnings, Vec::<String>::new());
+    let code = generated.code;
+    has(&code, "  body: ErrorBody | undefined;");
+    has(&code, "constructor(status: number, body?: ErrorBody) {");
+    has(declaration(&code, "ErrorBody"), "  error: ErrorInfo;");
+    has(declaration(&code, "ErrorInfo"), "  code: string;");
+    for absent in ["Problem", "problem", "//#", "$ERROR"] {
+        assert!(!code.contains(absent), "{absent} in:\n{code}");
+    }
 }
 
 #[test]

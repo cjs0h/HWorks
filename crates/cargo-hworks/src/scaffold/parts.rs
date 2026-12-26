@@ -81,7 +81,6 @@ pub(super) fn processor(args: &ProcessorArgs, changes: &mut Changes) -> Result<(
 
     // What the test's application needs when the project has no `app()`.
     let mut own = vec![
-        ".without_discovery()".to_owned(),
         // Named after the processor: the OpenAPI document refuses two endpoints of one name.
         format!(".endpoint::<{}Probe>()", name.pascal),
     ];
@@ -94,11 +93,11 @@ pub(super) fn processor(args: &ProcessorArgs, changes: &mut Changes) -> Result<(
     } else {
         format!(".{kind}_processor::<{}>()", name.pascal)
     };
-    let mut app = chain::test_app(changes, &own, false)?;
-    if by_hand(changes)? {
-        let probe = format!("crate::app().endpoint::<{}Probe>()", name.pascal);
-        app = app.replacen("crate::app()", &probe, 1);
-    }
+    let app = if by_hand(changes)? {
+        chain::isolated(&own, false)
+    } else {
+        chain::test_app(changes, Some(&own), false)?
+    };
     let content = render(
         PROCESSOR,
         &[
@@ -150,7 +149,7 @@ pub(super) fn service(args: &ServiceArgs, changes: &mut Changes) -> Result<(), S
     } else {
         ("", ";")
     };
-    let app = chain::test_app(changes, &[], false)?;
+    let app = chain::test_app(changes, (!database).then_some(&[][..]), false)?;
     let content = render(
         SERVICE,
         &[
@@ -170,12 +169,15 @@ pub(super) fn middleware(args: &MiddlewareArgs, changes: &mut Changes) -> Result
         ".command_middleware::<middleware::{}::{}>()",
         name.snake, name.pascal
     );
-    let own = [format!(".command_middleware::<{}>()", name.pascal)];
-    let mut app = chain::test_app(changes, &own, false)?;
-    if by_hand(changes)? {
-        let handler = "crate::app().command_handler::<ProbeHandler>()";
-        app = app.replacen("crate::app()", handler, 1);
-    }
+    let own = [
+        ".command_handler::<ProbeHandler>()".to_owned(),
+        format!(".command_middleware::<{}>()", name.pascal),
+    ];
+    let app = if by_hand(changes)? {
+        chain::isolated(&own, false)
+    } else {
+        chain::test_app(changes, Some(&own), false)?
+    };
     let content = render(
         MIDDLEWARE,
         &[

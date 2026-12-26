@@ -998,6 +998,7 @@ async fn logs_name_the_job_and_never_its_payload_or_result() {
 fn settings_that_cannot_work_are_startup_problems() {
     let settings = JobSettings::new()
         .max_concurrency(0)
+        .retry_after_crash(Duration::from_secs(29))
         .limits_for::<BuildReport>(0, Duration::from_secs(1))
         .limits_for::<Numbers>(1, Duration::from_secs(1));
     let assembled = World::default().app().jobs(settings).assemble();
@@ -1006,12 +1007,29 @@ fn settings_that_cannot_work_are_startup_problems() {
         [
             "App::jobs: JobSettings::max_concurrency(0) would never run a job: give it at \
              least 1",
+            "App::jobs: JobSettings::retry_after_crash(29s) is out of range: give it from 30 \
+             seconds to 24 hours",
             "App::jobs: limits_for::<BuildReport> gives a concurrency of 0, which would never \
              run `BuildReport`: give it at least 1",
             "App::jobs: limits_for::<Numbers>: `Numbers` is a streaming command, which cannot \
              be queued: remove this limits_for",
         ]
     );
+}
+
+#[test]
+fn the_wait_after_a_crash_has_a_least_and_a_most() {
+    for (wait, fits) in [
+        (Duration::ZERO, false),
+        (Duration::from_secs(30), true),
+        (Duration::from_secs(24 * 60 * 60), true),
+        (Duration::from_secs(24 * 60 * 60 + 1), false),
+        (Duration::MAX, false),
+    ] {
+        let settings = JobSettings::new().retry_after_crash(wait);
+        let assembled = World::default().app().jobs(settings).assemble();
+        assert_eq!(assembled.problems().is_empty(), fits, "{wait:?}");
+    }
 }
 
 #[tokio::test]

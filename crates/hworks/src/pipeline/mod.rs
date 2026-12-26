@@ -20,7 +20,7 @@ use futures_util::future::BoxFuture;
 use crate::auth::{Accounts, DynAuthenticator, Principal, RequestHead};
 use crate::binding::{Incoming, RequestInfo, bind};
 use crate::endpoint::{Endpoint, EndpointMeta};
-use crate::errors::{ApiError, ErrorMaps};
+use crate::errors::{ApiError, ErrorFormat, ErrorMaps, panic_text};
 use crate::rate_limit::Limits;
 use crate::response::{Reply, Respond, error_reply};
 use crate::services::Services;
@@ -54,12 +54,19 @@ pub(crate) struct Runtime {
     pub(crate) challenges: Vec<HeaderValue>,
     pub(crate) accounts: Option<Arc<dyn Accounts>>,
     pub(crate) error_maps: ErrorMaps,
+    pub(crate) error_format: ErrorFormat,
     pub(crate) limits: Limits,
     pub(crate) arriving: Arc<Arriving>,
     pub(crate) pre_before: Vec<Arc<dyn ErasedGlobalPre>>,
     pub(crate) pre_after: Vec<Arc<dyn ErasedGlobalPre>>,
     pub(crate) post_before: Vec<Arc<dyn ErasedGlobalPost>>,
     pub(crate) post_after: Vec<Arc<dyn ErasedGlobalPost>>,
+}
+
+impl Runtime {
+    pub(crate) fn error(&self, error: ApiError) -> Reply {
+        error_reply(&self.error_maps, &self.error_format, error)
+    }
 }
 
 pub(crate) struct EndpointState {
@@ -75,7 +82,7 @@ pub(crate) struct EndpointState {
 
 impl EndpointState {
     fn error(&self, error: ApiError) -> Reply {
-        error_reply(&self.runtime.error_maps, error)
+        self.runtime.error(error)
     }
 }
 
@@ -255,12 +262,7 @@ fn surround(invocation: Invocation) -> Next {
 }
 
 fn panicked(panic: Box<dyn Any + Send>) -> ApiError {
-    let message = panic
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_owned())
-        .or_else(|| panic.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown cause".to_owned());
-    ApiError::internal(format!("panic: {message}"))
+    ApiError::internal(format!("panic: {}", panic_text(&*panic)))
 }
 
 pub(crate) trait Run: Send + Sync {

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use clap::{Args, ValueEnum};
 
 use super::changes::Changes;
+use super::manifest::toml_string;
 use super::names::is_identifier;
 use super::render;
 
@@ -264,19 +265,6 @@ fn hworks_source(given: Option<&Path>, beside: &Path) -> Result<(String, String)
         format!("path = {}", toml_string(text)),
         format!("using hworks from {folder:?}"),
     ))
-}
-
-fn toml_string(text: &str) -> String {
-    let mut out = String::from("\"");
-    for c in text.chars() {
-        match c {
-            '"' | '\\' => out.extend(['\\', c]),
-            c if c.is_control() => out.push_str(&format!("\\u{:04X}", u32::from(c))),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 #[cfg(test)]

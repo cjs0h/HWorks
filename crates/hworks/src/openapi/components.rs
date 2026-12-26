@@ -149,11 +149,11 @@ pub(super) fn can_identify() -> bool {
     ids.values().any(|id| id.ends_with("::Problem"))
 }
 
-// Names every schema the paths lead to, writes the references and returns the components,
+// Names every schema the document leads to, writes the references and returns the components,
 // with the types that could not be given a name of their own.
 // `bodies` are the request types listed as a component.
 pub(super) fn assemble(
-    paths: &mut Value,
+    document: &mut Value,
     definitions: &Definitions,
     bodies: &Schemas,
 ) -> (Map<String, Value>, Vec<String>) {
@@ -172,7 +172,7 @@ pub(super) fn assemble(
 
     let mut reached = BTreeSet::new();
     let mut pending = Vec::new();
-    marks(paths, &mut pending);
+    marks(document, &mut pending);
     while let Some(mark) = pending.pop() {
         let (kind, id) = mark.split_at(INPUT.len());
         let schema = match kind {
@@ -248,7 +248,7 @@ pub(super) fn assemble(
             (names[key].clone(), schema)
         })
         .collect();
-    rewrite(paths, &written);
+    rewrite(document, &written);
     (components, problems)
 }
 

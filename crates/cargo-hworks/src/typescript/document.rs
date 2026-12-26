@@ -13,6 +13,7 @@ pub struct Api<'a> {
     pub operations: Vec<Operation<'a>>,
     pub cookies: bool,
     pub keys: Vec<Key<'a>>,
+    pub error: Option<&'a Value>,
 }
 
 // A sign-in scheme that reads its credential from a header of its own naming.
@@ -175,6 +176,7 @@ pub fn read<'a>(document: &'a Value, warnings: &mut Vec<String>) -> Result<Api<'
         operations,
         cookies,
         keys,
+        error: document.get("x-hworks-error"),
     })
 }
 

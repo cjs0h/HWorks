@@ -4,7 +4,7 @@ use std::sync::Arc;
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 use axum::http::StatusCode;
 
-use super::{ApiError, BoxError};
+use super::{ApiError, BoxError, panic_text};
 
 type Mapping = Arc<dyn Fn(BoxError) -> Result<ApiError, BoxError> + Send + Sync>;
 
@@ -48,11 +48,7 @@ impl ErrorMaps {
                 }
                 Ok(Err(unchanged)) => cause = unchanged,
                 Err(panic) => {
-                    let why = panic
-                        .downcast_ref::<&str>()
-                        .copied()
-                        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                        .unwrap_or("unknown cause");
+                    let why = panic_text(&*panic);
                     let mut failed = ApiError::internal(format!("panic in map_error: {why}"));
                     failed.0.mapped = true;
                     return failed;

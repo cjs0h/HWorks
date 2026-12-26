@@ -10,7 +10,7 @@ use crate::auth::RequestHead;
 use crate::errors::ApiError;
 
 pub use reply::Reply;
-pub(crate) use reply::error_reply;
+pub(crate) use reply::{Shaped, error_reply};
 pub use status::{Accepted, Created, NoContent, Raw};
 pub(crate) use stored::{REPLAYED, Unread, kept_headers, read_headers, read_whole, write_headers};
 

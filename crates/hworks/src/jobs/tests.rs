@@ -1055,27 +1055,47 @@ async fn an_instance_that_loses_its_store_stops_its_job_before_another_runs_it()
 
 #[tokio::test(start_paused = true)]
 async fn a_claim_lasts_five_minutes_and_is_renewed_every_thirty_seconds() {
-    // The second and third renewal fail.
+    let (lasts, renewed) = claimed_with(JobSettings::new(), 90).await;
+    assert_eq!(lasts, seconds(5 * 60));
+    assert_eq!(renewed, [30, 60, 65, 70]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_lasts_as_long_as_the_wait_after_a_crash() {
+    for (wait, runs, expected) in [
+        (60, 20, [6, 12, 15, 18]),
+        (5 * 60, 90, [30, 60, 65, 70]),
+        (60 * 60, 90, [30, 60, 65, 70]),
+    ] {
+        let settings = JobSettings::new().retry_after_crash(seconds(wait));
+        let (lasts, renewed) = claimed_with(settings, runs).await;
+        assert_eq!(lasts, seconds(wait));
+        assert_eq!(renewed, expected, "{wait}");
+    }
+}
+
+async fn claimed_with(settings: JobSettings, runs: u32) -> (Duration, Vec<u64>) {
     let store = Faulty::in_memory(|method, before| match (method, before) {
         ("renew", 1 | 2) => Meets::Error,
         _ => Meets::Answer,
     });
     let trace = Trace::default();
-    let settings = JobSettings::new().store(store.clone());
-    let running = serve(worker("only", &trace, settings)).await;
-    jobs_of(&running).enqueue(work(1, 90_000)).await.unwrap();
+    let running = serve(worker("only", &trace, settings.store(store.clone()))).await;
+    let job = work(1, u64::from(runs) * 1000);
+    jobs_of(&running).enqueue(job).await.unwrap();
     tokio::time::sleep(seconds(120)).await;
 
-    assert_eq!(*store.lasts.lock().unwrap(), [seconds(5 * 60)]);
+    let lasts = store.lasts.lock().unwrap().clone();
+    assert_eq!(lasts.len(), 1);
+    assert_eq!(store.called("finish").len(), 1);
     let claimed = store.called("claim")[0];
     let renewed = store.called("renew");
-    let renewed: Vec<u64> = renewed
+    let renewed = renewed
         .iter()
         .map(|at| (*at - claimed).as_secs_f64().round() as u64)
         .collect();
-    assert_eq!(renewed, [30, 60, 65, 70]);
-    assert_eq!(store.called("finish").len(), 1);
     running.shutdown().await;
+    (lasts[0], renewed)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

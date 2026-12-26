@@ -46,12 +46,7 @@ mod tests {
 
     #[tokio::test]
     async fn lists_the_notes() {
-        let app = TestApp::new(
-            crate::app()
-                .database("sqlite::memory:")
-                .jwt(Jwt::hs256("a-test-secret-that-is-long-enough-for-hs256")),
-        )
-        .await;
+        let app = crate::test_app().await;
         note::ActiveModel {
             text: Set("first".to_owned()),
             ..Default::default()

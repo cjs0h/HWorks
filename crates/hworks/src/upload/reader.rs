@@ -452,6 +452,7 @@ mod tests {
     use axum::http::header::CONNECTION;
 
     use super::*;
+    use crate::errors::ErrorFormat;
     use crate::response::Reply;
 
     // Whichever of the errors a handler passes on.
@@ -463,7 +464,10 @@ mod tests {
         for _ in 0..2 {
             let error = reader.chunk().await.unwrap_err();
             assert_eq!(error.status(), StatusCode::PAYLOAD_TOO_LARGE);
-            assert_eq!(Reply::problem(&error).headers()[CONNECTION], "close");
+            assert_eq!(
+                Reply::error(&ErrorFormat::default(), &error).headers()[CONNECTION],
+                "close"
+            );
         }
     }
 }

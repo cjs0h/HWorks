@@ -71,7 +71,7 @@ pub(super) fn plan(changes: &mut Changes) -> Result<(), String> {
     )?;
     chain::add_call(changes, ".users::<crate::entities::user::Entity>()")?;
     // After the calls above: the tests build on `app()` as it will be.
-    let start = function_body(&chain::test_app(changes, &[], true)?);
+    let start = function_body(&chain::test_app(changes, None, true)?);
     let tests = render(TESTS, &[("start", &start)]);
     modules::add(changes, &["features", "auth", "tests"], tests)?;
 
@@ -202,7 +202,7 @@ mod tests {
     const REFRESH: &str = ".refresh_tokens(crate::features::auth::refresh_tokens())";
     const USERS: &str = ".users::<crate::entities::user::Entity>()";
     const LOOKED_UP: &str = "is now looked up in the table `user`";
-    const MANIFEST: &str = "[package]\nname = \"p\"\n\n[dependencies]\nhworks = \"0.1\"\n";
+    const MANIFEST: &str = "[package]\nname = \"p\"\n\n[dependencies]\nhworks = { version = \"0.1\", features = [\"sqlite\"] }\n";
 
     // A project as `new` lays it out, with `main` and `manifest` and the files of `more`.
     fn project(main: &str, manifest: &str, more: &[(&str, &str)]) -> PathBuf {
@@ -431,10 +431,7 @@ mod tests {
 
     #[test]
     fn dates_on_mysql_keep_their_fraction() {
-        let manifest = MANIFEST.replace(
-            "hworks = \"0.1\"",
-            "hworks = { version = \"0.1\", features = [\"mysql\"] }",
-        );
+        let manifest = MANIFEST.replace("\"sqlite\"", "\"mysql\"");
         let migrator = [("src/migrations/mod.rs", MIGRATOR)];
         let folder = project(&MAIN.replace(SYNC, MIGRATE), &manifest, &migrator);
 

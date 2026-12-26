@@ -85,6 +85,31 @@ fn the_functions_take_and_return_what_the_endpoints_do() {
     }
 }
 
+#[hworks::prelude::response]
+pub struct Failure {
+    pub code: String,
+    pub message: String,
+}
+
+#[test]
+fn the_client_throws_the_shape_that_the_application_answers_with() {
+    let app = sample::app_with_forms().error_body(|problem| Failure {
+        code: problem.code,
+        message: problem.detail.unwrap_or(problem.title),
+    });
+    let document = app.assemble().model().openapi_document(None).unwrap();
+    let generated = generate(&document).unwrap();
+    assert_eq!(generated.warnings, Vec::<String>::new());
+    let code = generated.code;
+    for expected in [
+        "  body: Failure | undefined;",
+        "export interface Failure {\n  code: string;\n  message: string;\n}",
+    ] {
+        assert!(code.contains(expected), "missing {expected:?} in:\n{code}");
+    }
+    assert!(!code.contains("Problem"), "{code}");
+}
+
 const USAGE: &str = r#"
 import { createClient } from "./api.ts";
 import type { User } from "./api.ts";

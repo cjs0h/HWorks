@@ -11,7 +11,7 @@ use super::Runtime;
 use crate::auth::{Principal, RequestHead};
 use crate::endpoint::EndpointMeta;
 use crate::errors::ApiError;
-use crate::response::{Reply, error_reply};
+use crate::response::Reply;
 use crate::services::Services;
 
 pub struct BeforeRequest<'a> {
@@ -47,7 +47,7 @@ pub struct Call {
 impl Call {
     // The reply for an error raised in a hook, mapped and logged like one raised in `handle`.
     pub fn error(&self, error: ApiError) -> Reply {
-        error_reply(&self.runtime.error_maps, error)
+        self.runtime.error(error)
     }
 
     // Puts `around` next to the pipeline, inside every hook.

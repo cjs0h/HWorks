@@ -113,6 +113,7 @@ impl Endpoint for Fail {
                 kind: "about:blank".into(),
                 title: "Payment Required".into(),
                 status: 402,
+                code: "payment_required".into(),
                 detail: Some("top up first".into()),
                 errors: Default::default(),
             }),
@@ -198,7 +199,9 @@ async fn every_error_becomes_a_problem_body() {
             Some("application/problem+json"),
             "{how}"
         );
-        let mut expected = json!({"type": "about:blank", "title": title, "status": status});
+        let code = title.to_lowercase().replace(' ', "_").replace('\'', "");
+        let mut expected =
+            json!({"type": "about:blank", "title": title, "status": status, "code": code});
         if let Some(detail) = detail {
             expected["detail"] = detail.into();
         }
@@ -211,6 +214,7 @@ async fn every_error_becomes_a_problem_body() {
         res.json(),
         json!({
             "type": "about:blank", "title": "One or more fields are invalid", "status": 400,
+            "code": "validation_failed",
             "errors": {"email": ["is already registered"]},
         })
     );

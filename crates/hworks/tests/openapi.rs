@@ -454,7 +454,10 @@ fn standard_and_declared_errors_are_problems() {
         "a redirect has no problem body"
     );
     let problem = component(&document, "Problem");
-    assert_eq!(problem["required"], json!(["type", "title", "status"]));
+    assert_eq!(
+        problem["required"],
+        json!(["type", "title", "status", "code"])
+    );
 }
 
 #[test]

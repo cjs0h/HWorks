@@ -22,9 +22,7 @@ use crate::errors::{ApiError, Result};
 use crate::idempotency::idempotent;
 use crate::log;
 use crate::pipeline::{Around, Call, Next, Progress, Runtime};
-use crate::response::{
-    Reply, Unread, error_reply, kept_headers, read_headers, read_whole, write_headers,
-};
+use crate::response::{Reply, Unread, kept_headers, read_headers, read_whole, write_headers};
 use crate::services::walk::{
     EarlierPostTakesCaller, GlobalTakesCaller, OwnPostProcessors, TakesCaller, short_name,
 };
@@ -220,7 +218,7 @@ impl Stored {
                     let name = &self.endpoint.name;
                     let why =
                         format!("an answer of `{name}` could not be read to be cached: {why}");
-                    return error_reply(&self.runtime.error_maps, ApiError::internal(why));
+                    return self.runtime.error(ApiError::internal(why));
                 }
             };
         }

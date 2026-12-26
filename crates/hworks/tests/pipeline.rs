@@ -523,7 +523,12 @@ async fn failures_that_are_not_api_errors_reveal_nothing() {
         assert_eq!(res.header("content-type"), Some("application/problem+json"));
         assert_eq!(
             res.json(),
-            json!({"type": "about:blank", "title": "Internal Server Error", "status": 500}),
+            json!({
+                "type": "about:blank",
+                "title": "Internal Server Error",
+                "status": 500,
+                "code": "internal_server_error",
+            }),
             "{what}"
         );
         assert!(!res.text().contains("secret"), "{what}");

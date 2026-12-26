@@ -390,7 +390,8 @@ fn handled(
     let names = listed(&columns(&fields));
     let (declaration, value) = (declaration(&fields), value(&fields));
     used.extend(fields);
-    let app = chain::test_app(changes, &[], false)?;
+    let own = [format!(".command_handler::<{command}Handler>()")];
+    let app = chain::test_app(changes, Some(&own), false)?;
     let content = render(
         COMMAND,
         &[
@@ -576,7 +577,8 @@ pub(super) fn handler(args: &HandlerArgs, changes: &mut Changes) -> Result<(), S
 
     let tests = match event_value(&found) {
         Ok(value) => {
-            let app = chain::test_app(changes, &[], false)?;
+            let own = [format!(".event_handler::<{}>()", name.pascal)];
+            let app = chain::test_app(changes, Some(&own), false)?;
             render(
                 HANDLER_TEST,
                 &[("app", &app), ("event", &event.pascal), ("value", &value)],

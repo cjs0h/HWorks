@@ -62,7 +62,7 @@ impl TestRequest {
         let body = axum::body::to_bytes(body, usize::MAX)
             .await
             .expect("the response body could not be read");
-        TestResponse::new(parts.status, parts.headers, body)
+        TestResponse::new(parts, body)
     }
 
     // Sends the request and leaves the response body unread.

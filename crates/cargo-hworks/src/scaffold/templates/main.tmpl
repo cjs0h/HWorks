@@ -12,6 +12,16 @@ pub fn app() -> App {
         .openapi("@@name@@", "0.1.0")
 }
 
+#[cfg(test)]
+pub async fn test_app() -> TestApp {
+    TestApp::new(
+        app()
+            .database("sqlite::memory:")
+            .jwt(Jwt::hs256("a-test-secret-that-is-long-enough-for-hs256")),
+    )
+    .await
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     app().serve(Env("LISTEN_ADDR").or("127.0.0.1:3000")).await?;

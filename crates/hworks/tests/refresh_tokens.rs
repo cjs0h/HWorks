@@ -197,6 +197,7 @@ fn refusal() -> Value {
         "type": "about:blank",
         "title": "One or more fields are invalid",
         "status": 400,
+        "code": "validation_failed",
         "errors": { "refresh_token": ["is not valid"] }
     })
 }

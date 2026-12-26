@@ -15,7 +15,7 @@ use crate::auth::{DynAuthenticator, Jwt, SignInScheme};
 use crate::binding::FieldKind;
 use crate::cors::Cors;
 use crate::endpoint::EndpointMeta;
-use crate::errors::StartupError;
+use crate::errors::{ErrorFormat, StartupError};
 use crate::log;
 use crate::pipeline::{
     self, Arriving, BodyLimit, DEFAULT_BODY_LIMIT, EndpointState, Order, Runtime,
@@ -62,7 +62,10 @@ pub struct Running {
 
 impl Running {
     pub fn router(&self) -> Router {
-        self.wrap(with_method_fallback(self.router.clone()))
+        self.wrap(with_method_fallback(
+            self.router.clone(),
+            &self.runtime.error_format,
+        ))
     }
 
     pub fn into_router(self) -> Router {
@@ -310,6 +313,7 @@ impl Assembled {
             challenges,
             accounts,
             error_maps: app.error_maps,
+            error_format: ErrorFormat::of(&model),
             pre_before,
             pre_after,
             post_before,

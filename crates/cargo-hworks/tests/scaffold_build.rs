@@ -397,10 +397,109 @@ fn an_endpoint_that_needs_a_user_follows_the_sign_in_of_the_application() {
         ".cookie_auth(\n            CookieAuth::new(Env(\"COOKIE_KEY\"))\n                \
          .valid_for(std::time::Duration::from_secs(60)),\n        )\n        .openapi(",
     );
+    edit(
+        &main,
+        ".database(\"sqlite::memory:\")",
+        ".database(\"sqlite::memory:\")\n            \
+         .cookie_auth(\n                \
+         CookieAuth::new(\"a-test-key-that-is-long-enough-for-cookies\")\n                    \
+         .valid_for(std::time::Duration::from_secs(60)),\n            )",
+    );
     hworks(&project, &["add", "users/delete", "--method", "delete"]);
 
     let out = passes(&project, &["test", "users::delete"], &[]);
     assert!(out.contains("test result: ok. 1 passed"), "{out}");
+}
+
+#[test]
+#[ignore = "compiles generated projects"]
+fn a_project_without_a_test_app_gets_tests_that_run_on_any_database() {
+    let hworks_crate = Path::new(env!("CARGO_MANIFEST_DIR")).join("../hworks");
+    let hworks_crate = hworks_crate.canonicalize().unwrap();
+    let main = "use hworks::prelude::*;\n\npub fn app() -> App {\n    App::new()\n        \
+                .cookie_auth(CookieAuth::new(Env(\"COOKIE_KEY\")))\n        \
+                .database(Env(\"DATABASE_URL\"))\n}\n\n\
+                #[tokio::main]\nasync fn main() -> Result<(), Box<dyn std::error::Error>> {\n    \
+                app().serve(\"127.0.0.1:0\").await?;\n    Ok(())\n}\n";
+    for db in ["sqlite", "postgres"] {
+        let folder = Folder::new(&format!("no-test-app-{db}"));
+        let project = folder.0.join(format!("no-test-app-{db}"));
+        fs::create_dir_all(project.join("src")).unwrap();
+        let manifest = format!(
+            "[package]\nname = \"no-test-app-{db}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+             [dependencies]\nhworks = {{ path = {hworks_crate:?}, features = [{db:?}] }}\n\
+             tokio = {{ version = \"1\", features = [\"macros\", \"rt-multi-thread\"] }}\n"
+        );
+        fs::write(project.join("Cargo.toml"), &manifest).unwrap();
+        fs::write(project.join("src/main.rs"), main).unwrap();
+
+        hworks(&project, &["add", "users/get", "--anonymous"]);
+        hworks(&project, &["add", "users/create", "--method", "post"]);
+        hworks(&project, &["make", "command", "Ping"]);
+        hworks(&project, &["make", "job", "Sweep"]);
+        hworks(&project, &["make", "event", "Pinged"]);
+        hworks(
+            &project,
+            &["make", "handler", "OnPing", "--event", "Pinged"],
+        );
+        hworks(&project, &["make", "processor", "Stamp", "--global"]);
+        hworks(&project, &["make", "middleware", "Log"]);
+        hworks(&project, &["make", "group", "Admin", "--roles", "admin"]);
+        let now = fs::read_to_string(project.join("Cargo.toml")).unwrap();
+        assert_eq!(now, manifest);
+        tests_pass(&project, 8, &[]);
+
+        hworks(&project, &["make", "service", "Billing"]);
+        tests_pass(&project, 9, &[]);
+        let lint = ["clippy", "--all-targets", "--", "-D", "warnings"];
+        passes(&project, &lint, &[]);
+        passes(&project, &["fmt", "--check"], &[]);
+    }
+}
+
+#[test]
+#[ignore = "compiles generated projects"]
+fn generated_tests_pass_when_the_application_has_an_error_shape_of_its_own() {
+    let folder = Folder::new("error-shape");
+    hworks(&folder.0, &["new", "error-shape", "--auth"]);
+    let project = folder.0.join("error-shape");
+    let main = project.join("src/main.rs");
+    edit(
+        &main,
+        "pub fn app() -> App {\n    App::new()\n",
+        "#[response]\npub struct ErrorBody {\n    pub error: ErrorInfo,\n}\n\n\
+         #[dto]\npub struct ErrorInfo {\n    pub code: String,\n    pub message: String,\n}\n\n\
+         pub fn app() -> App {\n    App::new()\n        \
+         .error_body(|problem: Problem| ErrorBody {\n            \
+         error: ErrorInfo {\n                code: problem.code,\n                \
+         message: problem.detail.unwrap_or(problem.title),\n            },\n        })\n",
+    );
+    hworks(
+        &project,
+        &["make", "resource", "Post", "title:string:unique"],
+    );
+
+    let out = passes(&project, &["test"], &[]);
+    assert!(out.contains("0 failed; 0 ignored"), "{out}");
+    passes(&project, &["fmt", "--check"], &[]);
+    let lint = ["clippy", "--all-targets", "--", "-D", "warnings"];
+    passes(&project, &lint, &[]);
+
+    hworks(&project, &["client", "typescript", "--out", "api.ts"]);
+    let client = fs::read_to_string(project.join("api.ts")).unwrap();
+    assert!(
+        client.contains("  body: ErrorBody | undefined;"),
+        "{client}"
+    );
+    let key = [("JWT_SECRET", "the-secret-of-the-example-test-0123456789")];
+    let answer = served(&project, "/nowhere", &key);
+    assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
+    assert!(
+        answer.contains("content-type: application/json\r\n"),
+        "{answer}"
+    );
+    let body = r#"{"error":{"code":"not_found","message":"Not Found"}}"#;
+    assert!(answer.ends_with(body), "{answer}");
 }
 
 // What `add --in-group` reads of a group has to be what the framework makes of it: the tests it
@@ -491,7 +590,6 @@ fn an_endpoint_added_to_a_bare_library_passes_its_test() {
         &folder.0,
         &["add", "users/get", "--route", "/users/{id}", "--anonymous"],
     );
-    // The test of the command discovers the endpoint that needs a signed-in user.
     hworks(&folder.0, &["make", "command", "Ping"]);
 
     tests_pass(&folder.0, 3, &[]);

@@ -54,7 +54,10 @@ impl TestApp {
             Err(error) => panic!("{error}"),
         };
         Self {
-            router: running.wrap(with_fallbacks(running.router.clone())),
+            router: running.wrap(with_fallbacks(
+                running.router.clone(),
+                &running.runtime.error_format,
+            )),
             running: Arc::new(running),
             signed_in: None,
             client: None,

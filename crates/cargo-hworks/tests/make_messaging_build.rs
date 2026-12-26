@@ -152,6 +152,25 @@ fn every_generator_on_every_database() {
     }
 }
 
+fn follow_the_step(project: &Path, out: &str) -> usize {
+    let Some(step) = out.lines().find(|line| line.contains("`crate::app()`")) else {
+        return 0;
+    };
+    let (call, rest) = step
+        .strip_prefix("next: add `")
+        .and_then(|step| step.split_once("` to `crate::app()` in the tests of "))
+        .unwrap();
+    let files: Vec<&str> = rest.split_once(": ").unwrap().0.split(", ").collect();
+    for file in &files {
+        let path = project.join(file);
+        let text = fs::read_to_string(&path).unwrap();
+        let signed = text.replace("crate::app()", &format!("crate::app(){call}"));
+        fs::write(path, signed).unwrap();
+    }
+    run(env!("CARGO"), project, &["fmt"]);
+    files.len()
+}
+
 #[test]
 #[ignore = "compiles generated projects"]
 fn every_generator_on_projects_of_another_shape() {
@@ -176,9 +195,12 @@ fn every_generator_on_projects_of_another_shape() {
         fs::write(project.join("Cargo.toml"), manifest).unwrap();
         fs::write(project.join("src/main.rs"), main).unwrap();
 
+        let mut told = 0;
         for arguments in EVERY {
-            hworks(&project, &format!("make {arguments}"));
+            let out = hworks(&project, &format!("make {arguments}"));
+            told += follow_the_step(&project, &out);
         }
+        assert_eq!(told, if main == without_discovery { 7 } else { 0 });
 
         // The events have none.
         builds_cleanly(&project, EVERY.len() - 2);

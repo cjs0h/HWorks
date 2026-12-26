@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { ApiError, createClient } from "./api.ts";
 import { createClient as createHostileClient } from "./hostile.ts";
 import { createClient as createKeyedClient } from "./keys.ts";
+import { ApiError as ShapedError, createClient as createShapedClient } from "./errors.ts";
 
 const printed = [];
 for (const level of ["log", "info", "warn", "error", "debug", "trace"]) {
@@ -107,6 +108,23 @@ reply = (outgoing) => {
   outgoing.end("<h1>bad gateway</h1>");
 };
 await assert.rejects(client.health(), (error) => error.status === 502 && error.problem.status === 502);
+
+const shaped = createShapedClient({ baseUrl });
+const taken = { error: { code: "username_taken", message: "the username is taken" } };
+reply = json(taken, 409);
+await assert.rejects(shaped.createUser({ name: "a" }), (error) => {
+  assert.ok(error instanceof ShapedError);
+  assert.equal(error.status, 409);
+  assert.equal(error.message, "HTTP 409");
+  assert.deepEqual(error.body, taken);
+  assert.equal("problem" in error, false);
+  return true;
+});
+reply = (outgoing) => {
+  outgoing.writeHead(502, { "content-type": "text/html" });
+  outgoing.end("<h1>bad gateway</h1>");
+};
+await assert.rejects(shaped.health(), (error) => error.status === 502 && error.body === undefined);
 
 const count = requests.length;
 for (const symbol of ["", ".", ".."]) {

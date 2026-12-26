@@ -95,7 +95,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 There is no route table to add the endpoint to, no extractors, no OpenAPI entry to write and no call to a validator. The attributes register the endpoint, the request type says where each field comes from and what rules it has, and the document at `/openapi.json` (with a viewer at `/docs`) is built from the same types. A request that breaks a rule never reaches `handle`:
 
 ```json
-{"type":"about:blank","title":"One or more fields are invalid","status":400,"errors":{"name":["must be at least 1 character long"]}}
+{"type":"about:blank","title":"One or more fields are invalid","status":400,"code":"validation_failed","errors":{"name":["must be at least 1 character long"]}}
 ```
 
 ## Getting started
@@ -130,7 +130,7 @@ cargo test
 cargo run
 ```
 
-The new endpoints need a signed-in caller, so the generator adds `.jwt(Jwt::hs256(Env("JWT_SECRET")))` to the application. From now on it does not start without `JWT_SECRET`, at least 32 bytes. The tests set their own. To have something that signs users in, add accounts (register, sign in, refresh, sign out, who am I, change password):
+The new endpoints need a signed-in caller, so the generator adds `.jwt(Jwt::hs256(Env("JWT_SECRET")))` to the application. From now on it does not start without `JWT_SECRET`, at least 32 bytes. The tests set their own, in `test_app()`. To have something that signs users in, add accounts (register, sign in, refresh, sign out, who am I, change password):
 
 ```sh
 cargo hworks make auth
@@ -151,7 +151,7 @@ cargo hworks client typescript --out web/api.ts
 |---|---|---|
 | Request binding | Fills one struct from the route, query string, headers, token claims and a JSON or form body | `#[request]`, `#[query]`, `#[header("..")]`, `#[claim("..")]` |
 | Validation | Checks rules on fields before `handle` runs | `#[validate(..)]` |
-| Responses and errors | Typed responses; errors as problem details (`application/problem+json`) | `#[response]`, `Created`, `Accepted`, `NoContent`, `ApiError`, `App::map_error` |
+| Responses and errors | Typed responses; errors as problem details (`application/problem+json`), or in a shape of your own | `#[response]`, `Created`, `Accepted`, `NoContent`, `ApiError`, `App::map_error`, `App::error_body` |
 | Sign-in | JWT bearer tokens, encrypted sign-in cookies, rotating refresh tokens, or your own scheme | `App::jwt`, `App::cookie_auth`, `App::refresh_tokens`, `App::authenticator` |
 | User store | Accounts in a table of your own, with argon2id password hashing, sign-in, refresh, roles and disabling | `App::users`, `Users`, `UserEntity`, `Passwords` |
 | Authorization | Roles, permissions and policy functions on each endpoint | `c.roles`, `c.permissions`, `c.policy`, `Principal` |
@@ -170,7 +170,7 @@ cargo hworks client typescript --out web/api.ts
 | Forms and files | Uploads in memory or streamed; files sent back | `#[request(form)]`, `UploadedFile`, `UploadStream`, `FileResponse` |
 | Command bus | One handler per command, optional middleware, streamed results | `#[command]`, `#[command_handler]`, `Bus::send` |
 | Event bus | Any number of handlers per event, in process | `#[event]`, `#[event_handler]`, `Bus::publish` |
-| Job queues | Commands run later, with retries; kept in the database if there is one | `Jobs::enqueue`, `Jobs::enqueue_in` |
+| Job queues | Commands run later, with retries; kept in the database if there is one | `Jobs::enqueue`, `Jobs::enqueue_in`, `App::jobs` |
 | Remote calls | Commands and events between applications (feature `remote`) | `App::remote_server`, `App::remote` |
 | Database | SeaORM 2 on SQLite, PostgreSQL, MySQL or MariaDB, with migrations or schema sync | `App::database`, `Db`, `App::migrations`, `App::sync_schema` |
 | OpenAPI | An OpenAPI 3.1 document and a viewer | `App::openapi` |
@@ -213,6 +213,42 @@ fn no_spaces(text: &str) -> Result<(), ValidationError> {
 ```
 
 For a check that needs `handle`, such as a username that is already taken, return an error: `Err(ApiError::conflict("the username is taken"))` or `Err(ApiError::invalid("username", "is reserved"))`.
+
+### Errors in a shape of your own
+
+Every error has a `code` that a client can compare. It comes from the status, such as `not_found` or `conflict`, and is `validation_failed` when fields are named. An error can say its own: `ApiError::conflict("the username is taken").with_code("username_taken")`.
+
+Errors are problem details. For clients that expect another shape, give `error_body` a function that makes it:
+
+```rust
+use hworks::prelude::*;
+
+#[response]
+pub struct ErrorBody {
+    pub error: ErrorInfo,
+}
+
+#[dto]
+pub struct ErrorInfo {
+    pub code: String,
+    pub message: String,
+}
+
+pub fn app() -> App {
+    App::new().error_body(|problem: Problem| ErrorBody {
+        error: ErrorInfo {
+            code: problem.code,
+            message: problem.detail.unwrap_or(problem.title),
+        },
+    })
+}
+```
+
+```json
+{"error":{"code":"username_taken","message":"the username is taken"}}
+```
+
+Every error of the application has this shape, including a 404 for an unknown path and a 401. The body is sent as `application/json`, and the OpenAPI document and the TypeScript client describe it. The function gets what the client may see: the cause of a 500 is not in it. The messages of each field are in `problem.errors`. In a test, `res.problem()` still gives the `Problem`.
 
 ### Policies that many endpoints share
 
@@ -469,6 +505,14 @@ async fn handle(&self, req: PlaceOrderRequest) -> Result<Created<OrderPlaced>> {
     Ok(Created(OrderPlaced { order_id: order.id }))
 }
 ```
+
+A job that a clean shutdown cuts off is free at once. After a crash or a `kill -9` it waits 5 minutes for the instance that had it, and then another one runs it again. For a shorter wait, from 30 seconds on:
+
+```rust
+App::new().jobs(JobSettings::new().retry_after_crash(Duration::from_secs(60)))
+```
+
+An instance that cannot reach the database for about that long stops its running jobs, and they are run again.
 
 ### An event and its handler
 

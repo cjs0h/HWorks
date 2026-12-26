@@ -26,12 +26,12 @@ use crate::auth::{Principal, RequestHead};
 use crate::binding::FieldKind;
 use crate::database::has_database;
 use crate::endpoint::{Config, Endpoint, EndpointMeta};
-use crate::errors::{ApiError, BoxError, StartupError};
+use crate::errors::{ApiError, BoxError, ErrorFormat, StartupError};
 use crate::log;
 use crate::openapi::RequiredHeaders;
 use crate::pipeline::{Around, Call, Caller, Next, Progress, Runtime};
 use crate::rate_limit::Limits;
-use crate::response::{REPLAYED, Reply, Unread, error_reply, kept_headers, read_whole};
+use crate::response::{REPLAYED, Reply, Unread, kept_headers, read_whole};
 use crate::services::walk::short_name;
 use crate::services::{Startup, Tasks};
 
@@ -220,6 +220,7 @@ impl Around for Idempotency {
         };
         call.innermost(move |progress, pipeline| Box::pin(gate.enter(progress, pipeline)));
         let progress = call.progress.clone();
+        let runtime = call.runtime.clone();
         // A task of its own: a client that goes away does not stop the request, and shutdown
         // waits for it.
         let work = async move {
@@ -228,17 +229,20 @@ impl Around for Idempotency {
             progress.give_up();
             reply
         };
-        joined(tasks.spawn(work.in_current_span())).await
+        joined(tasks.spawn(work.in_current_span()), &runtime.error_format).await
     }
 }
 
-async fn joined(task: JoinHandle<Option<Reply>>) -> Reply {
+async fn joined(task: JoinHandle<Option<Reply>>, format: &ErrorFormat) -> Reply {
     match task.await {
         Ok(Some(reply)) => reply,
-        Ok(None) => Reply::problem(&ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the server is shutting down",
-        )),
+        Ok(None) => Reply::error(
+            format,
+            &ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the server is shutting down",
+            ),
+        ),
         Err(error) => resume_unwind(error.into_panic()),
     }
 }
@@ -261,11 +265,12 @@ struct Gate {
 impl Gate {
     async fn enter(self, progress: Arc<Progress>, pipeline: BoxFuture<'static, Reply>) -> Reply {
         let tasks = self.tasks.clone();
+        let runtime = self.runtime.clone();
         // A hook that gives up on the request drops this.
         let _abandoned = Abandoned(progress.clone());
         // A task of its own, so that nothing stops `handle` once it has started.
         let work = self.run(progress, pipeline);
-        joined(tasks.spawn(work.in_current_span())).await
+        joined(tasks.spawn(work.in_current_span()), &runtime.error_format).await
     }
 
     async fn run(self, progress: Arc<Progress>, pipeline: BoxFuture<'static, Reply>) -> Reply {
@@ -307,7 +312,7 @@ impl Gate {
                     unsure: true,
                 };
                 pending.keep_trying(until, &self.tasks);
-                return no_answer();
+                return no_answer(&self.runtime.error_format);
             }
             Err(error) => return self.error(ApiError::internal(error)),
         }
@@ -333,11 +338,13 @@ impl Gate {
             claim.release(held, &self.tasks).await;
             return reply;
         }
-        claim.finish(reply, held, &self.tasks).await
+        claim
+            .finish(reply, held, &self.tasks, &self.runtime.error_format)
+            .await
     }
 
     fn error(&self, error: ApiError) -> Reply {
-        error_reply(&self.runtime.error_maps, error)
+        self.runtime.error(error)
     }
 
     async fn ticket(&self) -> Result<(Ticket, Seal), ApiError> {
@@ -409,7 +416,7 @@ impl Gate {
     ) -> Reply {
         let found = match self.store.find(ticket.id).await {
             Ok(found) => found,
-            Err(error) if unanswered(&error) => return no_answer(),
+            Err(error) if unanswered(&error) => return no_answer(&self.runtime.error_format),
             Err(error) => return self.error(ApiError::internal(error)),
         };
         let sent = found.as_ref().map(|found| found.request).or(holder);
@@ -432,7 +439,7 @@ impl Gate {
         }
         // What is replayed is of a request that was handled.
         progress.start();
-        let mut reply = replay(outcome);
+        let mut reply = replay(outcome, &self.runtime.error_format);
         reply.handled = true;
         reply
     }
@@ -518,8 +525,8 @@ impl Claimed {
         self.settle(None, held, tasks).await;
     }
 
-    async fn finish(&self, reply: Reply, held: Held, tasks: &Tasks) -> Reply {
-        let (mut reply, outcome) = outcome(&self.endpoint, reply).await;
+    async fn finish(&self, reply: Reply, held: Held, tasks: &Tasks, format: &ErrorFormat) -> Reply {
+        let (mut reply, outcome) = outcome(&self.endpoint, reply, format).await;
         reply.handled = true;
         let sealed = self.sealed(outcome);
         // `handle` has run: from here on the key is not freed for a second run.
@@ -711,10 +718,9 @@ fn unavailable(why: &str) -> ApiError {
 }
 
 // Not by way of `Gate::error`, which would log what the time limit has logged.
-fn no_answer() -> Reply {
-    Reply::problem(&unavailable(
-        "the Idempotency-Key could not be checked in time, try again",
-    ))
+fn no_answer(format: &ErrorFormat) -> Reply {
+    let error = unavailable("the Idempotency-Key could not be checked in time, try again");
+    Reply::error(format, &error)
 }
 
 fn different() -> ApiError {
@@ -726,7 +732,7 @@ fn different() -> ApiError {
 
 // The reply to send, and what a retry gets. A body not known to be too large is read here: a
 // stream, or one that says less than it holds.
-async fn outcome(endpoint: &str, reply: Reply) -> (Reply, Outcome) {
+async fn outcome(endpoint: &str, reply: Reply, format: &ErrorFormat) -> (Reply, Outcome) {
     if let Some(length) = reply.length()
         && length > LARGEST_KEPT as u64
     {
@@ -739,7 +745,8 @@ async fn outcome(endpoint: &str, reply: Reply) -> (Reply, Outcome) {
                 "the response of {endpoint} cannot be stored, so a retry is told only that the \
                  request was completed: {why}"
             ));
-            return (Reply::problem(&ApiError::internal(why)), Outcome::NotKept);
+            let reply = Reply::error(format, &ApiError::internal(why));
+            return (reply, Outcome::NotKept);
         }
         // `handle` has run: a body that cannot be read makes the outcome a 500, which is stored.
         Err(Unread::Broken(why)) => {
@@ -747,7 +754,7 @@ async fn outcome(endpoint: &str, reply: Reply) -> (Reply, Outcome) {
                 "the response of {endpoint} cannot be stored, which an idempotent endpoint \
                  needs: {why}"
             ));
-            Reply::problem(&ApiError::internal(why))
+            Reply::error(format, &ApiError::internal(why))
         }
     };
     let outcome = Outcome::Response {
@@ -767,15 +774,18 @@ fn too_large(endpoint: &str, size: u64) -> Outcome {
 }
 
 // `None`: the record does not open, which makes a failure of its own.
-fn replay(outcome: Option<Outcome>) -> Reply {
+fn replay(outcome: Option<Outcome>, format: &ErrorFormat) -> Reply {
     let mut reply = match outcome {
         Some(Outcome::Response {
             status,
             headers,
             body,
         }) => Reply::new(status, headers, body),
-        Some(Outcome::NotKept) => completed_but_not_kept(),
-        None => Reply::problem(&ApiError::internal("the stored outcome does not open")),
+        Some(Outcome::NotKept) => completed_but_not_kept(format),
+        None => {
+            let error = ApiError::internal("the stored outcome does not open");
+            Reply::error(format, &error)
+        }
     };
     reply.headers_mut().insert(
         HeaderName::from_static(REPLAYED),
@@ -785,13 +795,11 @@ fn replay(outcome: Option<Outcome>) -> Reply {
 }
 
 // `ApiError` leaves the detail out of a 500, and this one is written for the client.
-fn completed_but_not_kept() -> Reply {
+fn completed_but_not_kept(format: &ErrorFormat) -> Reply {
     let error = ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "");
     let mut problem = error.problem();
     problem.detail = Some(
         "the request was completed, but its response was not kept and cannot be replayed".into(),
     );
-    let reply = Reply::problem(&error);
-    let body = serde_json::to_vec(&problem).unwrap_or_default();
-    Reply::new(reply.status(), reply.headers().clone(), body)
+    Reply::problem(format, &error, problem)
 }

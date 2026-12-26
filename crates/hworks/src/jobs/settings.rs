@@ -13,6 +13,7 @@ pub struct JobSettings {
     pub(super) size_limit: Option<usize>,
     pub(super) limits: Vec<Limits>,
     pub(super) store: Option<Arc<dyn DynJobStore>>,
+    pub(super) crash_wait: Option<Duration>,
     pub(super) timing: Timing,
 }
 
@@ -55,6 +56,15 @@ impl Default for Timing {
     }
 }
 
+impl Timing {
+    fn claims_last(&mut self, lease: Duration) {
+        let most = Self::default();
+        self.lease = lease;
+        self.renew = most.renew.min(lease / 10);
+        self.retry = most.retry.min(lease / 20);
+    }
+}
+
 impl JobSettings {
     pub fn new() -> Self {
         Self::default()
@@ -68,6 +78,12 @@ impl JobSettings {
 
     pub fn time_limit(mut self, limit: Duration) -> Self {
         self.time_limit = Some(limit);
+        self
+    }
+
+    pub fn retry_after_crash(mut self, wait: Duration) -> Self {
+        self.crash_wait = Some(wait);
+        self.timing.claims_last(wait);
         self
     }
 

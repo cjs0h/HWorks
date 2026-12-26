@@ -69,13 +69,17 @@ pub fn generate(document: &Value) -> Result<Generated, Error> {
         methods.push_str(&method(operation, aliased, &mut types, &mut requests)?);
     }
 
+    let error = api
+        .error
+        .map(|schema| types.render(schema, "the body of an error", Level::Plain));
+
     let mut components = BTreeMap::new();
     while let Some((key, level)) = types.pending.pop() {
         let (name, code) = types.declare(&key, level);
         components.insert(name, code);
     }
 
-    let mut code = format!("{HEADER}\n{}\n", runtime(&api.keys));
+    let mut code = format!("{HEADER}\n{}\n", runtime(&api.keys, error.as_ref()));
     for declaration in components.values() {
         code.push_str(declaration);
         code.push('\n');
@@ -94,12 +98,14 @@ pub fn generate(document: &Value) -> Result<Generated, Error> {
 }
 
 // The lines of the runtime from `//#keys` to `//#end` are for documents with header keys.
-fn runtime(keys: &[Key<'_>]) -> String {
+fn runtime(keys: &[Key<'_>], error: Option<&Ts>) -> String {
     let mut out = String::new();
     let mut omitted = false;
     for line in RUNTIME.lines() {
         match line {
             "//#keys" => omitted = keys.is_empty(),
+            "//#standard" => omitted = error.is_some(),
+            "//#custom" => omitted = error.is_none(),
             "//#end" => omitted = false,
             _ if !omitted => {
                 out.push_str(line);
@@ -119,7 +125,11 @@ fn runtime(keys: &[Key<'_>]) -> String {
             .member()
         })
         .collect();
-    out.replacen("$KEYS", &format!("{{ {} }}", schemes.join("; ")), 1)
+    let out = out.replacen("$KEYS", &format!("{{ {} }}", schemes.join("; ")), 1);
+    match error {
+        Some(error) => out.replace("$ERROR", &error.to_string()),
+        None => out,
+    }
 }
 
 // The body component that already is the whole request type, under the same name.

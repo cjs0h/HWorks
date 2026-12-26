@@ -113,12 +113,7 @@ fn has(project: &Path, path: &str, parts: &[&str]) {
     }
 }
 
-const APP_TEST: &str = "TestApp::new(
-            crate::app()
-                .database(\"sqlite::memory:\")
-                .jwt(Jwt::hs256(\"a-test-secret-that-is-long-enough-for-hs256\")),
-        )
-        .await;";
+const APP_TEST: &str = "        let app = crate::test_app().await;\n";
 
 #[test]
 fn a_command_has_its_handler_and_a_test_that_sends_it() {
@@ -160,12 +155,7 @@ mod tests {
 
     #[tokio::test]
     async fn is_handled() {
-        let app = TestApp::new(
-            crate::app()
-                .database("sqlite::memory:")
-                .jwt(Jwt::hs256("a-test-secret-that-is-long-enough-for-hs256")),
-        )
-        .await;
+        let app = crate::test_app().await;
         let command = SendNote {
             to: "user1@example.com".to_owned(),
             note: None,
@@ -500,8 +490,11 @@ fn without_an_app_function_the_tests_make_an_application() {
     has(
         &project,
         "src/commands/ping.rs",
-        // It discovers the endpoints of the project, which may need a signed-in user.
-        &["TestApp::new(", "App::new()", ".jwt(Jwt::hs256("],
+        &[
+            "App::new()",
+            ".without_discovery()",
+            ".command_handler::<PingHandler>()",
+        ],
     );
     has(
         &project,
@@ -523,6 +516,27 @@ const EVERY: &[&str] = &[
     "group Admin --roles admin,staff",
     "group Public --anonymous",
 ];
+
+#[test]
+fn every_test_starts_with_the_test_app_of_a_new_project() {
+    let project = new_project("shared-start");
+    for arguments in EVERY {
+        make(&project, arguments);
+    }
+    make(&project, "resource Post title:string note:ref:note");
+    make(&project, "auth");
+    let mut tested = 0;
+    for (file, text) in disk(&project) {
+        let starts = text.matches("crate::test_app().await").count();
+        assert_eq!(
+            text.contains("TestApp::new("),
+            file.ends_with("src/main.rs"),
+            "{file:?}"
+        );
+        tested += starts;
+    }
+    assert_eq!(tested, 1 + EVERY.len() - 1 + 1 + 1);
+}
 
 #[test]
 fn a_name_that_would_not_compile_is_refused() {

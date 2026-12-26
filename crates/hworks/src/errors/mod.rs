@@ -1,4 +1,5 @@
 mod fields;
+mod format;
 mod map;
 mod problem;
 mod startup;
@@ -9,6 +10,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 
 pub use fields::FieldErrors;
 pub(crate) use fields::{cut_key, cut_message, cut_path};
+pub(crate) use format::{ErrorFormat, panic_text};
 pub(crate) use map::ErrorMaps;
 pub use problem::Problem;
 pub use startup::StartupError;
@@ -21,6 +23,7 @@ pub struct ApiError(Box<Inner>);
 
 struct Inner {
     status: StatusCode,
+    code: Option<String>,
     detail: Option<String>,
     errors: FieldErrors,
     headers: HeaderMap,
@@ -34,6 +37,7 @@ impl ApiError {
     fn build(status: StatusCode, detail: Option<String>) -> Self {
         Self(Box::new(Inner {
             status,
+            code: None,
             detail,
             errors: FieldErrors::new(),
             headers: HeaderMap::new(),
@@ -84,6 +88,11 @@ impl ApiError {
         self
     }
 
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.0.code = Some(code.into());
+        self
+    }
+
     pub fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
         self.0.headers.append(name, value);
         self
@@ -112,6 +121,10 @@ impl ApiError {
         self.0.status
     }
 
+    pub fn code(&self) -> Option<&str> {
+        self.0.code.as_deref()
+    }
+
     pub fn detail(&self) -> Option<&str> {
         self.0.detail.as_deref()
     }
@@ -129,7 +142,12 @@ impl ApiError {
     }
 
     pub fn problem(&self) -> Problem {
-        Problem::from_parts(self.0.status, self.0.detail.clone(), &self.0.errors)
+        Problem::from_parts(
+            self.0.status,
+            self.0.code.clone(),
+            self.0.detail.clone(),
+            &self.0.errors,
+        )
     }
 }
 
@@ -191,6 +209,9 @@ impl fmt::Debug for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = f.debug_struct("ApiError");
         debug.field("status", &self.0.status);
+        if let Some(code) = &self.0.code {
+            debug.field("code", code);
+        }
         if let Some(detail) = &self.0.detail {
             debug.field("detail", detail);
         }

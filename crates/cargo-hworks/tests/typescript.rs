@@ -27,6 +27,7 @@ fn workspace(name: &str) -> PathBuf {
         ("api.ts", include_str!("fixtures/api.json")),
         ("hostile.ts", include_str!("fixtures/hostile.json")),
         ("keys.ts", include_str!("fixtures/keys.json")),
+        ("errors.ts", include_str!("fixtures/errors.json")),
     ] {
         let document = serde_json::from_str(fixture).unwrap();
         fs::write(directory.join(file), generate(&document).unwrap().code).unwrap();
@@ -61,13 +62,14 @@ fn generated_files_pass_tsc() {
             include_str!("fixtures/hostile-usage.ts"),
         ),
         ("keys-usage.ts", include_str!("fixtures/keys-usage.ts")),
+        ("errors-usage.ts", include_str!("fixtures/errors-usage.ts")),
     ] {
         fs::write(directory.join(file), content).unwrap();
     }
     run(
         &directory,
         "npx",
-        &[TSC, &["api.ts", "hostile.ts", "keys.ts"]].concat(),
+        &[TSC, &["api.ts", "hostile.ts", "keys.ts", "errors.ts"]].concat(),
     );
     let strictest = [
         "--module",
@@ -84,6 +86,7 @@ fn generated_files_pass_tsc() {
         "hostile.ts",
         "hostile-usage.ts",
         "keys-usage.ts",
+        "errors-usage.ts",
     ];
     run(&directory, "npx", &[TSC, &strictest[..]].concat());
 }

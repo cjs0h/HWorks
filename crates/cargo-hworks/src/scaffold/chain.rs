@@ -2,12 +2,15 @@
 //! and how a test builds on it.
 
 use std::collections::HashSet;
+use std::fs;
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use quote::ToTokens;
 use syn::spanned::Spanned;
-use syn::{Expr, Item, ItemFn, ReturnType, Stmt, Type};
+use syn::{Expr, Item, ItemFn, Path, ReturnType, Stmt, Type};
 
 use super::changes::Changes;
+use super::manifest;
 
 const SECRET: &str = ".jwt(Jwt::hs256(\"a-test-secret-that-is-long-enough-for-hs256\"))";
 
@@ -18,7 +21,7 @@ fn app_function(file: &syn::File) -> Option<&ItemFn> {
             if function.sig.ident == "app"
                 && function.sig.inputs.is_empty()
                 && function.sig.asyncness.is_none()
-                && returns_app(&function.sig.output) =>
+                && returns(&function.sig.output, "App") =>
         {
             Some(function)
         }
@@ -26,24 +29,46 @@ fn app_function(file: &syn::File) -> Option<&ItemFn> {
     })
 }
 
-fn returns_app(output: &ReturnType) -> bool {
+fn returns(output: &ReturnType, name: &str) -> bool {
     matches!(output, ReturnType::Type(_, returned)
         if matches!(&**returned, Type::Path(path)
-            if path.path.segments.last().is_some_and(|last| last.ident == "App")))
+            if path.path.segments.last().is_some_and(|last| last.ident == name)))
 }
 
 /// The methods the crate root calls outside its modules, such as `database` or `jwt`; `None`
 /// without a `fn app() -> App`.
 pub(super) fn app_calls(changes: &Changes) -> Result<Option<HashSet<String>>, String> {
-    let (text, file) = changes.parse(changes.project.root)?;
+    let (_, file) = changes.parse(changes.project.root)?;
     if app_function(&file).is_none() {
         return Ok(None);
     }
     let mut calls = HashSet::new();
-    if let Ok(tokens) = text.trim_start_matches('\u{feff}').parse() {
-        method_calls(tokens, &mut calls);
+    for item in file.items.iter().filter(|item| !is_for_tests(item)) {
+        method_calls(item.to_token_stream(), &mut calls);
     }
     Ok(Some(calls))
+}
+
+fn is_for_tests(item: &Item) -> bool {
+    matches!(item, Item::Fn(function) if function.sig.ident == "test_app"
+    || function.attrs.iter().any(|attribute| {
+        attribute.path().is_ident("cfg")
+            && attribute.parse_args::<Path>().is_ok_and(|only| only.is_ident("test"))
+    }))
+}
+
+fn test_function(file: &syn::File) -> Option<&ItemFn> {
+    file.items.iter().find_map(|item| match item {
+        Item::Fn(function)
+            if function.sig.ident == "test_app"
+                && function.sig.inputs.is_empty()
+                && function.sig.asyncness.is_some()
+                && returns(&function.sig.output, "TestApp") =>
+        {
+            Some(function)
+        }
+        _ => None,
+    })
 }
 
 // The names of the methods called outside inline modules such as `mod tests`.
@@ -247,63 +272,142 @@ pub(super) fn add_jwt(changes: &mut Changes) -> Result<bool, String> {
         return Ok(false);
     }
     let (text, _) = changes.parse(changes.project.root)?;
-    let call = if text.contains("hworks::prelude::*") {
+    let prelude = text.contains("hworks::prelude::*");
+    let call = if prelude {
         ".jwt(Jwt::hs256(Env(\"JWT_SECRET\")))"
     } else {
         ".jwt(hworks::Jwt::hs256(hworks::Env(\"JWT_SECRET\")))"
     };
-    add_call(changes, call)
+    let added = add_call(changes, call)?;
+    if added {
+        let secret = if prelude {
+            SECRET.to_owned()
+        } else {
+            SECRET.replace("Jwt::", "hworks::Jwt::")
+        };
+        sign_tests_in(changes, &secret)?;
+    }
+    Ok(added)
 }
 
-/// The statement `let app = TestApp::new(..).await;` for a test function in `mod tests`,
-/// indented as rustfmt leaves it, without a final newline. It builds on the project's `app()`,
-/// with test values for what that reads from the environment. Without an `app()` it makes an
-/// application of `own`, calls on `App::new()` such as `.without_discovery()`, signed in by
-/// token when `signed` or when `own` leaves discovery on.
-pub(super) fn test_app(changes: &Changes, own: &[String], signed: bool) -> Result<String, String> {
-    let calls = app_calls(changes)?;
-    let mut settings = Vec::new();
-    let start = if let Some(calls) = &calls {
-        // A setting of several lines goes first, or rustfmt would lay the chain out anew.
-        if calls.contains("cookie_auth") {
-            settings.push(
-                ".cookie_auth(\n                    \
-                 CookieAuth::new(\"a-test-key-that-is-long-enough-for-cookies\")\n                        \
-                 .valid_for(std::time::Duration::from_secs(3600)),\n                )"
-                    .to_owned(),
-            );
+fn sign_tests_in(changes: &mut Changes, secret: &str) -> Result<(), String> {
+    let (_, file) = changes.parse(changes.project.root)?;
+    if let Some(function) = test_function(&file) {
+        let mut calls = HashSet::new();
+        method_calls(function.to_token_stream(), &mut calls);
+        if !calls.contains("jwt") {
+            changes.next_step(format!(
+                "add `{secret}` to the application that `test_app()` starts: `app()` now reads \
+                 JWT_SECRET"
+            ));
         }
-        if calls.contains("database") {
-            settings.push(".database(\"sqlite::memory:\")".to_owned());
+        return Ok(());
+    }
+    let files = starting_app(changes, "src");
+    if !files.is_empty() {
+        changes.next_step(format!(
+            "add `{secret}` to `crate::app()` in the tests of {}: `app()` now reads JWT_SECRET",
+            files.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn starting_app(changes: &Changes, folder: &str) -> Vec<String> {
+    let entries = changes.project.path(folder).ok().map(fs::read_dir);
+    let mut found = Vec::new();
+    for entry in entries.into_iter().flatten().flatten().flatten() {
+        let (Ok(kind), Ok(name)) = (entry.file_type(), entry.file_name().into_string()) else {
+            continue;
+        };
+        let name = format!("{folder}/{name}");
+        if kind.is_dir() {
+            found.extend(starting_app(changes, &name));
+        } else if name.ends_with(".rs")
+            && let Ok(Some(text)) = changes.read(&name)
+            && text.contains("TestApp::new(")
+            && text.contains("crate::app()")
+            && !text.contains(".jwt(")
+        {
+            found.push(name);
         }
-        // Also when `app()` has no sign-in yet, so that the test still runs once it has.
-        settings.push(SECRET.to_owned());
-        "crate::app()"
-    } else {
-        settings.extend_from_slice(own);
-        // Discovery brings in every endpoint of the project, and one may need a signed-in user.
-        let discovers = !own.iter().any(|call| call == ".without_discovery()");
-        if signed || discovers {
-            settings.push(SECRET.to_owned());
-        }
-        "App::new()"
+    }
+    found.sort();
+    found
+}
+
+/// The statement `let app = ..;` for a test function in `mod tests`, indented as rustfmt leaves
+/// it, without a final newline.
+pub(super) fn test_app(
+    changes: &mut Changes,
+    own: Option<&[String]>,
+    signed: bool,
+) -> Result<String, String> {
+    let (_, file) = changes.parse(changes.project.root)?;
+    if test_function(&file).is_some() {
+        return Ok("        let app = crate::test_app().await;".to_owned());
+    }
+    let Some(calls) = app_calls(changes)? else {
+        return Ok(isolated(own.unwrap_or_default(), signed));
     };
-    // Laid out as rustfmt would.
-    let argument = match settings.as_slice() {
-        [] => start.to_owned(),
-        [only] if calls.is_some() && only.starts_with(".database") => format!("{start}{only}"),
+    let mut settings = Vec::new();
+    // A setting of several lines goes first, or rustfmt would lay the chain out anew.
+    if calls.contains("cookie_auth") {
+        settings.push(
+            ".cookie_auth(\n                    \
+             CookieAuth::new(\"a-test-key-that-is-long-enough-for-cookies\")\n                        \
+             .valid_for(std::time::Duration::from_secs(3600)),\n                )"
+                .to_owned(),
+        );
+    }
+    if calls.contains("database") {
+        if manifest::tests_lack_sqlite(changes)? {
+            if let Some(own) = own {
+                changes.next_step(format!(
+                    "the test starts without the database of `app()`, as hworks has no feature \
+                     `sqlite` here: write `#[cfg(test)] pub async fn test_app() -> TestApp` in \
+                     {}, and every test written from then on starts with it",
+                    changes.project.root
+                ));
+                return Ok(isolated(own, signed));
+            }
+            manifest::add_sqlite_to_tests(changes)?;
+        }
+        settings.push(".database(\"sqlite::memory:\")".to_owned());
+    }
+    if calls.contains("jwt") || (signed && !calls.contains("cookie_auth")) {
+        settings.push(SECRET.to_owned());
+    }
+    Ok(statement("crate::app()", &settings))
+}
+
+pub(super) fn isolated(own: &[String], signed: bool) -> String {
+    let mut settings = vec![".without_discovery()".to_owned()];
+    settings.extend_from_slice(own);
+    if signed {
+        settings.push(SECRET.to_owned());
+    }
+    statement("App::new()", &settings)
+}
+
+// Laid out as rustfmt would.
+fn statement(start: &str, settings: &[String]) -> String {
+    match settings {
+        [] => format!("        let app = TestApp::new({start}).await;"),
+        [only] if start.len() + only.len() <= 60 => {
+            format!("        let app = TestApp::new({start}{only}).await;")
+        }
         _ => {
             let settings: String = settings
                 .iter()
                 .map(|setting| format!("\n                {setting}"))
                 .collect();
-            return Ok(format!(
+            format!(
                 "        let app = TestApp::new(\n            {start}{settings},\n        )\n        \
                  .await;"
-            ));
+            )
         }
-    };
-    Ok(format!("        let app = TestApp::new({argument}).await;"))
+    }
 }
 
 #[cfg(test)]
@@ -415,6 +519,24 @@ mod tests {
                 Some(text.as_str()),
                 "{main}"
             );
+            fs::remove_dir_all(folder).unwrap();
+        }
+    }
+
+    #[test]
+    fn what_the_tests_set_up_is_not_what_the_application_calls() {
+        let app = "fn app() -> App {\n    App::new().database(1)\n}\n";
+        for tests in [
+            "async fn test_app() -> TestApp {\n    TestApp::new(app().jwt(2)).await\n}\n",
+            "#[cfg(test)]\nfn other() {\n    app().jwt(2);\n}\n",
+            "#[cfg(test)]\nmod tests {\n    fn other() {\n        app().jwt(2);\n    }\n}\n",
+        ] {
+            let folder = scratch("calls");
+            fs::create_dir(folder.join("src")).unwrap();
+            fs::write(folder.join("src/main.rs"), format!("{app}{tests}")).unwrap();
+            let calls = app_calls(&Changes::start(&folder)).unwrap().unwrap();
+            assert!(calls.contains("database"), "{calls:?}");
+            assert!(!calls.contains("jwt"), "{tests}: {calls:?}");
             fs::remove_dir_all(folder).unwrap();
         }
     }

@@ -24,7 +24,7 @@ use tower::{Service as _, layer::layer_fn};
 
 use super::listen::{self, Listening, Socket};
 use super::{App, Running};
-use crate::errors::{ApiError, StartupError};
+use crate::errors::{ApiError, ErrorFormat, StartupError};
 use crate::log;
 use crate::pipeline::watch_bodies;
 use crate::rate_limit::trusts_forwarded_for;
@@ -97,9 +97,14 @@ impl Running {
             log::info(&format!("listening on {address}"));
         }
         let tasks = self.tasks.clone();
-        let router = abortable(with_fallbacks(self.router.clone()), tasks.clone());
+        let format = &self.runtime.error_format;
+        let router = abortable(
+            with_fallbacks(self.router.clone(), format),
+            tasks.clone(),
+            format,
+        );
         // CORS goes outside the body watch, which makes answers of its own.
-        let router = self.cross_origin(watch_bodies(self.layered(router)));
+        let router = self.cross_origin(watch_bodies(self.layered(router), format));
         let listening = Listening::new(listener, most, self.limits).per_address(per_address);
         // Cancelled when no connection is to be left open.
         let cut = CancellationToken::new();
@@ -282,16 +287,18 @@ fn connection(
 struct Aborted(CancellationToken);
 
 // Drops the handlers still running when the grace period ends.
-fn abortable(router: Router, tasks: Tasks) -> Router {
+fn abortable(router: Router, tasks: Tasks, format: &ErrorFormat) -> Router {
+    let format = format.clone();
     // `from_fn` would copy the route and allocate twice more for each request.
     router.layer(layer_fn(move |mut route: Route| {
-        let tasks = tasks.clone();
+        let (tasks, format) = (tasks.clone(), format.clone());
         tower::service_fn(move |mut request: Request| {
             // A layer in front may have made the request anew, without its extensions.
             let aborted = match request.extensions_mut().remove() {
                 Some(Aborted(token)) => token,
                 None => tasks.abort_token(),
             };
+            let format = format.clone();
             let response = route.call(request);
             async move {
                 match select(pin!(aborted.cancelled()), pin!(response)).await {
@@ -300,7 +307,7 @@ fn abortable(router: Router, tasks: Tasks) -> Router {
                             StatusCode::SERVICE_UNAVAILABLE,
                             "the server is shutting down",
                         );
-                        Ok(Reply::problem(&error).into_response())
+                        Ok(Reply::error(&format, &error).into_response())
                     }
                     Either::Right((response, _)) => response,
                 }
@@ -309,19 +316,21 @@ fn abortable(router: Router, tasks: Tasks) -> Router {
     }))
 }
 
-pub(crate) fn with_fallbacks(router: Router) -> Router {
-    with_method_fallback(router)
-        .fallback(|| async { Reply::problem(&ApiError::not_found()).into_response() })
+pub(crate) fn with_fallbacks(router: Router, format: &ErrorFormat) -> Router {
+    let own = format.clone();
+    with_method_fallback(router, format)
+        .fallback(async move || Reply::error(&own, &ApiError::not_found()).into_response())
 }
 
 // The 405 of each route there is, which stays with it when the router is merged into another.
-pub(crate) fn with_method_fallback(router: Router) -> Router {
-    router.method_not_allowed_fallback(|| async {
+pub(crate) fn with_method_fallback(router: Router, format: &ErrorFormat) -> Router {
+    let format = format.clone();
+    router.method_not_allowed_fallback(async move || {
         let error = ApiError::new(
             StatusCode::METHOD_NOT_ALLOWED,
             "this path does not take that method",
         );
-        Reply::problem(&error).into_response()
+        Reply::error(&format, &error).into_response()
     })
 }
 

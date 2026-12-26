@@ -126,15 +126,12 @@ pub(super) fn group(args: &GroupArgs, changes: &mut Changes) -> Result<(), Strin
     if signed {
         chain::require_sign_in(changes)?;
     }
-    let own = [
-        ".without_discovery()".to_owned(),
-        format!(".endpoint::<{probe}>()"),
-    ];
-    let mut app = chain::test_app(changes, &own, signed)?;
-    if by_hand(changes)? {
-        let registered = format!("crate::app().endpoint::<{probe}>()");
-        app = app.replacen("crate::app()", &registered, 1);
-    }
+    let own = [format!(".endpoint::<{probe}>()")];
+    let app = if by_hand(changes)? {
+        chain::isolated(&own, signed)
+    } else {
+        chain::test_app(changes, Some(&own), signed)?
+    };
     let content = render(
         GROUP,
         &[

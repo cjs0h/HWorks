@@ -146,7 +146,7 @@ pub(super) fn plan(args: &NewResource, changes: &mut Changes) -> Result<(), Stri
     };
 
     // Before the tests are written, which give the application a secret when it asks for one.
-    let closed = resource.ops.iter().any(|&op| !resource.open(op));
+    let closed = resource.closed();
     if closed {
         chain::require_sign_in(changes)?;
     }
@@ -553,8 +553,12 @@ impl Resource {
             .find(|field| matches!(field.kind, Kind::Ref { .. }))
     }
 
+    fn closed(&self) -> bool {
+        self.ops.iter().any(|&op| !self.open(op))
+    }
+
     // `src/features/<plural>/mod.rs`.
-    fn module(&self, changes: &Changes) -> Result<String, String> {
+    fn module(&self, changes: &mut Changes) -> Result<String, String> {
         let entity = &self.entity;
         let module = &entity.module;
         let response = format!("{}Response", self.pascal);
@@ -737,7 +741,7 @@ impl Resource {
     }
 
     // The rows the tests of the endpoints share. Only what they use is written.
-    fn rows(&self, changes: &Changes) -> Result<String, String> {
+    fn rows(&self, changes: &mut Changes) -> Result<String, String> {
         let entity = &self.entity;
         let module = &entity.module;
         let first = self.has(Op::Get)
@@ -761,8 +765,7 @@ impl Resource {
         if !used.is_empty() {
             let _ = writeln!(code, "use crate::entities::{{{}}};", used.join(", "));
         }
-        // `make resource` needs an `app()`, so there is nothing of our own to add.
-        let app = chain::test_app(changes, &[], false)?;
+        let app = chain::test_app(changes, None, self.closed())?;
         let _ = write!(code, "\n// The application over an empty database");
         if !self.parents.is_empty() {
             code.push_str(" that holds what the rows point to");
@@ -940,7 +943,7 @@ impl Resource {
              let mut bad = {request};\nbad.{column} = {bad};\n\n\
              let res = app.call::<{call}>(bad).await;\n\n\
              assert_eq!(res.status(), 400);\n\
-             assert!(res.json()[\"errors\"][\"{column}\"].is_array());\n}}\n"
+             assert!(res.problem().errors.contains_key(\"{column}\"));\n}}\n"
         )
     }
 
@@ -1005,7 +1008,7 @@ impl Resource {
                  test_rows::insert(&app, test_rows::first()).await;\n\n\
                  let res = app.call::<{endpoint}>(request()).await;\n\n\
                  assert_eq!(res.status(), 409);\n\
-                 assert!(res.json()[\"errors\"][\"{column}\"].is_array());\n}}\n"
+                 assert!(res.problem().errors.contains_key(\"{column}\"));\n}}\n"
             );
         }
         if let Some(field) = self.reference() {
@@ -1017,7 +1020,7 @@ impl Resource {
                  let mut bad = request();\nbad.{column} = {missing};\n\n\
                  let res = app.call::<{endpoint}>(bad).await;\n\n\
                  assert_eq!(res.status(), 422);\n\
-                 assert!(res.json()[\"errors\"][\"{column}\"].is_array());\n}}\n"
+                 assert!(res.problem().errors.contains_key(\"{column}\"));\n}}\n"
             );
         }
         code.push_str(&self.unauthorized(Op::Create, &endpoint, "request()"));
@@ -1180,7 +1183,7 @@ impl Resource {
                  let taken = {request} {{\nid: first.id,\n{values}}};\n\n\
                  let res = app.call::<{endpoint}>(taken).await;\n\n\
                  assert_eq!(res.status(), 409);\n\
-                 assert!(res.json()[\"errors\"][\"{column}\"].is_array());\n}}\n",
+                 assert!(res.problem().errors.contains_key(\"{column}\"));\n}}\n",
                 values = self.values(3, Some(field)),
             );
         }

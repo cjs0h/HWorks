@@ -5,15 +5,19 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use serde::Serialize;
 
-use crate::errors::{ApiError, ErrorMaps};
+use crate::errors::{ApiError, ErrorFormat, ErrorMaps, Problem};
 use crate::log;
 
 pub struct Reply {
     status: StatusCode,
     headers: HeaderMap,
     body: ReplyBody,
+    problem: Option<Box<Problem>>,
     pub(crate) handled: bool,
 }
+
+#[derive(Clone)]
+pub(crate) struct Shaped(pub(crate) Box<Problem>);
 
 enum ReplyBody {
     Full(Bytes),
@@ -26,6 +30,7 @@ impl Reply {
             status,
             headers,
             body: ReplyBody::Full(body.into()),
+            problem: None,
             handled: false,
         }
     }
@@ -39,6 +44,7 @@ impl Reply {
             status,
             headers,
             body: ReplyBody::Stream(body),
+            problem: None,
             handled: false,
         }
     }
@@ -58,9 +64,22 @@ impl Reply {
         Self::new(status, headers, body)
     }
 
-    pub(crate) fn problem(error: &ApiError) -> Self {
-        let body = serde_json::to_vec(&error.problem()).unwrap_or_default();
-        let mut reply = Self::typed(error.status(), "application/problem+json", body);
+    pub(crate) fn error(format: &ErrorFormat, error: &ApiError) -> Self {
+        Self::problem(format, error, error.problem())
+    }
+
+    pub(crate) fn problem(format: &ErrorFormat, error: &ApiError, problem: Problem) -> Self {
+        let shaped = format.is_custom().then(|| Box::new(problem.clone()));
+        let mut reply = match format.body(problem) {
+            Ok(body) => Self {
+                problem: shaped,
+                ..Self::typed(error.status(), format.content_type, body)
+            },
+            Err(why) => {
+                log::error(&why);
+                Self::empty(StatusCode::INTERNAL_SERVER_ERROR)
+            }
+        };
         for (name, value) in error.headers() {
             reply.headers.append(name, value.clone());
         }
@@ -122,11 +141,14 @@ impl Reply {
         let mut response = Response::new(body);
         *response.status_mut() = self.status;
         *response.headers_mut() = self.headers;
+        if let Some(problem) = self.problem {
+            response.extensions_mut().insert(Shaped(problem));
+        }
         response
     }
 }
 
-pub(crate) fn error_reply(maps: &ErrorMaps, error: ApiError) -> Reply {
+pub(crate) fn error_reply(maps: &ErrorMaps, format: &ErrorFormat, error: ApiError) -> Reply {
     let error = maps.apply(error);
     // The bus logs its refusals itself, and not each of them.
     let logged = error.status().is_server_error() || error.cause().is_some();
@@ -135,7 +157,7 @@ pub(crate) fn error_reply(maps: &ErrorMaps, error: ApiError) -> Reply {
         // Not the detail either: the application may have made it of serde's text.
         if let Some(fault) = crate::bus::json_fault(&error) {
             log::error(&format!("{message}: JSON {fault}"));
-            return Reply::problem(&error);
+            return Reply::error(format, &error);
         }
         // The application's own text, which a 500 does not send.
         if let Some(detail) = error.detail() {
@@ -150,5 +172,5 @@ pub(crate) fn error_reply(maps: &ErrorMaps, error: ApiError) -> Reply {
         }
         log::error(&message);
     }
-    Reply::problem(&error)
+    Reply::error(format, &error)
 }

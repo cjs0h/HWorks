@@ -193,7 +193,7 @@ fn accounts_come_after_a_resource_that_needs_a_user() {
 
     assert!(out.contains(START), "{out}");
     let main = &disk(&project)[Path::new("src/main.rs")];
-    assert_eq!(main.matches(".jwt(").count(), 1, "{main}");
+    assert_eq!(main.matches(".jwt(").count(), 2, "{main}");
     assert_eq!(main.matches(".refresh_tokens(").count(), 1, "{main}");
 }
 

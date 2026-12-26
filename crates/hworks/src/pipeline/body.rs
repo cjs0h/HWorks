@@ -23,7 +23,7 @@ use super::arriving::Part;
 #[cfg(feature = "remote")]
 use super::arriving::{Arriving, Holder};
 use crate::endpoint::{Config, Endpoint};
-use crate::errors::ApiError;
+use crate::errors::{ApiError, ErrorFormat};
 use crate::response::Reply;
 
 #[derive(Clone, Copy, Debug)]
@@ -159,8 +159,10 @@ impl Watch {
 
 // Puts the clocks above on the body of every request of `router`, for the routes that are not
 // endpoints. Applying it twice changes nothing.
-pub(crate) fn watch_bodies(router: Router) -> Router {
-    router.layer(layer_fn(|mut route: Route| {
+pub(crate) fn watch_bodies(router: Router, format: &ErrorFormat) -> Router {
+    let format = format.clone();
+    router.layer(layer_fn(move |mut route: Route| {
+        let format = format.clone();
         tower::service_fn(move |mut request: Request| {
             // Most requests have no body to wait for.
             if request.body().is_end_stream() || request.extensions().get::<Watch>().is_some() {
@@ -169,6 +171,7 @@ pub(crate) fn watch_bodies(router: Router) -> Router {
             let watch = Watch::default();
             request.extensions_mut().insert(watch.clone());
             let flags = watch.0.clone();
+            let format = format.clone();
             let response = route.call(request.map(|body| watched(body, flags)));
             Either::Right(async move {
                 let response = response.await?;
@@ -176,7 +179,7 @@ pub(crate) fn watch_bodies(router: Router) -> Router {
                 let failed = status.is_client_error() || status.is_server_error();
                 // What the route made of a read that failed says less than this does.
                 if failed && watch.0.late.load(Ordering::Relaxed) {
-                    return Ok(Reply::problem(&stalled()).into_response());
+                    return Ok(Reply::error(&format, &stalled()).into_response());
                 }
                 Ok(response)
             })
@@ -350,7 +353,8 @@ mod tests {
         let app = App::new().without_discovery().endpoint::<Distracted>();
         let router = app.into_router().await.unwrap();
         let plain = Router::new().route("/plain", post(|body: String| async move { body }));
-        watch_bodies(watch_bodies(router.merge(plain)))
+        let format = ErrorFormat::default();
+        watch_bodies(watch_bodies(router.merge(plain), &format), &format)
     }
 
     // Sends each piece after its wait, and ends the body only if `end` says so.
@@ -389,6 +393,21 @@ mod tests {
         let (response, waited) = send("/plain", vec![(5, "a"), (20, "b")], true).await;
         assert_eq!((response.status().as_u16(), waited), (200, 25));
         assert_eq!(text(response).await, "ab");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_client_is_answered_in_the_shape_of_the_application() {
+        let app = App::new().error_body(|problem: Problem| problem.code);
+        let format = ErrorFormat::of(app.assemble().model());
+        let plain = Router::new().route("/plain", post(|body: String| async move { body }));
+        let body = Body::from_stream(stream::pending::<Result<Bytes, Infallible>>());
+        let request = Request::post("/plain").body(body).unwrap();
+
+        let response = watch_bodies(plain, &format).oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), 408);
+        assert_eq!(response.headers()["connection"], "close");
+        assert_eq!(text(response).await, r#""request_timeout""#);
     }
 
     #[tokio::test(start_paused = true)]

@@ -324,6 +324,7 @@ POST    /posts                       CreatePost          signed in  -        -
 - Running `add` or a `make` command again, with the files as it wrote them, changes nothing. The exception is `make auth`: a second run is refused. `new` run again on a project nothing has touched says `nothing to write`. Once you have edited a file, the command that wrote it is refused.
 - Existing files only gain code: `mod` lines, calls in `app()`, a dependency in `Cargo.toml`, an entry in the `Migrator`.
 - Code is formatted with `rustfmt` when it is installed.
+- A generated test starts the application with [`test_app()`](#tests-and-test_app) of the crate root.
 - Calls are added to `fn app() -> App` in the crate root when its body is one chain starting with `App::new()`. Otherwise the command prints a `next:` line telling you what to add.
 - Lines starting with `next:` are things you still have to do.
 - Every `make` command and `add` accept `--dry-run`, which prints `would create` and `would change` lines and writes nothing. `new` has no `--dry-run`.
@@ -414,7 +415,7 @@ cargo hworks new shop --auth
 cargo hworks new inventory --db postgres
 ```
 
-With `postgres` or `mysql` the project has no default database URL, and `Cargo.toml` adds `sqlite` as a development dependency because the generated tests run on SQLite in memory.
+With `postgres` or `mysql` the project has no default database URL, and `Cargo.toml` adds `sqlite` as a development dependency because `test_app()` in `src/main.rs` runs the tests on SQLite in memory. See [The generated project](#the-generated-project).
 
 The name starts with a letter and holds ASCII letters, digits, `-` and `_`, at most 64 characters. Keywords and `alloc`, `argon2`, `build`, `core`, `deps`, `examples`, `hworks`, `incremental`, `proc-macro`, `proc_macro`, `std`, `test`, `tokio` are reserved. The target must not exist or be empty.
 
@@ -977,7 +978,7 @@ src/commands/  src/jobs/  src/events/  src/handlers/
 src/processors/  src/services/  src/middleware/  src/groups/
 ```
 
-Tests are in `#[cfg(test)] mod tests` at the bottom of the file they test. The tests of the `make auth` endpoints are the exception: they are in `src/features/auth/tests.rs`. Tests use `TestApp`, which runs the application without a network. They give it a database in memory and a test secret, so `cargo test` needs no environment variables.
+Tests are in `#[cfg(test)] mod tests` at the bottom of the file they test. The tests of the `make auth` endpoints are the exception: they are in `src/features/auth/tests.rs`. Tests use `TestApp`, which runs the application without a network. `test_app()` in `src/main.rs` gives it a database in memory and a test secret, so `cargo test` needs no environment variables.
 
 `src/main.rs` of a new project:
 
@@ -996,6 +997,16 @@ pub fn app() -> App {
         .openapi("blog", "0.1.0")
 }
 
+#[cfg(test)]
+pub async fn test_app() -> TestApp {
+    TestApp::new(
+        app()
+            .database("sqlite::memory:")
+            .jwt(Jwt::hs256("a-test-secret-that-is-long-enough-for-hs256")),
+    )
+    .await
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     app().serve(Env("LISTEN_ADDR").or("127.0.0.1:3000")).await?;
@@ -1004,6 +1015,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Keep `app()` as it is: a function that returns the application, apart from `main`. The tests and the generators build on it.
+
+### Tests and test_app
+
+Every generated test starts with `crate::test_app().await`. What your tests need in place of the real settings goes there, once: another database, a sign-in key, a fake service. When `app()` reads one more variable, such as `COOKIE_KEY`, set a test value for it in `test_app()`.
+
+The generators call it when it is an `async fn test_app() -> TestApp` without parameters in the crate root. If `app()` calls `.without_discovery()`, the tests of processors, groups and middleware start a small application of their own instead. In a project without `test_app()`, each test sets up the application itself:
+
+- It starts `crate::app()` with `.database("sqlite::memory:")` if `app()` has a database, and with a test secret or cookie key if `app()` signs in with one or the test needs a user.
+- If hworks has no feature `sqlite` in `Cargo.toml`, a test that can do without the database starts an application with only what it tests. `make resource`, `make auth` and `make service` need the database, so they add hworks with `sqlite` to `[dev-dependencies]`.
+- If `app()` gets its `.jwt(..)` later, the command names the tests written before that need the secret too.
 
 The framework comes from crates.io:
 
@@ -1096,7 +1117,7 @@ The client file has:
 
 - An interface for each request and response. Optional request fields are optional properties; dates and times are strings.
 - `createClient(options)`, with one method for each endpoint, named after its type: `CreatePost` is `createPost`.
-- `ApiError`, thrown for an answer outside 2xx, with `status` and `problem` (the problem details body, including `errors` by field).
+- `ApiError`, thrown for an answer outside 2xx, with `status` and `problem` (the problem details body, with a `code` and `errors` by field). In an application with `.error_body(..)` it has `body` in place of `problem`: the type you gave, or `undefined` when the answer was not JSON, as from a proxy.
 
 It uses `fetch` and has no dependencies. A call that sends a body or headers of its own does not follow a redirect, which would pass them on to another address: it fails, and `baseUrl` has to be the address that answers. `ClientOptions` takes `baseUrl`, `token` (a string or a function that returns one), `fetch`, and `keys` when the document declares API keys sent in headers. A method of an endpoint with request fields takes the request and then the options, as in `listPosts(request, options?)`. A method of an endpoint without them takes the options only: `me(options?)`, `listNotes(options?)`. The options hold `signal`. Methods of idempotent endpoints also take `idempotencyKey`; event-stream endpoints return an async iterable with `opened` and `close()`.
 

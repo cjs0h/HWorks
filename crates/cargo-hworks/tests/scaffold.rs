@@ -512,7 +512,7 @@ fn the_test_replaces_the_settings_the_application_makes() {
         ),
         (
             APP.replace("App::new()", "App::new().cookie_auth(cookies())"),
-            vec![cookie, jwt],
+            vec![cookie],
         ),
         (
             format!(
@@ -554,6 +554,124 @@ fn the_test_replaces_the_settings_the_application_makes() {
         assert_eq!(but_the_module == main, signs_in, "{number}: {added}");
         assert_eq!(out.contains("JWT_SECRET"), !signs_in, "{number}: {out}");
     }
+}
+
+const TEST_APP: &str = "let app = crate::test_app().await;";
+
+const POSTGRES: &str = "[package]\nname = \"p\"\n\n[dependencies]\n\
+                        hworks = { version = \"1\", features = [\"postgres\"] }\n";
+
+fn with_database(tests: &str) -> String {
+    let app = APP.replace("App::new()", r#"App::new().database(Env("DATABASE_URL"))"#);
+    format!("{app}{tests}")
+}
+
+#[test]
+fn a_test_starts_with_the_test_app_of_the_project() {
+    let shared = "\n#[cfg(test)]\npub async fn test_app() -> TestApp {\n    \
+                  TestApp::new(app().jwt(secret())).await\n}\n";
+    let folder = project("add-test-app", &with_database(shared));
+    write(&folder, "Cargo.toml", POSTGRES);
+
+    let out = succeeds(&folder, &["add", "users/create"]);
+    succeeds(&folder, &["add", "users/get", "--anonymous"]);
+
+    for file in ["create", "get"] {
+        let source = read(&folder, &format!("src/features/users/{file}.rs"));
+        assert!(source.contains(TEST_APP), "{source}");
+        assert!(!source.contains("TestApp::new("), "{source}");
+    }
+    assert_eq!(read(&folder, "Cargo.toml"), POSTGRES);
+    let main = read(&folder, "src/main.rs");
+    assert!(
+        main.contains(r#".jwt(Jwt::hs256(Env("JWT_SECRET")))"#),
+        "{main}"
+    );
+    assert!(!out.contains("test_app"), "{out}");
+}
+
+#[test]
+fn a_test_app_of_another_shape_is_not_called() {
+    for (number, tests) in [
+        "fn test_app() -> TestApp { start() }\n",
+        "async fn test_app(name: &str) -> TestApp { start(name) }\n",
+        "async fn test_app() -> App { app() }\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let folder = project(
+            &format!("add-other-test-app-{number}"),
+            &with_database(tests),
+        );
+        succeeds(&folder, &["add", "users/get", "--anonymous"]);
+        let source = read(&folder, "src/features/users/get.rs");
+        assert!(source.contains("crate::app()"), "{source}");
+        assert!(!source.contains("test_app"), "{source}");
+    }
+}
+
+#[test]
+fn a_test_is_signed_only_where_it_has_to_be() {
+    let secret = "a-test-secret";
+    let folder = project("add-unsigned", APP);
+    let out = succeeds(&folder, &["add", "users/get", "--anonymous"]);
+    let open = read(&folder, "src/features/users/get.rs");
+    assert!(open.contains("TestApp::new(crate::app()).await;"), "{open}");
+    assert!(!out.contains("next:"), "{out}");
+
+    let out = succeeds(&folder, &["add", "users/create"]);
+    let signed = read(&folder, "src/features/users/create.rs");
+    assert!(signed.contains(secret), "{signed}");
+    let told: Vec<&str> = out.lines().filter(|line| line.contains(secret)).collect();
+    assert_eq!(told.len(), 1, "{out}");
+    assert!(told[0].contains("src/features/users/get.rs"), "{out}");
+    let out = succeeds(&folder, &["add", "users/delete"]);
+    assert!(!out.contains(secret), "{out}");
+
+    let own = APP.replace("App::new()", "App::new().authenticator(keys())");
+    let folder = project("add-authenticator", &own);
+    succeeds(&folder, &["add", "users/get", "--anonymous"]);
+    succeeds(&folder, &["add", "users/create"]);
+    assert!(!read(&folder, "src/features/users/get.rs").contains(secret));
+    assert!(read(&folder, "src/features/users/create.rs").contains(secret));
+
+    let unsigned = "async fn test_app() -> TestApp { TestApp::new(app()).await }\n";
+    let folder = project("add-unsigned-test-app", &format!("{APP}{unsigned}"));
+    let out = succeeds(&folder, &["add", "users/create"]);
+    let told = out
+        .lines()
+        .any(|line| line.contains("`test_app()`") && line.contains(secret));
+    assert!(told, "{out}");
+}
+
+#[test]
+fn without_sqlite_a_test_never_asks_for_it() {
+    let folder = project("add-postgres", &with_database(""));
+    write(&folder, "Cargo.toml", POSTGRES);
+
+    let out = succeeds(&folder, &["add", "users/create"]);
+    succeeds(&folder, &["add", "users/get", "--anonymous"]);
+
+    let told = |line: &str| line.starts_with("next: ") && line.contains("fn test_app()");
+    assert_eq!(out.lines().filter(|line| told(line)).count(), 1, "{out}");
+    for (file, endpoint, signed) in [("create", "CreateUser", true), ("get", "GetUser", false)] {
+        let source = read(&folder, &format!("src/features/users/{file}.rs"));
+        assert!(!source.contains("sqlite"), "{source}");
+        assert!(source.contains(".without_discovery()"), "{source}");
+        assert!(
+            source.contains(&format!(".endpoint::<{endpoint}>()")),
+            "{source}"
+        );
+        assert_eq!(source.contains(".jwt("), signed, "{source}");
+    }
+    assert_eq!(read(&folder, "Cargo.toml"), POSTGRES);
+
+    make(&folder, "service Billing");
+    let source = read(&folder, "src/services/billing.rs");
+    assert!(source.contains("sqlite::memory:"), "{source}");
+    let line = "[dev-dependencies]\nhworks = { version = \"1\", features = [\"sqlite\"] }\n";
+    assert_eq!(read(&folder, "Cargo.toml"), format!("{POSTGRES}\n{line}"));
 }
 
 #[test]

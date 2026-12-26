@@ -43,6 +43,9 @@ const EXPIRY: Duration = Duration::from_secs(4 * 60 * 60);
 // The most bytes of a payload or a result, unless `JobSettings::size_limit` says otherwise.
 const SIZE_LIMIT: usize = 1024 * 1024;
 
+const SHORTEST_CRASH_WAIT: Duration = Duration::from_secs(30);
+const LONGEST_CRASH_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+
 #[derive(Clone)]
 pub struct Jobs {
     core: Arc<Core>,
@@ -329,6 +332,14 @@ fn check(model: &Model, problems: &mut Vec<String>) {
              least 1"
                 .to_owned(),
         );
+    }
+    if let Some(wait) = settings.crash_wait
+        && !(SHORTEST_CRASH_WAIT..=LONGEST_CRASH_WAIT).contains(&wait)
+    {
+        problems.push(format!(
+            "App::jobs: JobSettings::retry_after_crash({wait:?}) is out of range: give it from \
+             30 seconds to 24 hours"
+        ));
     }
     let commands = catalog(model).commands;
     for limits in &settings.limits {

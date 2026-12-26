@@ -127,6 +127,7 @@ pub(super) fn bounded(mut text: String) -> String {
 // A problem from the other application as it is passed on: it can end up in a log.
 pub(super) fn bounded_problem(mut problem: Problem) -> Problem {
     problem.detail = problem.detail.map(bounded);
+    problem.code = bounded(problem.code);
     let mut left = LARGEST_ERRORS;
     problem.errors.retain(|field, messages| {
         let size = field.len() + messages.iter().map(|one| one.len() + 1).sum::<usize>();

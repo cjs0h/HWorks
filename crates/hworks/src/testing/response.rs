@@ -1,31 +1,41 @@
 use std::marker::PhantomData;
 
 use axum::body::Bytes;
+use axum::http::response::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::errors::Problem;
+use crate::response::Shaped;
 
 pub struct TestResponse<T> {
     status: StatusCode,
     headers: HeaderMap,
     bytes: Bytes,
+    shaped: Option<Shaped>,
     body: PhantomData<fn() -> T>,
 }
 
 impl<T> TestResponse<T> {
-    pub(super) fn new(status: StatusCode, headers: HeaderMap, bytes: Bytes) -> Self {
+    pub(super) fn new(parts: Parts, bytes: Bytes) -> Self {
         Self {
-            status,
-            headers,
+            status: parts.status,
+            headers: parts.headers,
             bytes,
+            shaped: parts.extensions.get().cloned(),
             body: PhantomData,
         }
     }
 
     pub(super) fn typed<U>(self) -> TestResponse<U> {
-        TestResponse::new(self.status, self.headers, self.bytes)
+        TestResponse {
+            status: self.status,
+            headers: self.headers,
+            bytes: self.bytes,
+            shaped: self.shaped,
+            body: PhantomData,
+        }
     }
 
     pub fn status(&self) -> StatusCode {
@@ -53,7 +63,10 @@ impl<T> TestResponse<T> {
     }
 
     pub fn problem(&self) -> Problem {
-        self.parse()
+        match &self.shaped {
+            Some(Shaped(problem)) => Problem::clone(problem),
+            None => self.parse(),
+        }
     }
 
     fn parse<U: DeserializeOwned>(&self) -> U {

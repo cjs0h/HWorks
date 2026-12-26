@@ -4,8 +4,8 @@ pub use crate::Db;
 pub use crate::{
     Accepted, ApiError, App, Config, Created, Endpoint, EndpointGroup, Env, FieldErrors,
     FromEntity, GlobalPostContext, GlobalPostProcessor, GlobalPreContext, GlobalPreProcessor, Jwt,
-    NoContent, Order, PostContext, PostProcessor, PreContext, PreProcessor, Principal, Raw,
-    RequestState, Result, TestApp, ToEntity,
+    NoContent, Order, PostContext, PostProcessor, PreContext, PreProcessor, Principal, Problem,
+    Raw, RequestState, Result, TestApp, ToEntity,
 };
 pub use crate::{Bus, CommandHandler, CommandMiddleware, CommandNext, CommandOutcome};
 pub use crate::{Cache, CacheSettings, CacheStorage, OutputCache};
