@@ -323,6 +323,29 @@ assert.equal(last().headers["x-quoted"], "quoted");
 assert.equal(last().headers["x-text-key"], undefined);
 assert.equal(last().url, "/tools");
 
+let org = 6;
+const inOrg = createKeyedClient({
+  baseUrl,
+  token: "t",
+  keys: { partner: "p", "x-org-id": () => String(++org) },
+});
+const sentBody = () => {
+  const { "content-type": type, "x-org-id": org } = last().headers;
+  return { type, org, body: last().body.toString() };
+};
+await inOrg.replaceLogo({ id: 1, file: new File(["pixels"], "logo.png", { type: "image/png" }) });
+assert.equal(`${last().method} ${last().url}`, "PUT /orgs/1/logo");
+assert.deepEqual(sentBody(), { type: "image/png", org: "7", body: "pixels" });
+await inOrg.replaceLogo({ id: 1, file: new Blob(["untyped"]) });
+assert.deepEqual(sentBody(), { type: "image/png", org: "8", body: "untyped" });
+await inOrg.scan({ page: new Blob(["page"], { type: "image/jpeg" }) });
+assert.deepEqual(sentBody(), { type: "image/jpeg", org: "9", body: "page" });
+await inOrg.scan({ page: new Blob(["untyped"]) });
+assert.equal(sentBody().type, "application/octet-stream");
+assert.equal(sent().partner, "p");
+await inOrg.legacy();
+assert.equal(sentBody().org, undefined);
+
 await createKeyedClient({ baseUrl, keys: { legacy: "raw" } }).legacy();
 assert.equal(sent().authorization, "raw");
 for (const keys of [undefined, {}, { partner: "" }]) {

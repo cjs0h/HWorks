@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::http::{StatusCode, header::CONTENT_TYPE};
+use axum::http::{HeaderMap, StatusCode, header::CONTENT_TYPE};
 use serde::de::{self, DeserializeOwned, Deserializer, IgnoredAny};
 
 use super::budget::{
@@ -12,9 +12,11 @@ use super::budget::{
 };
 use super::de::{BindError, Node, Segment};
 use super::json::{self, Refused};
-use super::{FieldInfo, FieldSource, Request, RequestInfo, Text, form, stacked};
+use super::{FieldInfo, FieldKind, FieldSource, Request, RequestInfo, Text, form, stacked};
 use crate::auth::{Principal, RequestHead};
 use crate::errors::{ApiError, cut_key, cut_path};
+use crate::pipeline::Payload;
+use crate::upload::{Accepts, Memory, RawBody};
 use crate::validation::MAX_INTERNATIONAL_BYTES;
 
 // Room on the stack for each level of a body, for the recursion of a type that binding does not
@@ -27,8 +29,11 @@ pub(crate) struct Incoming<'a> {
     pub(crate) head: &'a RequestHead,
     pub(crate) params: Result<&'a [(String, String)], ()>,
     pub(crate) principal: Option<&'a Principal>,
-    pub(crate) body: crate::pipeline::Payload,
+    pub(crate) body: Payload,
     pub(crate) body_limit: usize,
+    // For a raw body.
+    pub(crate) accepts: Option<&'a Accepts>,
+    pub(crate) memory: Memory,
 }
 
 // The values of a request's fields, each from its own source, in the order the request's shape
@@ -135,14 +140,21 @@ pub(crate) async fn bind<R: Request>(
     let mut sent_bytes = incoming.head.uri.query().map_or(0, str::len) + headers.sum::<usize>();
     // A JSON body, kept to say that it is not one, which its values may only show as they are read.
     let mut json_sent = None;
+    let raw = info.fields.iter().position(|f| f.kind == FieldKind::Raw);
     if info.reads_body() {
-        match incoming.body {
-            body if info.form => {
+        match (incoming.body, raw) {
+            (Payload::Unread(body), Some(raw)) => {
+                let (accepts, limit) = (incoming.accepts, incoming.body_limit);
+                let headers = &incoming.head.headers;
+                let body = RawBody::received(accepts, headers, body, limit, incoming.memory)?;
+                values[raw] = Node::Raw(body);
+            }
+            (body, _) if info.form => {
                 let sent = form::read(info, incoming.head, body, incoming.body_limit).await?;
                 sent_bytes += sent.iter().map(|(k, v)| k.len() + v.size()).sum::<usize>();
                 form_body(info, sent, &names, &mut values, &mut rests)?;
             }
-            crate::pipeline::Payload::Read(bytes) if !bytes.is_empty() => {
+            (Payload::Read(bytes), _) if !bytes.is_empty() => {
                 json_sent = Some(bytes.clone());
                 let (deep, spaces) =
                     json_body(info, incoming.head, &bytes, &names, &mut values, &mut rests)?;
@@ -370,7 +382,7 @@ fn json_body(
     values: &mut [Node],
     rests: &mut [Node],
 ) -> Result<(usize, usize), ApiError> {
-    let essence = essence(head);
+    let essence = essence(&head.headers);
     let is_json = essence == "application/json"
         || (essence.starts_with("application/") && essence.ends_with("+json"));
     if !is_json {
@@ -524,14 +536,14 @@ fn parse(mut values: Vec<String>, shape: &Text) -> Result<Node, BindError> {
 }
 
 // The content type without its parameters, in lower case.
-pub(super) fn essence(head: &RequestHead) -> String {
-    head.headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(';').next())
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
+pub(crate) fn essence(headers: &HeaderMap) -> String {
+    let sent = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    essence_of(sent.unwrap_or_default())
+}
+
+pub(crate) fn essence_of(content_type: &str) -> String {
+    let name = content_type.split(';').next().unwrap_or_default();
+    name.trim().to_ascii_lowercase()
 }
 
 fn reject(info: &RequestInfo, error: BindError) -> ApiError {

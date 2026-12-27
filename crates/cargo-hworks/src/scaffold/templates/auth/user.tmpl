@@ -22,7 +22,8 @@ pub struct Model {
 impl ActiveModelBehavior for ActiveModel {}
 
 // What a user may do: the role, and what `principal` adds, permissions and claims. `.users::<..>()`
-// in `app()` reads it for every request.
+// in `app()` reads it for every request. What depends on the request too, such as the organisation
+// a user works in, is for a `CallerProcessor`.
 impl UserEntity for Entity {
     const EMAIL: Column = Column::Email;
     const PASSWORD_HASH: Column = Column::PasswordHash;

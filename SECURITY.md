@@ -33,7 +33,7 @@ Code that `cargo hworks` has already written into your project is yours, and upd
 
 A failure in any of these is a vulnerability, in the crates of this repository or in the code that `cargo hworks` generates:
 
-- **Sign-in and access checks.** A caller gets in, or gets to something, that the application's rules refuse. This includes the key that two applications share for remote calls, and the origins named in `Cors`.
+- **Sign-in and access checks.** A caller gets in, or gets to something, that the application's rules refuse. This includes the key that two applications share for remote calls, the client certificates that `App::tls` asks for, and the origins named in `Cors`.
 - **Isolation.** Data of one caller reaches another, for example through a stored response or an idempotency record.
 - **Validation.** A request that breaks a `#[validate]` rule reaches `handle`.
 - **Limits.** One client can make the server spend memory, time or connections beyond what the framework bounds.
@@ -43,7 +43,7 @@ A failure in any of these is a vulnerability, in the crates of this repository o
 
 ## What does not count
 
-- What the README lists under [Before you deploy](README.md#before-you-deploy), such as no TLS in `serve`, or access tokens that stay valid until they expire after a sign-out.
+- What the README lists under [Before you deploy](README.md#before-you-deploy), such as plain HTTP from `serve` without `App::tls`, or access tokens that stay valid until they expire after a sign-out.
 - An application that opens something itself: `allow_anonymous()` on an endpoint that should not have it, `shared()` on a stored response that holds private data, or `App::trust_forwarded_for()` when requests can arrive without passing the proxy.
 - Request values in the server's own log when they come from the cause of a 500, or from the SQL statements that a `RUST_LOG` setting turns on.
 - Many clients together filling the server. The limits bound what one client can take.

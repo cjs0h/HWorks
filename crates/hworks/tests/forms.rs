@@ -1819,8 +1819,9 @@ fn a_file_is_a_body_field_of_the_request_itself() {
 
     let nested = |endpoint: &str, field: &str, request: &str| {
         format!(
-            "`{endpoint}`: the field `{field}` of `{request}` holds a file inside another type: \
-             make the file a field of a #[request(form)] request itself"
+            "`{endpoint}`: the field `{field}` of `{request}` holds a file or a raw body inside \
+             another type: make it a field of the request itself, which for a file is a \
+             #[request(form)]"
         )
     };
     problems::<PostJsonNested>(&[&nested("PostJsonNested", "doc", "JsonNested")]);

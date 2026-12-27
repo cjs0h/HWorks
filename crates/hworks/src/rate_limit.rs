@@ -11,6 +11,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use tokio::time::Instant;
 
 use crate::app::{App, Model};
+use crate::auth::Principal;
 use crate::binding::FieldSource;
 use crate::endpoint::{Config, Endpoint, EndpointMeta};
 use crate::errors::ApiError;
@@ -29,26 +30,43 @@ const PROXY_AGAIN: Duration = Duration::from_secs(60);
 struct Throttle {
     hits: u32,
     window: Duration,
-    // `None` limits by address.
-    header: Option<Result<HeaderName, InvalidHeaderName>>,
-    // Both `throttle` and `throttle_by_header` were called.
-    both: bool,
+    by: By,
+    // The other one, when two of `throttle`, `throttle_by_header` and `throttle_by_claim` were
+    // called.
+    besides: Option<&'static str>,
+}
+
+// What tells one client from another.
+enum By {
+    Address,
+    Header(Result<HeaderName, InvalidHeaderName>),
+    Claim(String),
+}
+
+impl By {
+    fn call(&self) -> &'static str {
+        match self {
+            Self::Address => "c.throttle",
+            Self::Header(_) => "c.throttle_by_header",
+            Self::Claim(_) => "c.throttle_by_claim",
+        }
+    }
 }
 
 // What the hook, the sweeper and `trust_forwarded_for` share.
 #[derive(Clone, Default)]
 pub(crate) struct Limits {
     trust_forwarded_for: Arc<AtomicBool>,
-    // Seeded at random, so that nobody can make two header values share a counter.
-    header_hasher: RandomState,
+    // Seeded at random, so that nobody can make two values share a counter.
+    value_hasher: RandomState,
     endpoints: Arc<Mutex<HashMap<TypeId, Counters>>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Client {
     Address(IpAddr),
-    // The hash of the value: every client takes the same memory, however long its value.
-    Header(u64),
+    // The hash of a header or claim: every client takes the same memory, however long its value.
+    Value(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -180,6 +198,37 @@ impl Limits {
         Some(network(address))
     }
 
+    fn of_value(&self, value: &[u8]) -> Client {
+        Client::Value(self.value_hasher.hash_one(value))
+    }
+
+    fn count(
+        &self,
+        endpoint: &EndpointMeta,
+        throttle: &Throttle,
+        client: Client,
+    ) -> Result<(), ApiError> {
+        match self.hit(endpoint.type_id, client, throttle.hits, throttle.window) {
+            Ok(false) => Ok(()),
+            Ok(true) => {
+                log::warn(&format!(
+                    "the rate limit of `{}` is tracking {MAX_CLIENTS} clients: the oldest \
+                     windows are dropped early to make room",
+                    endpoint.name
+                ));
+                Ok(())
+            }
+            Err(wait) => {
+                let part = u64::from(wait.subsec_nanos() > 0);
+                let seconds = wait.as_secs().saturating_add(part).max(1);
+                Err(
+                    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too many requests")
+                        .with_header(RETRY_AFTER, HeaderValue::from(seconds)),
+                )
+            }
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<TypeId, Counters>> {
         self.endpoints
             .lock()
@@ -233,10 +282,9 @@ struct RateLimit {
 impl RateLimit {
     fn client(&self, throttle: &Throttle, request: &BeforeRequest<'_>) -> Option<Client> {
         let headers = &request.head.headers;
-        if let Some(name) = &throttle.header {
+        if let By::Header(name) = &throttle.by {
             let value = headers.get(name.as_ref().ok()?)?.as_bytes();
-            let hash = || Client::Header(self.limits.header_hasher.hash_one(value));
-            return (!value.is_empty()).then(hash);
+            return (!value.is_empty()).then(|| self.limits.of_value(value));
         }
         let address = self.limits.client_address(headers, request.client);
         let forwarded = self.limits.trust_forwarded_for.load(Ordering::Relaxed);
@@ -329,8 +377,10 @@ fn forwarded_for(headers: &HeaderMap) -> Option<IpAddr> {
 }
 
 impl BeforeAuth for RateLimit {
+    // Claims are known only after sign-in: `check_claim` counts by them.
     fn applies(&self, endpoint: &EndpointMeta) -> bool {
-        endpoint.extensions.get::<Throttle>().is_some()
+        let throttle = endpoint.extensions.get::<Throttle>();
+        throttle.is_some_and(|throttle| !matches!(throttle.by, By::Claim(_)))
     }
 
     async fn check(&self, request: BeforeRequest<'_>) -> Result<(), ApiError> {
@@ -341,29 +391,28 @@ impl BeforeAuth for RateLimit {
         let Some(client) = self.client(throttle, &request) else {
             return Err(ApiError::forbidden());
         };
-        let counted = self
-            .limits
-            .hit(endpoint.type_id, client, throttle.hits, throttle.window);
-        match counted {
-            Ok(false) => Ok(()),
-            Ok(true) => {
-                log::warn(&format!(
-                    "the rate limit of `{}` is tracking {MAX_CLIENTS} clients: the oldest \
-                     windows are dropped early to make room",
-                    endpoint.name
-                ));
-                Ok(())
-            }
-            Err(wait) => {
-                let part = u64::from(wait.subsec_nanos() > 0);
-                let seconds = wait.as_secs().saturating_add(part).max(1);
-                Err(
-                    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too many requests")
-                        .with_header(RETRY_AFTER, HeaderValue::from(seconds)),
-                )
-            }
-        }
+        self.limits.count(endpoint, throttle, client)
     }
+}
+
+// The limit of `throttle_by_claim`, for a caller whom the access rules have let through.
+pub(crate) fn check_claim(
+    limits: &Limits,
+    endpoint: &EndpointMeta,
+    caller: Option<&Principal>,
+) -> Result<(), ApiError> {
+    let Some(throttle) = endpoint.extensions.get::<Throttle>() else {
+        return Ok(());
+    };
+    let By::Claim(name) = &throttle.by else {
+        return Ok(());
+    };
+    let value = caller.and_then(|caller| caller.claim_value(name));
+    let value = value
+        .filter(|value| !value.is_null())
+        .ok_or_else(ApiError::forbidden)?;
+    let client = limits.of_value(value.to_string().as_bytes());
+    limits.count(endpoint, throttle, client)
 }
 
 impl<E: Endpoint> Config<E> {
@@ -371,12 +420,7 @@ impl<E: Endpoint> Config<E> {
     /// address, not per account, in the memory of each instance. Behind a reverse proxy every
     /// caller has the proxy's address unless `App::trust_forwarded_for` is called.
     pub fn throttle(&mut self, hits: u32, window: Duration) -> &mut Self {
-        self.limit(Throttle {
-            hits,
-            window,
-            header: None,
-            both: false,
-        })
+        self.limit(hits, window, By::Address)
     }
 
     pub fn throttle_by_header(
@@ -385,20 +429,35 @@ impl<E: Endpoint> Config<E> {
         hits: u32,
         window: Duration,
     ) -> &mut Self {
-        self.limit(Throttle {
-            hits,
-            window,
-            header: Some(HeaderName::try_from(name.as_ref())),
-            both: false,
-        })
+        let name = HeaderName::try_from(name.as_ref());
+        self.limit(hits, window, By::Header(name))
     }
 
-    fn limit(&mut self, mut throttle: Throttle) -> &mut Self {
+    /// As `throttle`, for the callers who share the value of this claim, such as those of one
+    /// organisation; `sub` counts each caller for themselves. It counts after sign-in, so a
+    /// caller who is refused by then is not counted, and one without the claim gets 403.
+    pub fn throttle_by_claim(
+        &mut self,
+        name: impl Into<String>,
+        hits: u32,
+        window: Duration,
+    ) -> &mut Self {
+        self.limit(hits, window, By::Claim(name.into()))
+    }
+
+    fn limit(&mut self, hits: u32, window: Duration, by: By) -> &mut Self {
         let earlier = self.extensions().get::<Throttle>();
         let first = earlier.is_none();
-        throttle.both = earlier
-            .is_some_and(|old| old.both || old.header.is_some() != throttle.header.is_some());
-        self.extensions_mut().insert(throttle);
+        let besides = earlier.and_then(|old| {
+            let other = old.by.call();
+            (other != by.call()).then_some(other).or(old.besides)
+        });
+        self.extensions_mut().insert(Throttle {
+            hits,
+            window,
+            by,
+            besides,
+        });
         if first {
             self.responds(429, "Too many requests");
         }
@@ -412,8 +471,10 @@ pub(crate) fn throttled(endpoint: &EndpointMeta) -> bool {
 
 // The request header that an endpoint's limit tells clients apart by.
 pub(crate) fn throttle_header(endpoint: &EndpointMeta) -> Option<&HeaderName> {
-    let throttle = endpoint.extensions.get::<Throttle>()?;
-    throttle.header.as_ref()?.as_ref().ok()
+    match &endpoint.extensions.get::<Throttle>()?.by {
+        By::Header(name) => name.as_ref().ok(),
+        By::Address | By::Claim(_) => None,
+    }
 }
 
 fn check(model: &Model, problems: &mut Vec<String>) {
@@ -428,14 +489,22 @@ fn check(model: &Model, problems: &mut Vec<String>) {
                 endpoint.name, throttle.hits, throttle.window
             ));
         }
-        if throttle.both {
+        if let Some(other) = throttle.besides {
+            let mut calls = [other, throttle.by.call()];
+            calls.sort_unstable();
             problems.push(format!(
-                "`{}` calls both c.throttle and c.throttle_by_header, and an endpoint has one \
-                 limit: keep one of them",
+                "`{}` calls both {} and {}, and an endpoint has one limit: keep one of them",
+                endpoint.name, calls[0], calls[1]
+            ));
+        }
+        if matches!(throttle.by, By::Claim(_)) && endpoint.access.is_anonymous() {
+            problems.push(format!(
+                "`{}` calls c.throttle_by_claim and allows anonymous callers, who have no \
+                 claims: use c.throttle, or remove allow_anonymous()",
                 endpoint.name
             ));
         }
-        if matches!(throttle.header, Some(Err(_))) {
+        if matches!(throttle.by, By::Header(Err(_))) {
             problems.push(format!(
                 "`{}` calls c.throttle_by_header with a name that is not a header name: use one \
                  such as \"x-client-id\"",
@@ -452,9 +521,9 @@ pub(crate) fn identify(app: &TestApp, meta: &EndpointMeta, request: TestRequest)
     };
     // A chosen address is reported when the request is sent.
     let trusts = app.client.is_none() && trusts_forwarded_for(app.model());
-    let (name, value) = match &throttle.header {
-        Some(Ok(name)) => (name.as_str(), "test-client".to_owned()),
-        None if trusts => (FORWARDED_FOR, Ipv4Addr::LOCALHOST.to_string()),
+    let (name, value) = match &throttle.by {
+        By::Header(Ok(name)) => (name.as_str(), "test-client".to_owned()),
+        By::Address if trusts => (FORWARDED_FOR, Ipv4Addr::LOCALHOST.to_string()),
         _ => return request,
     };
     // A request with its own field for the header speaks for itself.

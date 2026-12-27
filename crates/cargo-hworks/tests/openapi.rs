@@ -110,6 +110,62 @@ fn the_client_throws_the_shape_that_the_application_answers_with() {
     assert!(!code.contains("Problem"), "{code}");
 }
 
+#[hworks::prelude::request]
+pub struct ReplaceLogoRequest {
+    pub org: i64,
+    pub file: hworks::RawBody,
+}
+
+#[hworks::prelude::endpoint]
+pub struct ReplaceLogo;
+
+impl hworks::Endpoint for ReplaceLogo {
+    type Request = ReplaceLogoRequest;
+    type Response = hworks::NoContent;
+
+    fn configure(c: &mut hworks::Config<Self>) {
+        c.put("/orgs/{org}/logo").accepts(["image/png"]);
+    }
+
+    async fn handle(&self, _: ReplaceLogoRequest) -> hworks::Result<hworks::NoContent> {
+        Ok(hworks::NoContent)
+    }
+}
+
+#[hworks::prelude::processor]
+pub struct ActiveOrg;
+
+impl hworks::CallerProcessor for ActiveOrg {
+    const HEADER: &'static str = "x-org-id";
+
+    async fn run(
+        &self,
+        who: hworks::Principal,
+        _: hworks::CallerContext<'_>,
+    ) -> hworks::Result<hworks::Principal> {
+        Ok(who)
+    }
+}
+
+#[test]
+fn a_raw_body_and_the_header_of_a_caller_processor_reach_the_client() {
+    let app = sample::app_with_forms()
+        .endpoint::<ReplaceLogo>()
+        .caller_processor::<ActiveOrg>();
+    let document = app.assemble().model().openapi_document(None).unwrap();
+    let generated = generate(&document).unwrap();
+    assert_eq!(generated.warnings, Vec::<String>::new());
+    for expected in [
+        "export interface ReplaceLogoRequest {\n  org: number;\n  file: File | Blob;\n}",
+        "body: { as: \"raw\", from: \"file\", type: \"image/png\" }",
+        "\"x-org-id\"?: string | (() => string | Promise<string>)",
+        "keys: [[\"x-org-id\", \"x-org-id\"]]",
+    ] {
+        let code = &generated.code;
+        assert!(code.contains(expected), "missing {expected:?} in:\n{code}");
+    }
+}
+
 const USAGE: &str = r#"
 import { createClient } from "./api.ts";
 import type { User } from "./api.ts";

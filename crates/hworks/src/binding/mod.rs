@@ -20,7 +20,7 @@ use serde_json::Value;
 use crate::validation::Validate;
 
 pub use bind::{Binder, Slot, outside_binding};
-pub(crate) use bind::{Incoming, bind};
+pub(crate) use bind::{Incoming, bind, essence, essence_of};
 #[cfg(feature = "remote")]
 pub(crate) use bind::{Unfit, within};
 pub use de::{BindError, Node, Renamed};
@@ -90,6 +90,14 @@ pub enum FieldKind {
     Value,
     File,
     Upload,
+    Raw,
+}
+
+impl FieldKind {
+    // Whether the body is handed over as it arrives, so that nothing has read it before.
+    pub(crate) fn streams(self) -> bool {
+        matches!(self, Self::Upload | Self::Raw)
+    }
 }
 
 pub trait SpecialField {

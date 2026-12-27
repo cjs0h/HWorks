@@ -1859,6 +1859,11 @@ pub struct UploadRequest {
     pub video: Chunks,
 }
 
+#[request]
+pub struct SentRequest {
+    pub video: RawBody,
+}
+
 macro_rules! endpoint {
     ($name:ident, $request:ty, $response:ty, $path:literal $(, $idempotent:ident)?) => {
         #[endpoint]
@@ -1887,6 +1892,7 @@ endpoint!(
     "/uploading",
     idempotent
 );
+endpoint!(Sending, SentRequest, NoContent, "/sending", idempotent);
 endpoint!(FreeTicking, (), Ticks, "/free-ticking");
 endpoint!(FreeUploading, UploadRequest, NoContent, "/free-uploading");
 
@@ -1905,6 +1911,12 @@ async fn an_endpoint_whose_response_or_request_cannot_be_kept_stops_the_start() 
     let expected = "`Uploading` is idempotent, but the field `video` of `UploadRequest` streams \
                     its upload, so a repeat cannot be compared: remove idempotent() or take the \
                     file as an `UploadedFile`";
+    assert!(problems.iter().any(|p| p == expected), "{problems:?}");
+
+    let problems = problems_of(bare().endpoint::<Sending>());
+    let expected = "`Sending` is idempotent, but the field `video` of `SentRequest` streams its \
+                    body, so a repeat cannot be compared: remove idempotent() or take the body as \
+                    the `UploadedFile` of a form";
     assert!(problems.iter().any(|p| p == expected), "{problems:?}");
 
     let free = bare().endpoint::<FreeTicking>().endpoint::<FreeUploading>();

@@ -13,7 +13,7 @@ use serde::de::{
 use serde_json::Value;
 
 use super::json::{self, Raw};
-use crate::upload::{Attachment, HANDOVER, UploadStream, UploadedFile, hand_over};
+use crate::upload::{Attachment, HANDOVER, RawBody, UploadStream, UploadedFile, hand_over};
 
 // A value not yet read. Where it came from decides how it is read.
 pub enum Node {
@@ -30,6 +30,7 @@ pub enum Node {
     List(Vec<Node>),
     Files(Vec<UploadedFile>),
     Stream(UploadStream),
+    Raw(RawBody),
 }
 
 const MAX_KEY_CHARS: usize = 256;
@@ -184,7 +185,9 @@ impl Node {
                 _ => json::scalar(&raw.text).map(Scalar::Json),
             },
             Node::Rest(..) | Node::Map(_) | Node::List(_) => Ok(container),
-            Node::Files(_) | Node::Stream(_) => Err(BindError::new("must not be a file")),
+            Node::Files(_) | Node::Stream(_) | Node::Raw(_) => {
+                Err(BindError::new("must not be a file"))
+            }
             Node::Missing => Err(BindError::required()),
         }
     }
@@ -204,7 +207,7 @@ impl Node {
             Node::Json(raw) => raw.text.as_ref() == b"null",
             Node::Text(values) => values.is_empty(),
             Node::Files(files) => files.is_empty(),
-            Node::Rest(..) | Node::Map(_) | Node::List(_) | Node::Stream(_) => false,
+            Node::Rest(..) | Node::Map(_) | Node::List(_) | Node::Stream(_) | Node::Raw(_) => false,
         }
     }
 
@@ -326,7 +329,9 @@ impl<'de> Deserializer<'de> for Node {
             },
             Node::Rest(body, skip) => json::object(body.into(), Some(&skip), visitor),
             Node::Map(map) => entries(map, visitor),
-            Node::Files(_) | Node::Stream(_) => Err(BindError::new("must not be a file")),
+            Node::Files(_) | Node::Stream(_) | Node::Raw(_) => {
+                Err(BindError::new("must not be a file"))
+            }
         }
     }
 
@@ -415,6 +420,7 @@ impl<'de> Deserializer<'de> for Node {
                 _ => Err(BindError::new("must be given only once")),
             },
             Node::Stream(stream) => hand_over(Attachment::Stream(stream), visitor),
+            Node::Raw(body) => hand_over(Attachment::Raw(body), visitor),
             Node::Missing => Err(BindError::required()),
             _ => Err(BindError::new("must be a file")),
         }

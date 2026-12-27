@@ -1,0 +1,55 @@
+use hworks::prelude::*;
+
+// Runs for every signed-in caller, before the access rules. What it adds counts for them.
+#[processor]
+pub struct @@name@@;
+
+impl CallerProcessor for @@name@@ {
+    // The header that `run` reads, such as "x-org-id". Caches go by it.
+    const HEADER: &'static str = "";
+
+    async fn run(&self, who: Principal, ctx: CallerContext<'_>) -> Result<Principal> {
+        hworks::tracing::info!("@@name@@ runs before {}", ctx.endpoint().route);
+        // The client writes the header: look up what this caller may do there, and only then add
+        // it, as in `Ok(who.claim("org", org).role(role))`.
+        Ok(who)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[endpoint]
+    struct @@name@@Probe;
+
+    impl Endpoint for @@name@@Probe {
+        type Request = ();
+        type Response = NoContent;
+
+        fn configure(c: &mut Config<Self>) {
+            c.get("/_probe/@@module@@");
+        }
+
+        async fn handle(&self, _: ()) -> Result<NoContent> {
+            Ok(NoContent)
+        }
+    }
+
+    #[tokio::test]
+    async fn lets_a_signed_in_caller_through() {
+@@app@@
+        // Not `as_user`: the processors leave such a caller as they are.
+        let lifetime = std::time::Duration::from_secs(60);
+        let jwt = app.service::<Jwt>();
+        let token = jwt.issue(&Principal::new("u1"), lifetime).unwrap();
+
+        let res = app
+            .request(hworks::http::Method::GET, "/_probe/@@module@@")
+            .header("authorization", format!("Bearer {token}"))
+            .send()
+            .await;
+
+        assert_eq!(res.status(), 204);
+    }
+}

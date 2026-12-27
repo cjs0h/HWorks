@@ -373,6 +373,47 @@ fn a_processor_of_each_kind() {
 }
 
 #[test]
+fn a_processor_of_callers_joins_the_application_with_a_way_to_sign_in() {
+    let project = new_project("callers");
+
+    let said = make(&project, "processor ActiveOrg --caller");
+
+    assert!(said.contains("next: set JWT_SECRET"), "{said}");
+    has(
+        &project,
+        "src/processors/active_org.rs",
+        &[
+            "#[processor]\npub struct ActiveOrg;",
+            "impl CallerProcessor for ActiveOrg",
+            "const HEADER: &'static str = \"\";",
+            ".caller_processor::<ActiveOrg>()",
+            "\"/_probe/active_org\"",
+        ],
+    );
+    has(
+        &project,
+        "src/main.rs",
+        &[
+            ".jwt(Jwt::hs256(Env(\"JWT_SECRET\")))\n",
+            ".caller_processor::<processors::active_org::ActiveOrg>()\n",
+        ],
+    );
+    let file = project.join("src/processors/active_org.rs");
+    assert!(!fs::read_to_string(file).unwrap().contains("dead_code"));
+
+    let before = disk(&project);
+    make(&project, "processor ActiveOrg --caller");
+    assert_eq!(disk(&project), before);
+    for other in ["--post", "--global"] {
+        refused(
+            &project,
+            &format!("processor Other --caller {other}"),
+            "cannot be used with",
+        );
+    }
+}
+
+#[test]
 fn a_service_and_a_middleware() {
     let project = new_project("service");
 
@@ -410,9 +451,15 @@ fn an_application_of_another_shape_is_told_what_to_add() {
     let project = bare_project("shape", main);
 
     let processor = make(&project, "processor Stamp --global");
+    let caller = make(&project, "processor Org --caller");
     let middleware = make(&project, "middleware Log");
     make(&project, "service Billing");
 
+    assert!(
+        caller.contains("next: add `.caller_processor::<processors::org::Org>()`"),
+        "{caller}"
+    );
+    has(&project, "src/processors/org.rs", &["#[allow(dead_code)]"]);
     assert!(
         processor.contains(
             "next: add `.global_pre_processor::<processors::stamp::Stamp>(Order::Before)` to \

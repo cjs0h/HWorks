@@ -413,7 +413,7 @@ fn an_optional_file_inside_another_type_is_refused() {
         let app = base().endpoint::<E>().assemble();
         app.problems()
             .iter()
-            .any(|p| p.contains("holds a file inside another type"))
+            .any(|p| p.contains("holds a file or a raw body inside another type"))
     }
     assert!(found::<PostJsonMaybe>());
     assert!(found::<PostJsonBoxed>());
@@ -1456,8 +1456,9 @@ fn a_flattened_map_with_any_key_is_not_read_from_the_query_string() {
 #[test]
 fn what_a_map_with_any_key_holds_is_checked() {
     problems::<PostNumberedFiles>(&[
-        "`PostNumberedFiles`: the field `files` of `NumberedFiles` holds a file inside another \
-         type: make the file a field of a #[request(form)] request itself",
+        "`PostNumberedFiles`: the field `files` of `NumberedFiles` holds a file or a raw \
+         body inside another type: make it a field of the request itself, which for a file is a \
+         #[request(form)]",
     ]);
     problems::<PostNumberedSessions>(&[
         "`PostNumberedSessions`: the field `sessions` of `NumberedSessions` holds a type with \

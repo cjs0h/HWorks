@@ -40,6 +40,40 @@
         "security": [{ "tool.kit-1": [] }, { "toString": [] }, { "a\"; globalThis.pwned = 1; //": [] }, { "broken": [] }],
         "responses": { "204": {} }
       }
+    },
+    "/orgs/{id}/logo": {
+      "put": {
+        "operationId": "ReplaceLogo",
+        "security": [{ "bearer": [] }],
+        "parameters": [
+          { "in": "path", "name": "id", "required": true, "schema": { "type": "integer" } },
+          { "in": "header", "name": "x-org-id", "required": false, "schema": { "type": "string" }, "x-hworks-caller": true }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "image/png": { "schema": { "type": "string", "format": "binary" } } },
+          "x-hworks-name": "file"
+        },
+        "responses": { "204": {} }
+      }
+    },
+    "/scans": {
+      "post": {
+        "operationId": "Scan",
+        "security": [{ "partner": [] }],
+        "parameters": [
+          { "in": "header", "name": "x-org-id", "required": false, "schema": { "type": "string" }, "x-hworks-caller": true }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/pdf": { "schema": { "type": "string", "format": "binary" } },
+            "image/*": { "schema": { "type": "string", "format": "binary" } }
+          },
+          "x-hworks-name": "page"
+        },
+        "responses": { "204": {} }
+      }
     }
   }
 }

@@ -1,3 +1,4 @@
+mod raw;
 mod reader;
 
 use std::borrow::Cow;
@@ -14,7 +15,10 @@ use crate::binding::{FieldKind, SpecialField};
 use crate::errors::ApiError;
 use crate::validation::{Checker, Validate};
 
+pub use raw::RawBody;
+pub(crate) use raw::{Accepts, Memory, accepted, install, is_raw};
 pub(crate) use reader::{Reader, check_field};
+use reader::{Reading, Shared, next_piece};
 
 // A file of a form, held in memory.
 #[derive(Clone)]
@@ -198,11 +202,19 @@ impl SpecialField for UploadStream {
     const KIND: FieldKind = FieldKind::Upload;
 }
 
+impl SpecialField for RawBody {
+    const KIND: FieldKind = FieldKind::Raw;
+}
+
 impl Validate for UploadedFile {
     fn validate(&self, _: &mut Checker<'_>) {}
 }
 
 impl Validate for UploadStream {
+    fn validate(&self, _: &mut Checker<'_>) {}
+}
+
+impl Validate for RawBody {
     fn validate(&self, _: &mut Checker<'_>) {}
 }
 
@@ -228,7 +240,7 @@ macro_rules! binary_schema {
     )*};
 }
 
-binary_schema!(UploadedFile, UploadStream);
+binary_schema!(UploadedFile, UploadStream, RawBody);
 
 // serde carries only plain data, so binding hands these over beside it, and takes them back
 // from a serialized request the same way in the test helper.
@@ -237,6 +249,7 @@ pub(crate) const HANDOVER: &str = "$hworks::upload";
 pub(crate) enum Attachment {
     File(UploadedFile),
     Stream(UploadStream),
+    Raw(RawBody),
 }
 
 thread_local! {
@@ -276,7 +289,7 @@ impl<'de> Deserialize<'de> for UploadedFile {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         match receive(deserializer)? {
             Attachment::File(file) => Ok(file),
-            Attachment::Stream(_) => Err(de::Error::custom("not a file")),
+            _ => Err(de::Error::custom("not a file")),
         }
     }
 }
@@ -285,7 +298,16 @@ impl<'de> Deserialize<'de> for UploadStream {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         match receive(deserializer)? {
             Attachment::Stream(stream) => Ok(stream),
-            Attachment::File(_) => Err(de::Error::custom("not an upload stream")),
+            _ => Err(de::Error::custom("not an upload stream")),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RawBody {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match receive(deserializer)? {
+            Attachment::Raw(body) => Ok(body),
+            _ => Err(de::Error::custom("not a raw body")),
         }
     }
 }
@@ -321,6 +343,16 @@ impl Serialize for UploadStream {
         match &self.0 {
             Source::Held(files) => serializer.collect_seq(files),
             Source::Received(_) => serializer.serialize_unit(),
+        }
+    }
+}
+
+// Set aside as a file without a name.
+impl Serialize for RawBody {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.held() {
+            Some(bytes) => UploadedFile::new("", self.content_type(), bytes).serialize(serializer),
+            None => serializer.serialize_unit(),
         }
     }
 }

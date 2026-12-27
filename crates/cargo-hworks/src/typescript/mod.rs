@@ -7,7 +7,7 @@ use std::fmt;
 
 use serde_json::{Map, Value};
 
-use document::{Encoding, Key, Location, Operation, Segment, Success};
+use document::{Body, Encoding, Key, Location, Operation, Segment, Success};
 use names::{literal, pascal};
 use schema::{Field, Level, Ts, Types, interface, is_plain_object, ref_key};
 
@@ -137,7 +137,9 @@ fn aliased_component(
     operation: &Operation<'_>,
     components: Option<&Map<String, Value>>,
 ) -> Option<String> {
-    let (encoding, schema) = operation.body?;
+    let Some(Body::Fields(encoding, schema)) = operation.body else {
+        return None;
+    };
     let key = ref_key(schema.get("$ref")?.as_str()?)?;
     let same = encoding == Encoding::Json
         && operation.parameters.is_empty()
@@ -276,12 +278,29 @@ fn shape<'a>(operation: &Operation<'a>, types: &mut Types<'a>) -> Result<Shape, 
         };
         add(&mut fields, field, place, id, types);
     }
-    let Some((encoding, schema)) = operation.body else {
-        return Ok(Shape {
-            fields: named(fields),
-            rest: None,
-            body: None,
-        });
+    let (encoding, schema) = match operation.body {
+        Some(Body::Fields(encoding, schema)) => (encoding, schema),
+        Some(Body::Raw { field, media }) => {
+            let file = Field {
+                name: field.to_owned(),
+                required: true,
+                ty: Ts::atom("File | Blob"),
+            };
+            add(&mut fields, file, "body", id, types);
+            let (field, media) = (literal(field), literal(media));
+            return Ok(Shape {
+                fields: named(fields),
+                rest: None,
+                body: Some(format!("{{ as: \"raw\", from: {field}, type: {media} }}")),
+            });
+        }
+        None => {
+            return Ok(Shape {
+                fields: named(fields),
+                rest: None,
+                body: None,
+            });
+        }
     };
     if !types.is_object(schema) {
         return Err(Error(format!(

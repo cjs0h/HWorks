@@ -41,6 +41,7 @@ Generate first, then edit. Run `cargo hworks` in the folder that has `Cargo.toml
 | `cargo hworks make event <Name> <fields>` | `src/events/<name>.rs` |
 | `cargo hworks make handler <Name> --event <Event>` | `src/handlers/<name>.rs`, a handler of an event that exists |
 | `cargo hworks make processor <Name> [--post] [--global]` | `src/processors/<name>.rs`; `--global` adds it to `app()` |
+| `cargo hworks make processor <Name> --caller` | the same for a `CallerProcessor`, added to `app()`; see Several organisations |
 | `cargo hworks make group <Name> [--prefix /admin] [--roles admin,staff] [--anonymous]` | `src/groups/<name>.rs`, for `add --in-group` |
 | `cargo hworks make service <Name>` | `src/services/<name>.rs` |
 | `cargo hworks make middleware <Name>` | `src/middleware/<name>.rs`, around every command |
@@ -232,13 +233,14 @@ Every query inside a transaction goes through `&transaction`. One on `&self.db` 
 | `require_sign_in()` | any signed-in caller, which is the default; for an endpoint in a public group, or a group no member may open |
 | `roles(["admin"])`, `permissions(["orders.write"])` | any one of the list; a second call must pass too |
 | `policy(\|caller\| caller.has_role("admin"))` | your own rule on the `Principal` |
-| `throttle(10, Duration::from_secs(60))` | rate limit for each client address; give one to every endpoint with `allow_anonymous()`, as the generators do; or `throttle_by_header(name, hits, window)`; one of the two |
+| `throttle(10, Duration::from_secs(60))` | rate limit for each client address; give one to every endpoint with `allow_anonymous()`, as the generators do; or `throttle_by_header(name, hits, window)`, or `throttle_by_claim("org", hits, window)` for the callers who share a claim (`"sub"` for each caller), which answers 403 to a caller without it; one of the three |
 | `idempotent()` | the client must send `Idempotency-Key`; a repeat that differs, or whose caller has other roles, permissions or claims by then, answers 422; `idempotent_for(duration)` |
 | `cache(Duration::from_secs(60))` | sends `Cache-Control` and nothing is kept on the server; GET only; `cache_with(CacheSettings::..)` |
 | `output_cache(Duration::from_secs(60))` | the server keeps the answer and skips `handle`; GET only; `output_cache_with(OutputCache::new(..))`, see Caching |
 | `version(2)`, `deprecate_at(3)`, `unversioned()` | API versions |
 | `summary(..)`, `description(..)`, `tag(..)`, `responds(404, "..")` | OpenAPI |
 | `max_body(bytes)` | request size limit, 2 MiB unless set; `App::max_body_memory(bytes)` is for all bodies still arriving, a tenth of it for one client address, past which they answer 503 |
+| `accepts(["image/png"])` | the content types of a `RawBody`, required with one; `"image/*"` and `"*/*"` take more; another gets a 415 |
 | `pre_processor::<P>()`, `post_processor::<P>()` | run `P` before or after `handle` |
 | `group::<Admin>()` | takes over the settings of a group, see below |
 
@@ -277,6 +279,24 @@ pub struct SearchRequest {
 ```
 
 A form upload is `#[request(form)]` with fields of type `UploadedFile`. Use `UploadStream` for large files. For no input write `type Request = ();`.
+
+When the client sends a file as the whole body, with no form around it, the request has one field of type `RawBody` in a plain `#[request]`. All other fields come from the route, `#[query]`, `#[header]` or `#[claim]`:
+
+```rust
+#[request]
+pub struct ReplaceLogoRequest {
+    pub shop: i32,
+    pub image: RawBody,
+}
+
+// c.put("/shops/{shop}/logo").accepts(["image/png", "image/webp"]).max_body(1024 * 1024);
+
+while let Some(chunk) = req.image.chunk().await? {
+    file.write_all(&chunk).await?;
+}
+```
+
+An error from `chunk` means that the body is not whole: discard what was written. `req.image.bytes().await?` gives a small body in one piece. `content_type()` is what the client claims, so check the bytes before relying on it. In a test, call the endpoint with `RawBody::new("image/png", bytes)`.
 
 ### Validation
 
@@ -472,6 +492,51 @@ impl UserEntity for Entity {
 
 `issue` does not watch your own columns. After changing one that `principal` reads, call `tokens.revoke(&user.id.to_string()).await?`.
 
+### Several organisations
+
+When a user works in several organisations, or has another role in each, do not look it up in every `handle`. Complete the caller once, in a `CallerProcessor`. It runs for each signed-in request, after `.users::<..>()` has read the account and before `roles(..)`, `permissions(..)` and `policy(..)` are checked. `cargo hworks make processor ActiveOrg --caller` writes a stub and adds `.caller_processor::<..>()` to `app()`:
+
+```rust
+#[processor]
+pub struct ActiveOrg {
+    db: Db,
+}
+
+impl CallerProcessor for ActiveOrg {
+    const HEADER: &'static str = "x-org-id";
+
+    async fn run(&self, who: Principal, ctx: CallerContext<'_>) -> Result<Principal> {
+        let Some(org) = ctx.header(Self::HEADER) else {
+            return Ok(who);
+        };
+        let (Ok(user), Ok(org)) = (who.id().parse::<i32>(), org.parse::<i32>()) else {
+            return Err(ApiError::forbidden());
+        };
+        let member = membership::Entity::find()
+            .filter(membership::Column::UserId.eq(user))
+            .filter(membership::Column::OrgId.eq(org))
+            .one(&self.db)
+            .await?;
+        let member = member.ok_or_else(ApiError::forbidden)?;
+        Ok(who.claim("org", org).role(member.role))
+    }
+}
+```
+
+- The client writes the header. Always look up that the caller belongs to what it names before adding it.
+- Put the organisation in a claim, also when only `handle` needs it: stored answers of `output_cache` and `idempotent` are kept apart by the claims, roles and permissions of the caller, and not by this header alone.
+- Endpoints take it with `#[claim("org")] pub org: i32`, never from the body or the query string. Each query filters by it; HWorks does not add it.
+- Name the header in `HEADER`, for OpenAPI, CORS, `Vary` and the `keys` of the TypeScript client.
+- The account's own roles stay on the caller, so do not use one role name for both.
+- `ctx.credential()` is the caller as the token or cookie says, with the claims that `.users::<..>()` drops. They are as old as the token.
+- `as_user` skips caller processors. Give the test caller the claims: `Principal::new("7").claim("org", 1).role("owner")`. To test the processor itself, send a token: `app.service::<Jwt>().issue(&Principal::new("7"), lifetime)`.
+
+### Client certificates
+
+`App::serve` answers HTTPS with `.tls(Tls::new(Env("TLS_CERTIFICATE"), Env("TLS_KEY")))` and the feature `tls-aws-lc-rs` or `tls-ring` of hworks. A value is the path of a PEM file or the PEM. It is read at start, so a renewed certificate takes a restart, or a `ServerConfig` of your own in `App::tls_config`.
+
+`.client_ca(Env("TLS_CLIENT_CA"))` on `Tls` connects only clients with a certificate from that authority; with `.optional_client_certificate()` also those that show none. To sign them in, write an `Authenticator` whose `scheme` is `SignInScheme::ClientCertificate`, whose `applies` is `ClientCertificate::of(head).is_some()`, and whose `authenticate` turns the names in `dns_names()` or `uris()`, or the `fingerprint()`, into a `Principal`. Give `None` for one you do not know: the authority vouches for who holds it, not for what they may do. In a test, use `app.client_certificate(ClientCertificate::from_pem(pem).unwrap())`.
+
 ### An existing user table
 
 Implement `UserEntity` for its entity by naming the four columns. The table needs:
@@ -498,7 +563,7 @@ fn app() -> App {
 ```
 
 - An origin is written as the browser sends it, `scheme://host[:port]` with no path or trailing slash. A value may list several, separated by commas. `allow_any_origin()` instead is for an API open to every page.
-- Allowed without listing: `content-type`, `authorization` with JWT, `#[header]` fields, `Idempotency-Key` and the throttle header. Add others, such as one a processor reads, with `allow_headers`. `location` and `retry-after` are among the exposed response headers; add your own with `expose_headers`.
+- Allowed without listing: `content-type`, `authorization` with JWT, `#[header]` fields, the `HEADER` of a caller processor, `Idempotency-Key` and the throttle header. Add others, such as one a processor reads, with `allow_headers`. `location` and `retry-after` are among the exposed response headers; add your own with `expose_headers`.
 - `allow_credentials()` lets the browser send the sign-in cookie. The cookie is `SameSite=Lax`, so this works for a front end on the same site only. On another site use bearer tokens.
 - CORS decides which pages may read an answer. It is not access control: a request from another origin can still run.
 
@@ -605,6 +670,8 @@ Start with `crate::test_app().await`, as the test above does. It is in the crate
 - Do not expect `c.cache` to keep anything on the server. Use `c.output_cache`.
 - Do not forget `evict_tag` after a write: the old answer is served until its lifetime ends.
 - Do not use `shared()` for an answer that differs between callers.
+- Do not read the active organisation in a pre-processor or in `handle` alone: a stored answer of one organisation then goes to the same user in another. Put it in a claim with a `CallerProcessor`.
+- Do not take a file that is the whole body through `App::route`: that skips sign-in, access rules, the error format and OpenAPI. Use a `RawBody` field.
 - Do not call `get_or_set` inside the load of the same key. It answers 500.
 
 ## Before you finish

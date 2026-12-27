@@ -592,6 +592,9 @@ fn header_keys_are_options_named_after_their_schemes() {
     ] {
         has(options, &member);
     }
+    // The header that a caller processor reads goes with the credentials, once.
+    let of_callers = format!(r#""x-org-id"?: {secret}"#);
+    assert_eq!(options.matches(&of_callers).count(), 1, "{options}");
     assert!(!options.contains("bearer") && !options.contains("broken"));
     has(code, r#"redirect: "error""#);
     has(
@@ -607,6 +610,27 @@ fn header_keys_are_options_named_after_their_schemes() {
     assert!(!method(code, "tools").contains("broken"));
     assert_eq!(generated.warnings.len(), 1);
     warned(&generated, r#""broken""#);
+}
+
+#[test]
+fn a_raw_body_is_one_field_beside_the_others() {
+    let code = fixture(include_str!("fixtures/keys.json")).code;
+    let request = declaration(&code, "ReplaceLogoRequest");
+    has(request, "  id: number;");
+    has(request, "  file: File | Blob;");
+    assert!(!request.contains("x-org-id"), "{request}");
+    let logo = method(&code, "replaceLogo");
+    has(
+        logo,
+        r#"body: { as: "raw", from: "file", type: "image/png" }"#,
+    );
+    has(logo, r#"bearer: true, keys: [["x-org-id", "x-org-id"]]"#);
+    let scan = method(&code, "scan");
+    has(scan, r#"from: "page", type: "application/octet-stream""#);
+    has(
+        scan,
+        r#"keys: [["partner", "x-partner-key"], ["x-org-id", "x-org-id"]]"#,
+    );
 }
 
 #[test]

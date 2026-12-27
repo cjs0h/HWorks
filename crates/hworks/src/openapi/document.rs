@@ -6,13 +6,14 @@ use schemars::{Schema, SchemaGenerator};
 use serde_json::{Map, Value, json};
 
 use super::components::{self, BODY, Definitions, INPUT, OUTPUT, REQUEST, Schemas};
-use super::{RequiredHeaders, SignInHeaders};
+use super::{CallerHeaders, RequiredHeaders, SignInHeaders};
 use crate::app::Model;
 use crate::auth::SignInScheme;
 use crate::binding::{FieldInfo, FieldKind, FieldSource, RequestInfo};
 use crate::endpoint::EndpointMeta;
 use crate::errors::ErrorFormat;
 use crate::services::walk::short_name;
+use crate::upload::{Accepts, accepted, is_raw};
 
 struct Draft<'a> {
     endpoint: &'a EndpointMeta,
@@ -58,6 +59,8 @@ pub(super) fn build(model: &Model, title: &str, version: &str, top: u32) -> (Val
 
     let schemes = security_schemes(model);
     let signed_in: Vec<Value> = schemes.keys().map(|name| json!({ (name): [] })).collect();
+    let of_callers = model.extensions().get::<CallerHeaders>();
+    let of_callers = of_callers.map(|all| &all.0[..]).unwrap_or_default();
 
     let mut bodies = Schemas::new();
     let mut paths = Map::new();
@@ -69,7 +72,13 @@ pub(super) fn build(model: &Model, title: &str, version: &str, top: u32) -> (Val
             response,
         } = draft;
         let inputs = &definitions.inputs;
-        request(endpoint, schema, inputs, &mut bodies, &mut operation);
+        request(
+            (endpoint, of_callers),
+            schema,
+            inputs,
+            &mut bodies,
+            &mut operation,
+        );
         operation.insert("operationId".into(), short_name(endpoint.type_name).into());
         let tags = tags(endpoint);
         if !tags.is_empty() {
@@ -186,7 +195,7 @@ fn tags(endpoint: &EndpointMeta) -> Vec<&str> {
 }
 
 fn request(
-    endpoint: &EndpointMeta,
+    (endpoint, of_callers): (&EndpointMeta, &[&str]),
     schema: Option<Value>,
     inputs: &Schemas,
     bodies: &mut Schemas,
@@ -196,7 +205,20 @@ fn request(
     let mut all = Vec::new();
     if let Some(schema) = schema {
         all = parameters(info, &schema);
-        if info.reads_body() {
+        if let Some(raw) = info.fields.iter().find(|f| f.kind == FieldKind::Raw) {
+            let file = json!({ "schema": { "type": "string", "format": "binary" } });
+            let types = accepted(endpoint).map(Accepts::types).unwrap_or_default();
+            let content: Map<String, Value> =
+                types.iter().map(|t| (t.clone(), file.clone())).collect();
+            // The body has no schema to name the field in.
+            let name = &raw.serde_name;
+            let mut body = json!({ "required": true, "content": content, "x-hworks-name": name });
+            let property = schema["properties"].get(name);
+            if let Some(description) = property.and_then(|p| p.get("description")) {
+                body["description"] = description.clone();
+            }
+            operation.insert("requestBody".into(), body);
+        } else if info.reads_body() {
             let mut body = body_schema(info, schema);
             let required = requires_input(&body, inputs, 0);
             // A type that is all body is listed under its name.
@@ -212,6 +234,9 @@ fn request(
         operation.insert("x-hworks-request".into(), name.into());
     }
     require_headers(endpoint, &mut all);
+    if !endpoint.access.is_anonymous() {
+        caller_headers(of_callers, &mut all);
+    }
     if !all.is_empty() {
         operation.insert("parameters".into(), all.into());
     }
@@ -268,13 +293,7 @@ fn require_headers(endpoint: &EndpointMeta, parameters: &mut Vec<Value>) {
         return;
     };
     for &(name, max_length) in &headers.0 {
-        let declared = parameters.iter_mut().find(|p| {
-            p["in"] == "header"
-                && p["name"]
-                    .as_str()
-                    .is_some_and(|other| other.eq_ignore_ascii_case(name))
-        });
-        match declared {
+        match parameters.iter_mut().find(|p| is_header(p, name)) {
             Some(parameter) => parameter["required"] = true.into(),
             None => parameters.push(json!({
                 "name": name,
@@ -282,6 +301,30 @@ fn require_headers(endpoint: &EndpointMeta, parameters: &mut Vec<Value>) {
                 "required": true,
                 "schema": { "type": "string", "maxLength": max_length },
             })),
+        }
+    }
+}
+
+fn is_header(parameter: &Value, name: &str) -> bool {
+    let of = parameter["name"].as_str();
+    parameter["in"] == "header" && of.is_some_and(|other| other.eq_ignore_ascii_case(name))
+}
+
+// What a caller processor reads. The mark is for generated clients: it is not part of the
+// request, but goes with every call like the credentials.
+fn caller_headers(names: &[&str], parameters: &mut Vec<Value>) {
+    for name in names.iter().filter(|name| !name.is_empty()) {
+        // The security schemes speak for these.
+        let credentials = ["authorization", "cookie"];
+        let credentials = credentials.iter().any(|c| name.eq_ignore_ascii_case(c));
+        if !credentials && !parameters.iter().any(|p| is_header(p, name)) {
+            parameters.push(json!({
+                "name": name,
+                "in": "header",
+                "required": false,
+                "schema": { "type": "string" },
+                "x-hworks-caller": true,
+            }));
         }
     }
 }
@@ -413,6 +456,10 @@ fn answers(
     if takes_input(&endpoint.request) || endpoint.extensions.get::<RequiredHeaders>().is_some() {
         add(StatusCode::BAD_REQUEST);
     }
+    if is_raw(endpoint) {
+        add(StatusCode::PAYLOAD_TOO_LARGE);
+        add(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
     if !endpoint.access.is_anonymous() {
         add(StatusCode::UNAUTHORIZED);
         add(StatusCode::FORBIDDEN);
@@ -455,6 +502,9 @@ fn security_schemes(model: &Model) -> Map<String, Value> {
                 "cookie",
                 json!({ "type": "apiKey", "in": "cookie", "name": cookie }),
             ),
+            SignInScheme::ClientCertificate => {
+                ("clientCertificate", json!({ "type": "mutualTLS" }))
+            }
             SignInScheme::Custom(name) => {
                 let header = headers.and_then(|all| all.0.iter().find(|h| h.0 == *name));
                 let header = header.map(|found| found.1).filter(|name| !name.is_empty());

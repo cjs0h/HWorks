@@ -89,6 +89,7 @@ const EVERY: &[&str] = &[
     "group Public --anonymous",
     "group Shop --prefix /shops/{shop}",
     "group Audited --prefix / --roles auditor",
+    "processor ActiveOrg --caller",
 ];
 
 #[test]

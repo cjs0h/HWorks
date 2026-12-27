@@ -28,8 +28,8 @@ use crate::endpoint::{Endpoint, EndpointDef, Versioning, define};
 use crate::errors::{ApiError, BoxError, ErrorMaps, StartupError};
 use crate::extensions::Extensions;
 use crate::pipeline::{
-    Around, BeforeAuth, DynAround, DynBeforeAuth, ErasedGlobalPost, ErasedGlobalPre, Finisher,
-    GlobalPostProcessor, GlobalPreProcessor, Order, Step,
+    Around, BeforeAuth, CallerProcessor, DynAround, DynBeforeAuth, ErasedCaller, ErasedGlobalPost,
+    ErasedGlobalPre, Finisher, GlobalPostProcessor, GlobalPreProcessor, Order, Step,
 };
 use crate::services::{Registry, Startup};
 use crate::setting::Setting;
@@ -73,6 +73,7 @@ pub struct App {
     finishers: Vec<Arc<dyn Finisher>>,
     authenticators: Vec<(SignInScheme, SignIn)>,
     jwt: Option<Jwt>,
+    callers: Vec<Arc<dyn ErasedCaller>>,
     global_pre: Vec<(Order, Arc<dyn ErasedGlobalPre>)>,
     global_post: Vec<(Order, Arc<dyn ErasedGlobalPost>)>,
     pub(crate) error_maps: ErrorMaps,
@@ -87,6 +88,8 @@ pub struct App {
     max_connections: Option<usize>,
     max_connections_per_address: Option<usize>,
     max_body_memory: Option<usize>,
+    #[cfg(feature = "tls")]
+    tls: Option<crate::tls::Wanted>,
     layers: Vec<Wrapper>,
 }
 
@@ -108,6 +111,7 @@ impl Default for App {
             finishers: Vec::new(),
             authenticators: Vec::new(),
             jwt: None,
+            callers: Vec::new(),
             global_pre: Vec::new(),
             global_post: Vec::new(),
             error_maps: ErrorMaps::default(),
@@ -122,6 +126,8 @@ impl Default for App {
             max_connections: None,
             max_connections_per_address: None,
             max_body_memory: None,
+            #[cfg(feature = "tls")]
+            tls: None,
             layers: Vec::new(),
         }
     }
@@ -302,6 +308,14 @@ impl App {
         self
     }
 
+    /// These run in the order added.
+    pub fn caller_processor<P: CallerProcessor>(mut self) -> Self {
+        let headers: &mut crate::openapi::CallerHeaders = self.extensions_mut().get_or_default();
+        headers.0.push(P::HEADER);
+        self.callers.push(Arc::new(Step::<P>::new()));
+        self
+    }
+
     pub fn global_pre_processor<P: GlobalPreProcessor>(mut self, order: Order) -> Self {
         self.global_pre.push((order, Arc::new(Step::<P>::new())));
         self
@@ -382,10 +396,42 @@ impl App {
 
     // How much memory request bodies may take while they are still arriving, by default 640 MiB or
     // 80 times the largest `max_body`, whichever is more. One client address may take a tenth of
-    // it. Neither is ever less than the largest `max_body`. Uploads that are streamed do not count.
+    // it. Neither is ever less than the largest `max_body`. Uploads that are streamed do not count,
+    // unless `RawBody::bytes` gathers them.
     pub fn max_body_memory(mut self, bytes: usize) -> Self {
         self.max_body_memory = Some(bytes);
         self
+    }
+
+    /// `serve` speaks HTTPS, and no plain HTTP, with this certificate. The time to shake hands
+    /// counts toward `header_read_timeout`. `TestApp` calls in process, without TLS, and reads
+    /// none of the settings.
+    #[cfg(feature = "tls")]
+    pub fn tls(mut self, tls: crate::Tls) -> Self {
+        self.tls = Some(crate::tls::Wanted::Settings(tls));
+        self
+    }
+
+    /// As `tls`, for what `Tls` has no setting for, such as revoked client certificates or a
+    /// certificate that is renewed while the application runs. `serve` speaks HTTP/1.1 only, so
+    /// HTTP/2 is taken off the protocols it offers, and so is early data.
+    #[cfg(feature = "tls")]
+    pub fn tls_config(mut self, config: impl Into<Arc<crate::rustls::ServerConfig>>) -> Self {
+        self.tls = Some(crate::tls::Wanted::Ready(config.into()));
+        self
+    }
+
+    // Whoever is handed the routes would serve them without the TLS that was asked for.
+    fn refuse_tls(&self, given_by: &str) -> Result<(), StartupError> {
+        #[cfg(feature = "tls")]
+        if self.tls.is_some() {
+            return Err(StartupError::new(format!(
+                "App::tls: `{given_by}` hands the routes to a server of your own, so TLS is for \
+                 that server to do: remove App::tls, or start with App::serve"
+            )));
+        }
+        let _ = given_by;
+        Ok(())
     }
 
     // As `axum::Router::layer`, around every route and, where `serve` or `TestApp` answer for

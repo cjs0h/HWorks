@@ -61,6 +61,8 @@ ipnetwork = { workspace = true, optional = true }
 mac_address = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, features = ["tls12"], optional = true }
+rustls-webpki = { workspace = true, optional = true }
 aws-lc-rs.workspace = true
 base64.workspace = true
 multer.workspace = true
@@ -81,7 +83,7 @@ tower-http.workspace = true
 indexmap = { workspace = true, features = ["serde"] }
 schemars = { workspace = true, features = ["indexmap2"] }
 rcgen.workspace = true
-tokio-rustls.workspace = true
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "ring", "tls12"] }
 fixture-alpha = { path = "../../fixtures/alpha" }
 fixture-beta = { path = "../../fixtures/beta" }
 jsonschema.workspace = true
@@ -105,6 +107,12 @@ ipnetwork = ["dep:ipnetwork", "sea-orm?/with-ipnetwork"]
 mac_address = ["dep:mac_address", "sea-orm?/with-mac_address"]
 pgvector = ["sea-orm?/postgres-vector"]
 remote = ["dep:reqwest", "dep:subtle"]
+# `App::tls`. Most applications turn on one of the two below, which bring the cryptography. This one
+# alone brings none, for an application that installs a `CryptoProvider` or makes a `ServerConfig`
+# itself: with two of them in a program, whatever leaves the choice to rustls panics.
+tls = ["dep:tokio-rustls", "dep:rustls-webpki"]
+tls-aws-lc-rs = ["tls", "tokio-rustls/aws_lc_rs"]
+tls-ring = ["tls", "tokio-rustls/ring"]
 sqlite = ["dep:argon2", "dep:bcrypt", "dep:sea-orm", "dep:sea-orm-migration", "dep:sea-schema", "dep:async-trait", "sea-orm/sqlx-sqlite", "sea-orm-migration/sqlx-sqlite", "sea-schema/discovery", "sea-schema/writer", "sea-schema/sqlite", "chrono", "uuid", "rust_decimal", "bigdecimal", "time"]
 postgres = ["dep:argon2", "dep:bcrypt", "dep:sea-orm", "dep:sea-orm-migration", "dep:sea-schema", "dep:async-trait", "dep:sqlx", "sea-orm/sqlx-postgres", "sea-orm-migration/sqlx-postgres", "sqlx/tls-rustls-aws-lc-rs", "sea-schema/discovery", "sea-schema/writer", "sea-schema/postgres", "chrono", "uuid", "rust_decimal", "bigdecimal", "time"]
 mysql = ["dep:argon2", "dep:bcrypt", "dep:sea-orm", "dep:sea-orm-migration", "dep:sea-schema", "dep:async-trait", "dep:sqlx", "sea-orm/sqlx-mysql", "sea-orm-migration/sqlx-mysql", "sqlx/tls-rustls-aws-lc-rs", "sea-schema/discovery", "sea-schema/writer", "sea-schema/mysql", "chrono", "uuid", "rust_decimal", "bigdecimal", "time"]

@@ -42,11 +42,21 @@ struct Flow {
     fed: AtomicUsize,
 }
 
-#[derive(Debug)]
-enum Fault {
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Fault {
     TooLarge,
     TooSlow,
     Broken,
+}
+
+impl Fault {
+    pub(super) fn error(self, limit: usize) -> ApiError {
+        match self {
+            Self::TooLarge => too_large(limit),
+            Self::TooSlow => stalled(),
+            Self::Broken => ApiError::bad_request("the request body could not be read"),
+        }
+    }
 }
 
 impl fmt::Display for Fault {
@@ -59,7 +69,7 @@ impl std::error::Error for Fault {}
 
 // The body as it arrives, counted against the limit. It never gives a byte past the limit, so
 // that nothing depends on how the client splits what it sends.
-struct Source {
+pub(super) struct Source {
     body: Timed,
     ended: bool,
     received: usize,
@@ -67,7 +77,20 @@ struct Source {
     over: bool,
 }
 
+// Shared with the guard that stops its clocks.
+pub(super) type Shared = Arc<Mutex<Source>>;
+
 impl Source {
+    pub(super) fn shared(body: Body, limit: usize) -> Shared {
+        Arc::new(Mutex::new(Self {
+            body: Timed::new(body),
+            ended: false,
+            received: 0,
+            limit,
+            over: false,
+        }))
+    }
+
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Bytes>, Fault>> {
         if self.over {
             return Poll::Ready(Err(Fault::TooLarge));
@@ -100,11 +123,16 @@ fn lock(source: &Mutex<Source>) -> MutexGuard<'_, Source> {
     source.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+// `None` at the end of the body. Whoever calls this holds a `Reading`.
+pub(super) async fn next_piece(source: &Mutex<Source>) -> Result<Option<Bytes>, Fault> {
+    poll_fn(|cx| lock(source).poll(cx)).await
+}
+
 // Left to itself the parser takes everything that is ready into memory, so it is given one
 // piece at a time, and only when it cannot go on without one. That also keeps the end of the
 // body out of a poll that brought data, which the parser can report as an incomplete body.
 struct Feed {
-    source: Arc<Mutex<Source>>,
+    source: Shared,
     rest: Bytes,
     flow: Arc<Flow>,
 }
@@ -166,7 +194,7 @@ impl Stream for Feed {
 }
 
 // Held for as long as a read lasts: however it ends, the clocks of the body stop with it.
-struct Reading(Arc<Mutex<Source>>);
+pub(super) struct Reading(pub(super) Shared);
 
 impl Drop for Reading {
     fn drop(&mut self) {
@@ -177,7 +205,7 @@ impl Drop for Reading {
 // Polls the parser, feeding it when it needs more. `None` when the parser took too much without
 // getting anywhere.
 async fn drive<T>(
-    source: &Arc<Mutex<Source>>,
+    source: &Shared,
     flow: &Flow,
     most: usize,
     mut poll: impl FnMut(&mut Context<'_>) -> Poll<T>,
@@ -212,7 +240,7 @@ pub(crate) struct Head {
 pub(crate) struct Reader {
     multipart: Multipart<'static>,
     field: Option<Field<'static>>,
-    source: Arc<Mutex<Source>>,
+    source: Shared,
     flow: Arc<Flow>,
     limit: usize,
     parts: usize,
@@ -223,13 +251,7 @@ pub(crate) struct Reader {
 impl Reader {
     pub(crate) fn new(body: Body, boundary: String, limit: usize) -> Self {
         let flow = Arc::new(Flow::default());
-        let source = Arc::new(Mutex::new(Source {
-            body: Timed::new(body),
-            ended: false,
-            received: 0,
-            limit,
-            over: false,
-        }));
+        let source = Source::shared(body, limit);
         let feed = Feed {
             source: source.clone(),
             rest: Bytes::new(),
@@ -308,14 +330,11 @@ impl Reader {
     async fn drain(&mut self) -> Result<(), ApiError> {
         let _reading = Reading(self.source.clone());
         loop {
-            let error = match poll_fn(|cx| lock(&self.source).poll(cx)).await {
-                Ok(Some(_)) => continue,
+            match next_piece(&self.source).await {
+                Ok(Some(_)) => {}
                 Ok(None) => return Ok(()),
-                Err(Fault::TooLarge) => too_large(self.limit),
-                Err(Fault::TooSlow) => stalled(),
-                Err(Fault::Broken) => ApiError::bad_request("the request body could not be read"),
-            };
-            return Err(self.fail(error));
+                Err(fault) => return Err(self.fail(fault.error(self.limit))),
+            }
         }
     }
 
@@ -362,11 +381,8 @@ impl Reader {
         let multer::Error::StreamReadFailed(cause) = error else {
             return ApiError::bad_request("the multipart body is not valid");
         };
-        match cause.downcast_ref::<Fault>() {
-            Some(Fault::TooLarge) => too_large(self.limit),
-            Some(Fault::TooSlow) => stalled(),
-            _ => ApiError::bad_request("the request body could not be read"),
-        }
+        let fault = cause.downcast_ref::<Fault>().copied();
+        fault.unwrap_or(Fault::Broken).error(self.limit)
     }
 
     fn fail(&mut self, error: ApiError) -> ApiError {

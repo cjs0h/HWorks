@@ -34,7 +34,7 @@ pub(super) async fn read(
         return Ok(Fields::new());
     }
     let files = info.fields.iter().any(|f| f.kind == FieldKind::File);
-    match essence(head).as_str() {
+    match essence(&head.headers).as_str() {
         MULTIPART => multipart(info, boundary(head)?, bytes).await,
         URLENCODED if !files => urlencoded(&bytes),
         _ if files => Err(unsupported(MULTIPART)),
@@ -50,7 +50,7 @@ fn unsupported(expected: &str) -> ApiError {
 }
 
 fn boundary(head: &RequestHead) -> Result<String, ApiError> {
-    if essence(head) != MULTIPART {
+    if essence(&head.headers) != MULTIPART {
         return Err(unsupported(MULTIPART));
     }
     head.headers

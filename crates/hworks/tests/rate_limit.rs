@@ -652,3 +652,82 @@ async fn a_test_chooses_the_address_its_calls_come_from() {
         assert_eq!(user.call::<Guarded>(()).await.status(), 200);
     }
 }
+
+endpoint!(ByOrg, |c| c
+    .get("/by-org")
+    .roles(["member"])
+    .throttle_by_claim("org", 2, MINUTE));
+endpoint!(ByCaller, |c| c
+    .get("/by-caller")
+    .throttle_by_claim("sub", 1, MINUTE));
+
+#[tokio::test(start_paused = true)]
+async fn a_limit_by_claim_is_shared_by_the_callers_with_its_value() {
+    let app = bare().endpoint::<ByOrg>().endpoint::<ByCaller>();
+    let app = TestApp::new(app).await;
+    let member = |id: &str, org| app.as_user(Principal::new(id).role("member").claim("org", org));
+    let by_org = async |user: &TestApp| user.call::<ByOrg>(()).await;
+
+    // Whoever is refused by the access rules takes nothing from the others.
+    let outsider = app.as_user(Principal::new("eve").claim("org", 1));
+    for _ in 0..3 {
+        assert_eq!(by_org(&outsider).await.status(), 403);
+    }
+
+    let (ann, bob) = (member("ann", 1), member("bob", 1));
+    assert_eq!(by_org(&ann).await.status(), 200);
+    // From wherever they call.
+    let elsewhere = bob.from_address([192, 0, 2, 9].into());
+    assert_eq!(by_org(&elsewhere).await.status(), 200);
+    for user in [&ann, &bob] {
+        let refused = by_org(user).await;
+        assert_eq!(refused.status(), 429);
+        assert_eq!(refused.header("retry-after"), Some("60"));
+    }
+    assert_eq!(by_org(&member("cid", 2)).await.status(), 200);
+
+    tokio::time::advance(MINUTE).await;
+    assert_eq!(by_org(&ann).await.status(), 200);
+
+    let ids = ["ann", "bob"].map(|id| app.as_user(Principal::new(id)));
+    for user in &ids {
+        assert_eq!(user.call::<ByCaller>(()).await.status(), 200);
+        assert_eq!(user.call::<ByCaller>(()).await.status(), 429);
+    }
+}
+
+#[tokio::test]
+async fn a_caller_without_the_claim_is_refused_and_not_counted_with_others_like_them() {
+    let app = TestApp::new(bare().endpoint::<ByOrg>()).await;
+    let without = Principal::new("ann").role("member");
+    let empty = without.clone().claim("org", None::<i32>);
+    for principal in [without, empty] {
+        let answer = app.as_user(principal).call::<ByOrg>(()).await;
+        assert_eq!(answer.status(), 403);
+    }
+}
+
+endpoint!(ClaimOfNobody, |c| c
+    .get("/claim-of-nobody")
+    .allow_anonymous()
+    .throttle_by_claim("org", 1, MINUTE));
+endpoint!(ClaimThenHeader, |c| c
+    .get("/claim-then-header")
+    .throttle_by_claim("org", 1, MINUTE)
+    .throttle_by_header("x-client-id", 1, MINUTE));
+
+#[test]
+fn a_limit_by_claim_needs_a_caller_and_stands_alone() {
+    let app = bare()
+        .endpoint::<ClaimOfNobody>()
+        .endpoint::<ClaimThenHeader>();
+    assert_eq!(
+        app.assemble().problems(),
+        [
+            "`ClaimOfNobody` calls c.throttle_by_claim and allows anonymous callers, who have no \
+             claims: use c.throttle, or remove allow_anonymous()",
+            "`ClaimThenHeader` calls both c.throttle_by_claim and c.throttle_by_header, and an \
+             endpoint has one limit: keep one of them",
+        ]
+    );
+}

@@ -61,6 +61,10 @@ impl RequiredHeaders {
 #[derive(Default)]
 pub(crate) struct SignInHeaders(pub(crate) Vec<(String, &'static str)>);
 
+// On the application: the header each caller processor reads, empty when it does not say.
+#[derive(Default)]
+pub(crate) struct CallerHeaders(pub(crate) Vec<&'static str>);
+
 #[derive(Default)]
 struct Settings {
     // Title and version.

@@ -3,12 +3,13 @@ use std::future::{Future, poll_fn};
 use std::io::{self, ErrorKind, Write};
 use std::net::SocketAddr;
 use std::pin::pin;
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
 use axum::extract::{ConnectInfo, Request};
 use axum::http::{Method, StatusCode};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::Route;
 use axum::{Extension, Router};
 use futures_util::future::{Either, join, select};
@@ -17,12 +18,16 @@ use hyper::server::conn::http1;
 use hyper::service::{Service, service_fn};
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use tower::{Service as _, layer::layer_fn};
 
-use super::listen::{self, Listening, Socket};
+#[cfg(feature = "tls")]
+use super::listen::Socket;
+use super::listen::{self, Limits, Listening};
+use super::open::Connection;
 use super::{App, Running};
 use crate::errors::{ApiError, ErrorFormat, StartupError};
 use crate::log;
@@ -38,6 +43,7 @@ const BACKLOG: u32 = 4096;
 
 impl App {
     pub async fn into_router(self) -> Result<Router, StartupError> {
+        self.refuse_tls("App::into_router")?;
         let Some(running) = self.launch_or_run().await? else {
             // The caller would go on to start a server.
             let _ = io::stdout().flush();
@@ -83,7 +89,7 @@ impl App {
 
 impl Running {
     async fn serve(
-        self,
+        mut self,
         listener: TcpListener,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), StartupError> {
@@ -93,8 +99,10 @@ impl Running {
             self.max_connections_per_address
                 .unwrap_or_else(|| (most / 10).max(1))
         });
+        let (secure, limits) = self.secure();
         if let Ok(address) = listener.local_addr() {
-            log::info(&format!("listening on {address}"));
+            let how = if secure.is_some() { " with TLS" } else { "" };
+            log::info(&format!("listening on {address}{how}"));
         }
         let tasks = self.tasks.clone();
         let format = &self.runtime.error_format;
@@ -105,10 +113,11 @@ impl Running {
         );
         // CORS goes outside the body watch, which makes answers of its own.
         let router = self.cross_origin(watch_bodies(self.layered(router), format));
-        let listening = Listening::new(listener, most, self.limits).per_address(per_address);
+        let listening = Listening::new(listener, most, limits).per_address(per_address);
         // Cancelled when no connection is to be left open.
         let cut = CancellationToken::new();
-        let server = Box::pin(accept(listening, router, tasks.clone(), cut.clone()));
+        let server = accept(listening, secure, router, tasks.clone(), cut.clone());
+        let server = Box::pin(server);
 
         let result = match select(pin!(shutdown), pin!(server)).await {
             Either::Left(((), mut server)) => {
@@ -150,7 +159,26 @@ impl Running {
         self.run_stop_steps().await;
         result.map_err(|error| StartupError::new(format!("the server stopped: {error}")))
     }
+
+    // What connections speak TLS with, if they do, and the limits they are held to.
+    fn secure(&mut self) -> (Option<Secure>, Limits) {
+        #[cfg(feature = "tls")]
+        if let Some(tls) = self.tls.take() {
+            // The client's first request comes a round trip or two later than without TLS.
+            let limits = Limits {
+                eviction: self.limits.eviction.max(Duration::from_secs(1)),
+                ..self.limits
+            };
+            return (Some(Arc::new(tls)), limits);
+        }
+        (None, self.limits)
+    }
 }
+
+#[cfg(feature = "tls")]
+type Secure = Arc<crate::tls::Acceptor>;
+#[cfg(not(feature = "tls"))]
+type Secure = Infallible;
 
 // As `TcpListener::bind`, with the backlog above.
 fn bind(addresses: &[SocketAddr]) -> io::Result<TcpListener> {
@@ -180,6 +208,7 @@ fn bind(addresses: &[SocketAddr]) -> io::Result<TcpListener> {
 // when the last connection has closed.
 async fn accept(
     mut listener: Listening,
+    secure: Option<Secure>,
     router: Router,
     tasks: Tasks,
     cut: CancellationToken,
@@ -193,17 +222,28 @@ async fn accept(
     while let Either::Right(((socket, client), _)) =
         select(stopping.as_mut(), pin!(listener.accept())).await
     {
-        let stopping = tasks.stopping();
-        let router = router.clone();
-        connections.spawn(connection(
-            &http,
-            socket,
-            client,
-            router,
-            stopping,
-            tasks.abort_token(),
-            cut.clone(),
-        ));
+        let (router, tasks, cut) = (router.clone(), tasks.clone(), cut.clone());
+        let state = socket.connection();
+        match &secure {
+            None => {
+                let peer = (state, client);
+                connections.spawn(connection(&http, socket, peer, router, tasks, cut));
+            }
+            #[cfg(feature = "tls")]
+            Some(tls) => {
+                let (tls, http) = (tls.clone(), http.clone());
+                connections.spawn(async move {
+                    let stream = shake_hands(&tls, socket, &state, &tasks).await;
+                    if let Some((stream, shown)) = stream {
+                        let router = tower::Layer::layer(&Extension(shown), router);
+                        let peer = (state, client);
+                        connection(&http, stream, peer, router, tasks, cut).await;
+                    }
+                });
+            }
+            #[cfg(not(feature = "tls"))]
+            Some(never) => match *never {},
+        }
     }
     drop(listener);
     connections.close();
@@ -215,21 +255,47 @@ async fn accept(
     Ok(())
 }
 
-// Serves one connection until it closes, is given up for a newcomer, has been idle too long
-// or is cut.
-fn connection(
-    http: &http1::Builder,
+// `None` when it fails, takes longer than the head of a request may, or is given up for a newcomer
+// or because the application stops: nothing has been asked yet that would need an answer.
+#[cfg(feature = "tls")]
+async fn shake_hands(
+    tls: &crate::tls::Acceptor,
     socket: Socket,
-    client: SocketAddr,
-    router: Router,
-    stopping: impl Future<Output = ()> + Send + 'static,
-    aborted: CancellationToken,
+    state: &Connection,
+    tasks: &Tasks,
+) -> Option<(tokio_rustls::server::TlsStream<Socket>, crate::tls::Shown)> {
+    let given_up = pin!(state.given_up().cancelled_owned());
+    let stopping = pin!(tasks.stopping());
+    let done = tokio::time::timeout(state.limits().head, tls.accept(socket));
+    match select(select(given_up, stopping), pin!(done)).await {
+        Either::Left(_) => None,
+        Either::Right((done, _)) => done.ok().flatten(),
+    }
+}
+
+// Serves one connection until it closes, is given up for a newcomer, has been idle too long
+// or is cut. `stream` is its socket, or TLS over that.
+fn connection<S, R>(
+    http: &http1::Builder,
+    stream: S,
+    (state, client): (Arc<Connection>, SocketAddr),
+    router: R,
+    tasks: Tasks,
     cut: CancellationToken,
-) -> impl Future<Output = ()> + Send + 'static {
+) -> impl Future<Output = ()> + Send + 'static + use<S, R>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    R: tower::Service<Request<Incoming>, Response = Response, Error = Infallible>
+        + Clone
+        + Send
+        + 'static,
+    R::Future: Send,
+{
     use tower::Layer;
 
-    let state = socket.connection();
-    let extensions = (Extension(ConnectInfo(client)), Extension(Aborted(aborted)));
+    let stopping = tasks.stopping();
+    let aborted = Aborted(tasks.abort_token());
+    let extensions = (Extension(ConnectInfo(client)), Extension(aborted));
     let service = extensions.layer(router);
     let service = TowerToHyperService::new(service);
     let requests = state.clone();
@@ -247,7 +313,7 @@ fn connection(
         }
     });
     let connection = http
-        .serve_connection(TokioIo::new(socket), service)
+        .serve_connection(TokioIo::new(stream), service)
         .with_upgrades();
 
     async move {
@@ -387,6 +453,7 @@ mod tests {
     use crate::app::open::lock;
     use crate::http::Method;
     use crate::prelude::*;
+    use crate::services::Tasks;
 
     // Far more than the two ends of a connection hold for a client that does not read.
     const BIG: usize = 32 << 20;
@@ -507,6 +574,53 @@ mod tests {
                 .await
                 .expect("left open");
         }
+    }
+
+    // The limits are kept on the socket, under whatever TLS holds back of its own.
+    #[cfg(feature = "tls-aws-lc-rs")]
+    #[tokio::test]
+    async fn a_client_that_never_reads_is_cut_with_tls_too() {
+        use tokio_rustls::TlsConnector;
+        use tokio_rustls::rustls::crypto::aws_lc_rs::default_provider;
+        use tokio_rustls::rustls::pki_types::ServerName;
+        use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+
+        let own = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(own.cert.der().clone()).unwrap();
+        let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let write = Duration::from_secs(1);
+        let mut app = App::new()
+            .without_discovery()
+            .route(Method::GET, "/big", |_| get(|| async { vec![b'x'; BIG] }))
+            .tls(crate::Tls::new(
+                own.cert.pem(),
+                own.signing_key.serialize_pem(),
+            ));
+        app.limits = Limits {
+            write,
+            ..Limits::default()
+        };
+        let (address, _stop) = start(app).await;
+
+        let tcp = with_a_port(|| TcpStream::connect(address)).await;
+        let name = ServerName::try_from("localhost").unwrap();
+        let mut client = TlsConnector::from(Arc::new(config))
+            .connect(name, tcp)
+            .await
+            .unwrap();
+        let from = Instant::now();
+        let request = b"GET /big HTTP/1.1\r\nhost: localhost\r\n\r\n";
+        client.write_all(request).await.unwrap();
+        while holds(address, client.get_ref().0) {
+            assert!(from.elapsed() < write * 15, "left open");
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert!(from.elapsed() >= write, "cut after {:?}", from.elapsed());
     }
 
     // Whether the server still has its end of the client's connection, in any state. The system
@@ -659,10 +773,10 @@ mod tests {
         sleep(Duration::from_millis(100)).await;
 
         listening.open().close_idlest(Duration::ZERO).unwrap();
-        let none = std::future::pending();
-        let [aborted, cut] = [CancellationToken::new(), CancellationToken::new()];
+        let (tasks, cut) = (Tasks::default(), CancellationToken::new());
         let http = http1::Builder::new();
-        super::connection(&http, socket, from, router, none, aborted, cut).await;
+        let peer = (socket.connection(), from);
+        super::connection(&http, socket, peer, router, tasks, cut).await;
         assert_eq!(runs.load(Ordering::SeqCst), 0);
     }
 

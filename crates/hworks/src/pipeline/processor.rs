@@ -176,6 +176,92 @@ pub trait GlobalPostProcessor: Inject + Send + Sync {
     ) -> impl Future<Output = Result<(), ApiError>> + Send;
 }
 
+/// Completes the caller of a request with what no account or token says, such as the
+/// organisation they are working in and their role there.
+///
+/// It runs for every request that is signed in, whichever way, after `App::users` has read the
+/// account and before the access rules are looked at: the roles, permissions and claims it adds
+/// count like any others. A stored answer of `output_cache` or `idempotent` goes only to callers
+/// who have the same ones, so what tells the answers apart belongs in a claim.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a caller processor",
+    label = "not a caller processor",
+    note = "implement `CallerProcessor` for it"
+)]
+pub trait CallerProcessor: Inject + Send + Sync {
+    /// The header it reads, for the OpenAPI document, for CORS and for the `Vary` of cached
+    /// responses. Left empty, a response that is not public says `Vary: *`.
+    const HEADER: &'static str = "";
+
+    /// Returns the caller, who has to keep the id of `who`. An error is the answer to the
+    /// request, on an endpoint that allows anonymous callers too.
+    fn run(
+        &self,
+        who: Principal,
+        ctx: CallerContext<'_>,
+    ) -> impl Future<Output = Result<Principal, ApiError>> + Send;
+}
+
+#[derive(Clone, Copy)]
+pub struct CallerContext<'a> {
+    pub(crate) head: &'a RequestHead,
+    pub(crate) endpoint: &'a EndpointMeta,
+    pub(crate) credential: &'a Principal,
+}
+
+impl<'a> CallerContext<'a> {
+    // `None` also when the value is not visible ASCII.
+    pub fn header(&self, name: &str) -> Option<&'a str> {
+        self.head.headers.get(name)?.to_str().ok()
+    }
+
+    pub fn head(&self) -> &'a RequestHead {
+        self.head
+    }
+
+    pub fn endpoint(&self) -> &'a EndpointMeta {
+        self.endpoint
+    }
+
+    /// The caller as the token, cookie or key says. With `App::users`, the roles and claims in it
+    /// are as old as the credential, and are not on the caller unless put there anew.
+    pub fn credential(&self) -> &'a Principal {
+        self.credential
+    }
+}
+
+pub(crate) trait ErasedCaller: Send + Sync {
+    fn name(&self) -> &'static str;
+
+    fn dependencies(&self) -> Vec<Dependency>;
+
+    fn run<'a>(
+        &'a self,
+        scope: &'a Scope,
+        who: Principal,
+        ctx: CallerContext<'a>,
+    ) -> BoxFuture<'a, Result<Principal, ApiError>>;
+}
+
+impl<P: CallerProcessor> ErasedCaller for Step<P> {
+    fn name(&self) -> &'static str {
+        type_name::<P>()
+    }
+
+    fn dependencies(&self) -> Vec<Dependency> {
+        P::dependencies()
+    }
+
+    fn run<'a>(
+        &'a self,
+        scope: &'a Scope,
+        who: Principal,
+        ctx: CallerContext<'a>,
+    ) -> BoxFuture<'a, Result<Principal, ApiError>> {
+        Box::pin(async move { scope.build::<P>()?.run(who, ctx).await })
+    }
+}
+
 pub(crate) struct Step<P>(PhantomData<fn() -> P>);
 
 impl<P> Step<P> {

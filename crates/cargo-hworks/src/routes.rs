@@ -101,6 +101,11 @@ fn switched_on(endpoint: &Value) -> String {
     } else if on("form") {
         all.push("form".to_owned());
     }
+    // Missing from the list of an application on an older hworks.
+    if let Some(types) = endpoint["accepts"].as_array() {
+        let types: Vec<&str> = types.iter().filter_map(Value::as_str).collect();
+        all.push(printable(&format!("raw body {}", types.join(" "))));
+    }
     if on("event_stream") {
         all.push("events".to_owned());
     }
@@ -145,6 +150,7 @@ mod tests {
             "max_body": null,
             "form": false,
             "upload": false,
+            "accepts": null,
             "event_stream": false,
         });
         for (name, value) in changes.as_object().unwrap() {
@@ -194,6 +200,12 @@ mod tests {
                 json!({"access": {"anonymous": true}, "form": true})
             ),
             entry("DELETE", "/c", "Remove", json!({})),
+            entry(
+                "PUT",
+                "/c",
+                "Logo",
+                json!({"max_body": 9, "accepts": ["image/png", "image/\u{1b}*"]})
+            ),
         ]);
         let expected = "\
 METHOD  PATH  ENDPOINT  ACCESS                                                         VERSION             ON
@@ -201,6 +213,7 @@ POST    /a    Note      anonymous                                               
 GET     /b    Read      signed in                                                      1                   cache, output cache, throttle, events
 PUT     /b    Replace   roles: admin, owner; roles: staff; permissions: write; policy  2, deprecated at 3  idempotent, max body 100, upload
 DELETE  /c    Remove    signed in                                                      -                   -
+PUT     /c    Logo      signed in                                                      -                   max body 9, raw body image/png image/\\u{1b}*
 ";
         assert_eq!(table(&list.to_string()).unwrap(), expected);
     }

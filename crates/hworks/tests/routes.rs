@@ -128,6 +128,27 @@ impl Endpoint for Video {
     }
 }
 
+#[request]
+pub struct LogoRequest {
+    pub image: RawBody,
+}
+
+#[endpoint]
+pub struct Logo;
+
+impl Endpoint for Logo {
+    type Request = LogoRequest;
+    type Response = NoContent;
+
+    fn configure(c: &mut Config<Self>) {
+        c.put("/logo").accepts(["image/png", "image/*"]);
+    }
+
+    async fn handle(&self, _: LogoRequest) -> Result<NoContent> {
+        Ok(NoContent)
+    }
+}
+
 #[request(form)]
 pub struct NoteRequest {
     pub text: String,
@@ -244,6 +265,7 @@ fn entry(method: &str, path: &str, endpoint: &str, changes: Value) -> Value {
         "max_body": null,
         "form": false,
         "upload": false,
+        "accepts": null,
         "event_stream": false,
     });
     for (name, value) in changes.as_object().unwrap() {
@@ -299,6 +321,12 @@ fn the_list_is_the_endpoints_the_router_serves() {
             "/api",
             "Open",
             json!({"access": anonymous(), "version": null})
+        ),
+        entry(
+            "PUT",
+            "/api/v1/logo",
+            "Logo",
+            json!({"accepts": ["image/png", "image/*"]})
         ),
         entry("PATCH", "/api/v1/notes", "Note", json!({"form": true})),
         entry(
@@ -356,7 +384,7 @@ async fn every_listed_route_is_served() {
     )
     .await;
     let endpoints = app.model().endpoints();
-    assert_eq!(endpoints.len(), 7);
+    assert_eq!(endpoints.len(), 8);
     for endpoint in endpoints {
         let path = endpoint.path.replace("{id}", "1").replace("{*name}", "a/b");
         let method: Method = endpoint.method.clone();

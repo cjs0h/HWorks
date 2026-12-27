@@ -4,6 +4,7 @@ use clap::Args;
 
 use super::changes::Changes;
 use super::messaging::{by_hand, new_name};
+use super::names::Name;
 use super::{chain, modules, render};
 
 pub(super) const PROCESSOR_EXAMPLE: &str =
@@ -12,6 +13,7 @@ pub(super) const SERVICE_EXAMPLE: &str = "Example: cargo hworks make service Bil
 pub(super) const MIDDLEWARE_EXAMPLE: &str = "Example: cargo hworks make middleware LogCommands";
 
 const PROCESSOR: &str = include_str!("templates/processor.tmpl");
+const CALLER_PROCESSOR: &str = include_str!("templates/caller_processor.tmpl");
 const SERVICE: &str = include_str!("templates/service.tmpl");
 const MIDDLEWARE: &str = include_str!("templates/middleware.tmpl");
 
@@ -23,6 +25,12 @@ pub(super) struct ProcessorArgs {
     post: bool,
     #[arg(long, help = "Run for every endpoint, and add it to `app()`")]
     global: bool,
+    #[arg(
+        long,
+        help = "Complete the signed-in caller, before the access rules, and add it to `app()`",
+        conflicts_with_all = ["post", "global"]
+    )]
+    caller: bool,
 }
 
 #[derive(Args)]
@@ -72,6 +80,9 @@ fn implementation(name: &str, post: bool, global: bool) -> String {
 
 pub(super) fn processor(args: &ProcessorArgs, changes: &mut Changes) -> Result<(), String> {
     let name = new_name(&args.name)?;
+    if args.caller {
+        return caller_processor(&name, changes);
+    }
     let (kind, order) = match args.post {
         false => ("pre", "Before"),
         true => ("post", "After"),
@@ -127,6 +138,35 @@ pub(super) fn processor(args: &ProcessorArgs, changes: &mut Changes) -> Result<(
             "in an endpoint's `configure`, add `c.{kind}_processor::<crate::{type_path}>();`"
         ));
     }
+    Ok(())
+}
+
+fn caller_processor(name: &Name, changes: &mut Changes) -> Result<(), String> {
+    // An application in which nobody can sign in does not start with one.
+    chain::require_sign_in(changes)?;
+    // An application of its own: `app()` may look up the account of the caller, and there is none.
+    let own = [
+        format!(".endpoint::<{}Probe>()", name.pascal),
+        format!(".caller_processor::<{}>()", name.pascal),
+    ];
+    let content = render(
+        CALLER_PROCESSOR,
+        &[
+            ("name", &name.pascal),
+            ("module", &name.snake),
+            ("app", &chain::isolated(&own, true)),
+        ],
+    );
+    let call = format!(
+        ".caller_processor::<processors::{}::{}>()",
+        name.snake, name.pascal
+    );
+    let content = if chain::add_call(changes, &call)? {
+        content
+    } else {
+        allow_unused(content, "#[processor]")
+    };
+    modules::add(changes, &["processors", &name.snake], content)?;
     Ok(())
 }
 

@@ -174,15 +174,18 @@ fn check(model: &Model, problems: &mut Vec<String>) {
             ));
         }
         for field in &endpoint.request.fields {
-            if field.kind == FieldKind::Upload {
-                let request = short_name(endpoint.request.type_name);
-                problems.push(format!(
-                    "`{name}` is idempotent, but the field `{}` of `{request}` streams its \
-                     upload, so a repeat cannot be compared: remove idempotent() or take the \
-                     file as an `UploadedFile`",
-                    field.name
-                ));
-            }
+            let (streamed, instead) = match field.kind {
+                FieldKind::Upload => ("upload", "file as an `UploadedFile`"),
+                FieldKind::Raw => ("body", "body as the `UploadedFile` of a form"),
+                _ => continue,
+            };
+            let request = short_name(endpoint.request.type_name);
+            problems.push(format!(
+                "`{name}` is idempotent, but the field `{}` of `{request}` streams its \
+                 {streamed}, so a repeat cannot be compared: remove idempotent() or take the \
+                 {instead}",
+                field.name
+            ));
         }
     }
 }

@@ -16,7 +16,8 @@ pub struct Api<'a> {
     pub error: Option<&'a Value>,
 }
 
-// A sign-in scheme that reads its credential from a header of its own naming.
+// A sign-in scheme that reads its credential from a header of its own naming, or a header that a
+// caller processor reads beside the credentials, which goes by the name of the header.
 #[derive(Clone, Copy)]
 pub struct Key<'a> {
     pub scheme: &'a str,
@@ -29,7 +30,7 @@ pub struct Operation<'a> {
     pub method: String,
     pub path: Vec<Segment>,
     pub parameters: Vec<Parameter<'a>>,
-    pub body: Option<(Encoding, &'a Value)>,
+    pub body: Option<Body<'a>>,
     pub success: Success<'a>,
     pub request_name: String,
     pub bearer: bool,
@@ -55,6 +56,13 @@ pub struct Parameter<'a> {
     pub location: Location,
     pub required: bool,
     pub schema: &'a Value,
+}
+
+#[derive(Clone, Copy)]
+pub enum Body<'a> {
+    Fields(Encoding, &'a Value),
+    // One field that is the whole body, and what it is sent as if it does not say.
+    Raw { field: &'a str, media: &'a str },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -119,7 +127,13 @@ pub fn read<'a>(document: &'a Value, warnings: &mut Vec<String>) -> Result<Api<'
             if !ids.insert(id) {
                 return Err(Error(format!("operationId {id:?} is used twice")));
             }
-            let parameters = parameters(document, item, operation, id, warnings)?;
+            let mut of_callers = Vec::new();
+            let parameters = parameters(document, item, operation, id, &mut of_callers, warnings)?;
+            for key in &of_callers {
+                if !keys.iter().any(|known| known.scheme == key.scheme) {
+                    keys.push(*key);
+                }
+            }
             let idempotent = parameters.iter().any(is_idempotency_key);
             let security = operation
                 .get("security")
@@ -153,6 +167,7 @@ pub fn read<'a>(document: &'a Value, warnings: &mut Vec<String>) -> Result<Api<'
                 keys: keys
                     .iter()
                     .filter(|key| accepted.contains(&key.scheme))
+                    .chain(&of_callers)
                     .copied()
                     .collect(),
                 idempotent,
@@ -207,6 +222,7 @@ fn parameters<'a>(
     item: &'a Value,
     operation: &'a Value,
     id: &str,
+    of_callers: &mut Vec<Key<'a>>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<Parameter<'a>>, Error> {
     let mut parameters: Vec<Parameter<'a>> = Vec::new();
@@ -233,6 +249,14 @@ fn parameters<'a>(
                 continue;
             }
         };
+        let of_caller = parameter.get("x-hworks-caller") == Some(&Value::Bool(true));
+        if of_caller && location == Location::Header && is_header_name(wire) {
+            of_callers.push(Key {
+                scheme: wire,
+                header: wire,
+            });
+            continue;
+        }
         let required =
             location == Location::Path || parameter.get("required") == Some(&Value::Bool(true));
         parameters.retain(|other| other.wire != wire || other.location != location);
@@ -292,20 +316,28 @@ fn body<'a>(
     document: &'a Value,
     operation: &'a Value,
     id: &str,
-) -> Result<Option<(Encoding, &'a Value)>, Error> {
+) -> Result<Option<Body<'a>>, Error> {
     let Some(body) = operation.get("requestBody") else {
         return Ok(None);
     };
-    let content = follow(document, body)
-        .get("content")
-        .and_then(Value::as_object);
+    let body = follow(document, body);
+    let content = body.get("content").and_then(Value::as_object);
+    if let Some(field) = body.get("x-hworks-name").and_then(Value::as_str) {
+        let mut types = content.into_iter().flat_map(Map::keys);
+        let media = match (types.next(), types.next()) {
+            (Some(only), None) if !only.contains('*') => only,
+            _ => "application/octet-stream",
+        };
+        return Ok(Some(Body::Raw { field, media }));
+    }
     for (media, encoding) in [
         ("application/json", Encoding::Json),
         ("application/x-www-form-urlencoded", Encoding::Form),
         ("multipart/form-data", Encoding::Multipart),
     ] {
         if let Some(entry) = content.and_then(|content| content.get(media)) {
-            return Ok(Some((encoding, entry.get("schema").unwrap_or(ANY))));
+            let schema = entry.get("schema").unwrap_or(ANY);
+            return Ok(Some(Body::Fields(encoding, schema)));
         }
     }
     Err(Error(format!(

@@ -22,7 +22,7 @@ use crate::binding::FieldSource;
 use crate::cache::{directives, vary_on};
 use crate::errors::StartupError;
 use crate::file_response::FileResponse;
-use crate::openapi::{RequiredHeaders, SignInHeaders};
+use crate::openapi::{CallerHeaders, RequiredHeaders, SignInHeaders};
 use crate::rate_limit::throttle_header;
 use crate::response::REPLAYED;
 use crate::services::Services;
@@ -248,6 +248,9 @@ fn read_by(model: &Model) -> impl Iterator<Item = HeaderName> {
         "" => Some(AUTHORIZATION),
         name => HeaderName::try_from(name).ok(),
     }));
+    let of_callers = model.extensions().get::<CallerHeaders>();
+    let of_callers = of_callers.into_iter().flat_map(|all| &all.0);
+    read.extend(of_callers.filter_map(|name| HeaderName::try_from(*name).ok()));
     for endpoint in model.endpoints() {
         let fields = endpoint.request.fields.iter();
         let bound = fields.filter(|field| field.source == FieldSource::Header);

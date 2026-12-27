@@ -12,7 +12,6 @@ use axum::routing::{MethodFilter, on};
 use super::listen::Limits;
 use super::{Assembled, Model, Queued, StartStep, Wrapper, command, with_method_fallback};
 use crate::auth::{DynAuthenticator, Jwt, SignInScheme};
-use crate::binding::FieldKind;
 use crate::cors::Cors;
 use crate::endpoint::EndpointMeta;
 use crate::errors::{ErrorFormat, StartupError};
@@ -55,6 +54,8 @@ pub struct Running {
     pub(super) addresses: Vec<SocketAddr>,
     pub(crate) max_connections: Option<usize>,
     pub(crate) max_connections_per_address: Option<usize>,
+    #[cfg(feature = "tls")]
+    pub(super) tls: Option<crate::tls::Acceptor>,
     pub(crate) layers: Vec<Wrapper>,
     pub(super) startup: Startup,
     pub(super) stops: Mutex<Vec<(&'static str, StartStep)>>,
@@ -179,6 +180,7 @@ async fn build(
 impl Assembled {
     pub async fn start(self, options: StartOptions) -> Result<Running, StartupError> {
         command::refuse()?;
+        self.app.refuse_tls("Assembled::start")?;
         self.begin(options).await
     }
 
@@ -214,6 +216,14 @@ impl Assembled {
                 Vec::new()
             }),
             None => Vec::new(),
+        };
+        #[cfg(feature = "tls")]
+        let tls = match app.tls.as_ref().filter(|_| !options.testing) {
+            Some(wanted) => wanted
+                .acceptor()
+                .map_err(|why| problems.extend(why.iter().map(|why| format!("App::tls: {why}"))))
+                .ok(),
+            None => None,
         };
         if !problems.is_empty() {
             return Err(StartupError::all(problems));
@@ -292,7 +302,7 @@ impl Assembled {
         let read_whole = |meta: &EndpointMeta| {
             let around = app.around.iter().any(|h| h.applies(meta));
             let mut fields = meta.request.fields.iter();
-            !fields.any(|f| f.kind == FieldKind::Upload) && (meta.request.reads_body() || around)
+            !fields.any(|f| f.kind.streams()) && (meta.request.reads_body() || around)
         };
         let largest = handlers
             .iter()
@@ -312,6 +322,7 @@ impl Assembled {
             authenticators,
             challenges,
             accounts,
+            callers: app.callers,
             error_maps: app.error_maps,
             error_format: ErrorFormat::of(&model),
             pre_before,
@@ -386,6 +397,8 @@ impl Assembled {
             addresses,
             max_connections: app.max_connections,
             max_connections_per_address: app.max_connections_per_address,
+            #[cfg(feature = "tls")]
+            tls,
             layers: app.layers,
             startup,
             stops: Mutex::new(app.stops),

@@ -21,15 +21,17 @@ use crate::auth::{Accounts, DynAuthenticator, Principal, RequestHead};
 use crate::binding::{Incoming, RequestInfo, bind};
 use crate::endpoint::{Endpoint, EndpointMeta};
 use crate::errors::{ApiError, ErrorFormat, ErrorMaps, panic_text};
-use crate::rate_limit::Limits;
+use crate::rate_limit::{Limits, check_claim};
 use crate::response::{Reply, Respond, error_reply};
 use crate::services::Services;
 use crate::services::inject::Scope;
+use crate::services::walk::short_name;
 use crate::testing::TakenAsGiven;
+use crate::upload::{Memory, accepted};
 use crate::validation::Validate;
 
 pub(crate) use arriving::Arriving;
-use arriving::Holder;
+pub(crate) use arriving::Holder;
 pub use body::BodyLimit;
 #[cfg(feature = "remote")]
 pub(crate) use body::read_remote;
@@ -40,11 +42,12 @@ pub(crate) use caller::{Caller, passed_on};
 pub(crate) use hooks::Progress;
 pub use hooks::{Around, BeforeAuth, BeforeRequest, Call, Finisher, Next};
 pub(crate) use hooks::{DynAround, DynBeforeAuth};
-pub(crate) use processor::{ErasedGlobalPost, ErasedGlobalPre, ErasedPost, ErasedPre, Step};
 pub use processor::{
-    GlobalPostContext, GlobalPostProcessor, GlobalPreContext, GlobalPreProcessor, Order,
-    PostContext, PostProcessor, PreContext, PreProcessor, RequestFacts,
+    CallerContext, CallerProcessor, GlobalPostContext, GlobalPostProcessor, GlobalPreContext,
+    GlobalPreProcessor, Order, PostContext, PostProcessor, PreContext, PreProcessor, RequestFacts,
 };
+pub(crate) use processor::{ErasedCaller, ErasedPost, ErasedPre, Step};
+pub(crate) use processor::{ErasedGlobalPost, ErasedGlobalPre};
 pub use state::RequestState;
 
 pub(crate) struct Runtime {
@@ -53,6 +56,7 @@ pub(crate) struct Runtime {
     // What a 401 says in `WWW-Authenticate`.
     pub(crate) challenges: Vec<HeaderValue>,
     pub(crate) accounts: Option<Arc<dyn Accounts>>,
+    pub(crate) callers: Vec<Arc<dyn ErasedCaller>>,
     pub(crate) error_maps: ErrorMaps,
     pub(crate) error_format: ErrorFormat,
     pub(crate) limits: Limits,
@@ -136,16 +140,23 @@ pub(crate) async fn serve(state: Arc<EndpointState>, request: Request) -> Respon
     reply.into_response()
 }
 
+fn client(head: &RequestHead) -> Option<SocketAddr> {
+    let info = head.extensions.get::<ConnectInfo<SocketAddr>>();
+    info.map(|info| info.0)
+}
+
+// Whose bodies those of this client are counted with.
+fn holder(runtime: &Runtime, head: &RequestHead) -> Holder {
+    Holder::Client(runtime.limits.client_address(&head.headers, client(head)))
+}
+
 async fn admit(
     state: &Arc<EndpointState>,
     head: &Arc<RequestHead>,
     body: Body,
     params: Params,
 ) -> Result<Reply, ApiError> {
-    let client = head
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|info| info.0);
+    let client = client(head);
     for hook in &state.before {
         let request = BeforeRequest {
             endpoint: &state.meta,
@@ -157,10 +168,10 @@ async fn admit(
     }
 
     let principal = sign_in(state, head).await?;
+    check_claim(&state.runtime.limits, &state.meta, principal.as_deref())?;
     let body = if state.read_body {
         let runtime = &state.runtime;
-        let from = runtime.limits.client_address(&head.headers, client);
-        let memory = runtime.arriving.body(Holder::Client(from));
+        let memory = runtime.arriving.body(holder(runtime, head));
         body::Payload::Read(body::read(body, &head.headers, state.body_limit, memory).await?)
     } else {
         body::Payload::Unread(body)
@@ -197,13 +208,11 @@ async fn sign_in(
         Some(authenticator) => authenticator.authenticate(head).await?,
         None => None,
     };
-    // A token or cookie says what its account was allowed when it was made.
-    if let Some(accounts) = &state.runtime.accounts
-        && authenticator.is_some_and(|a| a.signs_in_users())
-        && head.extensions.get::<TakenAsGiven>().is_none()
+    if head.extensions.get::<TakenAsGiven>().is_none()
         && let Some(who) = principal.take()
     {
-        principal = accounts.current(who).await?;
+        let of_users = authenticator.is_some_and(|a| a.signs_in_users());
+        principal = complete(state, head, who, of_users).await?;
     }
     let access = &state.meta.access;
     if !access.is_anonymous() {
@@ -215,6 +224,46 @@ async fn sign_in(
         }
     }
     Ok(principal.map(Arc::new))
+}
+
+// The caller that `credential` is for, as they are now.
+async fn complete(
+    state: &EndpointState,
+    head: &RequestHead,
+    credential: Principal,
+    of_users: bool,
+) -> Result<Option<Principal>, ApiError> {
+    let runtime = &state.runtime;
+    let as_credential = (!runtime.callers.is_empty()).then(|| credential.clone());
+    // A token or cookie says what its account was allowed when it was made.
+    let mut who = match &runtime.accounts {
+        Some(accounts) if of_users => match accounts.current(credential).await? {
+            Some(who) => who,
+            None => return Ok(None),
+        },
+        _ => credential,
+    };
+    let Some(credential) = as_credential else {
+        return Ok(Some(who));
+    };
+    let scope = Scope::detached(runtime.services.clone());
+    for step in &runtime.callers {
+        let id = who.id().to_owned();
+        let context = CallerContext {
+            head,
+            endpoint: &state.meta,
+            credential: &credential,
+        };
+        who = step.run(&scope, who, context).await?;
+        // What is kept for one caller must not be handed to another.
+        if who.id() != id {
+            return Err(ApiError::internal(format!(
+                "`{}` gave the caller another id, which has to stay",
+                short_name(step.name())
+            )));
+        }
+    }
+    Ok(Some(who))
 }
 
 fn surround(invocation: Invocation) -> Next {
@@ -304,6 +353,11 @@ impl<E: Endpoint> Typed<E> {
             principal: scope.principal(),
             body,
             body_limit: state.body_limit,
+            accepts: accepted(meta),
+            memory: Memory {
+                arriving: runtime.arriving.clone(),
+                holder: holder(runtime, &head),
+            },
         };
         let mut request: E::Request = bind(&meta.request, incoming).await?;
         validate(&meta.request, &request)?;

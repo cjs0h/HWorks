@@ -11,7 +11,7 @@ use crate::binding::FieldSource;
 use crate::cookie_auth::CookieAuth;
 use crate::endpoint::{Config, Endpoint, EndpointMeta};
 use crate::log;
-use crate::openapi::SignInHeaders;
+use crate::openapi::{CallerHeaders, SignInHeaders};
 use crate::pipeline::{Around, Call, Next};
 use crate::response::Reply;
 use crate::server_cache::vary_by_headers;
@@ -108,7 +108,7 @@ pub(crate) fn vary_on(headers: &mut HeaderMap, name: &HeaderName) {
 // What sign-in reads from a request.
 #[derive(Clone)]
 struct Credentials {
-    // `None` when a custom sign-in scheme does not name its header.
+    // `None` when something does not name the header it reads, or reads none.
     headers: Option<Vec<HeaderName>>,
     // `App::cookie_auth` is on.
     cookie_sign_in: bool,
@@ -117,16 +117,21 @@ struct Credentials {
 impl Credentials {
     fn of(model: &Model) -> Self {
         let built_in = model.sign_in().iter().filter_map(|scheme| match scheme {
-            SignInScheme::Bearer => Some(header::AUTHORIZATION),
-            SignInScheme::Cookie(_) => Some(header::COOKIE),
+            SignInScheme::Bearer => Some(Some(header::AUTHORIZATION)),
+            SignInScheme::Cookie(_) => Some(Some(header::COOKIE)),
+            // No header tells one certificate from another.
+            SignInScheme::ClientCertificate => Some(None),
             SignInScheme::Custom(_) => None,
         });
         // One entry for each custom scheme, empty when its authenticator does not say.
         let custom = model.extensions().get::<SignInHeaders>();
         let custom = custom.into_iter().flat_map(|all| &all.0);
         let custom = custom.map(|(_, header)| HeaderName::try_from(*header).ok());
+        let of_callers = model.extensions().get::<CallerHeaders>();
+        let of_callers = of_callers.into_iter().flat_map(|all| &all.0);
+        let of_callers = of_callers.map(|header| HeaderName::try_from(*header).ok());
         Self {
-            headers: built_in.map(Some).chain(custom).collect(),
+            headers: built_in.chain(custom).chain(of_callers).collect(),
             cookie_sign_in: model.extensions().get::<CookieAuth>().is_some(),
         }
     }

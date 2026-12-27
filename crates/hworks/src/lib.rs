@@ -35,6 +35,8 @@ mod server_cache;
 mod services;
 mod setting;
 mod testing;
+#[cfg(feature = "tls")]
+mod tls;
 mod upload;
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 mod users;
@@ -68,9 +70,9 @@ pub use jobs::{Job, JobId, JobOptions, JobSettings, JobState, JobStore, Jobs};
 pub use mapper::{FromEntity, ToEntity};
 pub use openapi::RequiredHeaders;
 pub use pipeline::{
-    Around, BeforeAuth, BeforeRequest, BodyLimit, Call, Finisher, GlobalPostContext,
-    GlobalPostProcessor, GlobalPreContext, GlobalPreProcessor, Next, Order, PostContext,
-    PostProcessor, PreContext, PreProcessor, RequestFacts, RequestState,
+    Around, BeforeAuth, BeforeRequest, BodyLimit, Call, CallerContext, CallerProcessor, Finisher,
+    GlobalPostContext, GlobalPostProcessor, GlobalPreContext, GlobalPreProcessor, Next, Order,
+    PostContext, PostProcessor, PreContext, PreProcessor, RequestFacts, RequestState,
 };
 pub use random_token::{RandomToken, TokenHash};
 pub use refresh_tokens::{RefreshTokens, Renewal, TokenPair, TokenRequest, Tokens};
@@ -85,7 +87,9 @@ pub use services::{Services, Startup, Tasks};
 pub use setting::{Env, Setting};
 pub use testing::TestEvents;
 pub use testing::{TestApp, TestRequest, TestResponse};
-pub use upload::{UploadPart, UploadStream, UploadedFile};
+#[cfg(feature = "tls")]
+pub use tls::{ClientCertificate, Tls};
+pub use upload::{RawBody, UploadPart, UploadStream, UploadedFile};
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
 pub use users::{PasswordHash, Passwords, UserEntity, Users, trimmed_lowercase};
 // What the key of a `UserEntity` has to be. Named, so that rustc does not call that trait sealed.
@@ -106,6 +110,8 @@ pub use mac_address;
 pub use rust_decimal;
 #[cfg(feature = "time")]
 pub use time;
+#[cfg(feature = "tls")]
+pub use tokio_rustls::rustls;
 pub use url;
 #[cfg(feature = "uuid")]
 pub use uuid;

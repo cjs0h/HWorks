@@ -36,6 +36,8 @@ pub struct TestApp {
     // Set by `as_user`, and empty when no sign-in method can make a credential.
     pub(crate) signed_in: Option<Option<(HeaderName, HeaderValue)>>,
     pub(crate) client: Option<IpAddr>,
+    #[cfg(feature = "tls")]
+    certificate: Option<crate::ClientCertificate>,
 }
 
 // On a request with the credential of `as_user`: `App::users` does not look its caller up. No
@@ -66,6 +68,8 @@ impl TestApp {
             running: Arc::new(running),
             signed_in: None,
             client: None,
+            #[cfg(feature = "tls")]
+            certificate: None,
         }
     }
 
@@ -93,6 +97,16 @@ impl TestApp {
     pub fn from_address(&self, address: IpAddr) -> Self {
         Self {
             client: Some(address),
+            ..self.clone()
+        }
+    }
+
+    /// The calls made through the result come over a TLS connection on which the client showed
+    /// this certificate, taken as one that `Tls::client_ca` let in.
+    #[cfg(feature = "tls")]
+    pub fn client_certificate(&self, certificate: crate::ClientCertificate) -> Self {
+        Self {
+            certificate: Some(certificate),
             ..self.clone()
         }
     }

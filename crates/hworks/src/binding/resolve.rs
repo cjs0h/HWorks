@@ -224,8 +224,8 @@ impl Walk<'_> {
             self.problem(
                 field,
                 format_args!(
-                    "holds a file inside another type: make the file a field of a \
-                     #[request(form)] request itself"
+                    "holds a file or a raw body inside another type: make it a field of the \
+                     request itself, which for a file is a #[request(form)]"
                 ),
             );
         }
@@ -373,13 +373,20 @@ fn check_files(
         let what = match field.kind {
             FieldKind::File => "an `UploadedFile`",
             FieldKind::Upload => "an `UploadStream`",
+            FieldKind::Raw => "a `RawBody`",
             FieldKind::Value => continue,
         };
+        let raw = field.kind == FieldKind::Raw;
         let start = format!(
             "`{endpoint}`: the field `{}` of `{request}` is {what}",
             field.name
         );
-        if !form {
+        if form && raw {
+            problems.push(format!(
+                "{start}, which is the body as it was sent and not a form: put #[request] on \
+                 `{request}`, without `form`"
+            ));
+        } else if !form && !raw {
             problems.push(format!(
                 "{start}, which is read from a form: put #[request(form)] on `{request}`"
             ));
@@ -389,9 +396,10 @@ fn check_files(
                 "{start}, and a {method} request has no body: use post, put or patch"
             ));
         } else if field.source != FieldSource::Body {
+            let body = if raw { "body" } else { "form body" };
             problems.push(format!(
-                "{start}, which is read from the form body only: keep its name out of the route \
-                 and remove its source attribute"
+                "{start}, which is read from the {body} only: keep its name out of the route and \
+                 remove its source attribute"
             ));
         }
     }
@@ -404,14 +412,18 @@ fn check_upload(
     open_body: bool,
     problems: &mut Vec<String>,
 ) {
-    let Some(upload) = fields.iter().find(|f| f.kind == FieldKind::Upload) else {
+    let Some(upload) = fields.iter().find(|f| f.kind.streams()) else {
         return;
     };
     let name = &upload.name;
+    let kind = match upload.kind {
+        FieldKind::Raw => "RawBody",
+        _ => "UploadStream",
+    };
     if upload.optional || upload.repeated {
         problems.push(format!(
-            "`{endpoint}`: the field `{name}` of `{request}` must be a plain `UploadStream`, not \
-             an `Option` or a `Vec` of one"
+            "`{endpoint}`: the field `{name}` of `{request}` must be a plain `{kind}`, not an \
+             `Option` or a `Vec` of one"
         ));
     }
     let others: Vec<String> = fields
@@ -425,7 +437,7 @@ fn check_upload(
             false => others.join(", "),
         };
         problems.push(format!(
-            "`{endpoint}`: `{request}` has the `UploadStream` field `{name}`, which takes the \
+            "`{endpoint}`: `{request}` has the `{kind}` field `{name}`, which takes the \
              whole body, and also reads {others} from the body: send other values in the route, \
              the query string (#[query]) or headers"
         ));

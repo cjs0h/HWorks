@@ -16,6 +16,7 @@ pub(super) fn install(app: App) -> App {
     #[cfg(feature = "remote")]
     let app = crate::remote::install(app);
     let app = crate::jobs::install(app);
+    let app = crate::upload::install(app);
     let app = crate::rate_limit::install(app);
     let app = crate::cache::install(app);
     let app = crate::server_cache::install(app);

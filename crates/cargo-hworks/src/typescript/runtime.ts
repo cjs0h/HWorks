@@ -60,7 +60,9 @@ interface Operation {
   path: (string | [string])[];
   query?: [string, string][];
   headers?: [string, string][];
-  body?: { as: "json" | "form" | "multipart"; only?: string[]; except?: string[] };
+  body?:
+    | { as: "json" | "form" | "multipart"; only?: string[]; except?: string[] }
+    | { as: "raw"; from: string; type: string };
   bearer?: boolean;
 //#keys
   keys?: [string, string][];
@@ -107,6 +109,11 @@ function connect(options: ClientOptions, credentials?: "include") {
   }
 
   function encode(body: NonNullable<Operation["body"]>, request: object, headers: Headers): BodyInit {
+    if (body.as === "raw") {
+      const file = read(request, body.from) as Blob;
+      headers.set("content-type", file.type || body.type);
+      return file;
+    }
     const entries: [string, unknown][] = body.only
       ? body.only.map((name): [string, unknown] => [name, read(request, name)])
       : Object.entries(request).filter(([name]) => !body.except?.includes(name));

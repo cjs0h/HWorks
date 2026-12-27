@@ -72,6 +72,10 @@ impl TestRequest {
         *request.uri_mut() = self.path.parse().expect("not a request path");
         *request.headers_mut() = self.headers;
         request.extensions_mut().insert(ConnectInfo(self.client));
+        #[cfg(feature = "tls")]
+        if let Some(certificate) = &self.app.certificate {
+            certificate.show(request.extensions_mut());
+        }
         crate::rate_limit::report_address(&self.app, self.client, request.headers_mut());
         if let Some(signed_in) = &self.app.signed_in {
             let (name, value) = signed_in

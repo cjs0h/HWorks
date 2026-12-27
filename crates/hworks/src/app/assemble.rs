@@ -11,7 +11,7 @@ use crate::discovery::{self, Discovered, EndpointEntry};
 use crate::endpoint::{EndpointDef, EndpointMeta};
 use crate::pipeline::{Order, Run};
 use crate::services::Tasks;
-use crate::services::inject::Kind;
+use crate::services::inject::{Dependency, Kind, Source};
 use crate::services::walk::{
     EarlierPostTakesCaller, GlobalTakesCaller, Walk, short_name, takes_caller,
 };
@@ -41,6 +41,13 @@ struct Context<'a> {
     provided: HashSet<TypeId>,
     has_sign_in: bool,
     route_prefix: &'a str,
+}
+
+fn ready_before_caller(dependency: &Dependency) -> bool {
+    !matches!(
+        dependency.source,
+        Source::Principal { .. } | Source::RequestState
+    )
 }
 
 impl App {
@@ -103,6 +110,29 @@ impl App {
             anonymous: any_anonymous.then_some("some endpoints allow"),
             problems: &mut problems,
         };
+        for step in &self.callers {
+            let name = short_name(step.name());
+            if !context.has_sign_in {
+                walk.problems.push(format!(
+                    "`{name}` is a caller processor, but nobody can sign in: add App::jwt, \
+                     App::cookie_auth or App::authenticator"
+                ));
+            }
+            let (known, early): (Vec<_>, Vec<_>) = step
+                .dependencies()
+                .into_iter()
+                .partition(ready_before_caller);
+            for dependency in early {
+                walk.problems.push(format!(
+                    "`{name}` says who the caller is, so there is nothing yet for its field \
+                     `{}`, a `{}`: `run` is given the caller so far, and a claim takes to the \
+                     endpoint what it learns",
+                    dependency.field,
+                    short_name(dependency.type_name)
+                ));
+            }
+            walk.check(&name, Kind::Processor, known);
+        }
         let mut caller = None;
         for (_, step) in &self.global_pre {
             let (name, dependencies) = (short_name(step.name()), step.dependencies());

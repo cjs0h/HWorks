@@ -156,6 +156,7 @@ cargo hworks client typescript --out web/api.ts
 | User store | Accounts in a table of your own, with argon2id password hashing, sign-in, refresh, roles and disabling; takes the bcrypt hashes of an older application | `App::users`, `Users`, `UserEntity`, `Passwords` |
 | Tokens of your own | Random tokens for sessions, API keys and links, and the hash to store and find them by | `RandomToken`, `TokenHash` |
 | Authorization | Roles, permissions and policy functions on each endpoint | `c.roles`, `c.permissions`, `c.policy`, `Principal` |
+| Several organisations | Completes the signed-in caller for each request, such as with the organisation they work in and their role there | `App::caller_processor`, `CallerProcessor` |
 | Endpoint groups | One place for what endpoints share: a route prefix, access rules, rate limits, processors, tags | `EndpointGroup`, `c.group`, `c.prefix` |
 | Services | Dependency injection by type, into fields | `App::service`, `App::service_with`, `#[service]` |
 | Processors | Code before and after `handle`, per endpoint or global | `#[processor]`, `c.pre_processor`, `c.post_processor` |
@@ -164,16 +165,17 @@ cargo hworks client typescript --out web/api.ts
 | Stored responses | Keeps the answers of GET endpoints on the server, for each caller unless shared, and evicts them by tag | `c.output_cache`, `c.output_cache_with` |
 | Cache service | Keeps values under keys, with lifetimes and tags, in memory or in your own store | `Cache`, `App::cache_storage` |
 | CORS | Lets the origins you name call the API from a browser and answers preflights | `App::cors`, `Cors` |
-| Rate limiting | Limits calls per client address or header value | `c.throttle`, `c.throttle_by_header` |
+| Rate limiting | Limits calls per client address, header value or claim of the caller, such as their organisation | `c.throttle`, `c.throttle_by_header`, `c.throttle_by_claim` |
 | Versioning | Versions in the path, deprecation, one OpenAPI document per release | `c.version`, `c.deprecate_at`, `App::openapi_release` |
 | Idempotency | Replays the first answer for a repeated `Idempotency-Key` | `c.idempotent` |
 | Server-sent events | A typed event stream as a response | `EventStream<T>` |
-| Forms and files | Uploads in memory or streamed; files sent back | `#[request(form)]`, `UploadedFile`, `UploadStream`, `FileResponse` |
+| Forms and files | Uploads in memory or streamed; a file as the whole body; files sent back | `#[request(form)]`, `UploadedFile`, `UploadStream`, `RawBody`, `FileResponse` |
 | Command bus | One handler per command, optional middleware, streamed results | `#[command]`, `#[command_handler]`, `Bus::send` |
 | Event bus | Any number of handlers per event, in process | `#[event]`, `#[event_handler]`, `Bus::publish` |
 | Job queues | Commands run later, with retries; kept in the database if there is one | `Jobs::enqueue`, `Jobs::enqueue_in`, `App::jobs` |
 | Remote calls | Commands and events between applications (feature `remote`) | `App::remote_server`, `App::remote` |
 | Database | SeaORM 2 on SQLite, PostgreSQL, MySQL or MariaDB, with migrations or schema sync | `App::database`, `Db`, `App::migrations`, `App::sync_schema` |
+| TLS | Serves HTTPS, and can ask clients for certificates to sign in with (feature `tls-aws-lc-rs` or `tls-ring`) | `App::tls`, `Tls`, `ClientCertificate` |
 | OpenAPI | An OpenAPI 3.1 document and a viewer | `App::openapi` |
 | TypeScript client | A typed client generated from the document | `cargo hworks client typescript` |
 | Testing | Calls the application in process, with a chosen user, fake handlers and job runs, on a new database of your own server for each test | `TestApp`, `App::test_database` |
@@ -418,6 +420,190 @@ impl Endpoint for Login {
 
 `cargo hworks make auth` writes all of this, with endpoints to register, refresh, sign out, change the password and read your own account.
 
+### Callers who work in several organisations
+
+A user can be an owner in one organisation and a member of another. Which one a request is about is not in the account, so a caller processor adds it. It runs after sign-in and before the access rules, for every request that is signed in. `membership` is an ordinary SeaORM entity.
+
+```rust
+use hworks::prelude::*;
+
+use crate::entities::membership;
+
+#[processor]
+pub struct ActiveOrg {
+    db: Db,
+}
+
+impl CallerProcessor for ActiveOrg {
+    const HEADER: &'static str = "x-org-id";
+
+    async fn run(&self, who: Principal, ctx: CallerContext<'_>) -> Result<Principal> {
+        let Some(org) = ctx.header(Self::HEADER) else {
+            return Ok(who);
+        };
+        let (Ok(user), Ok(org)) = (who.id().parse::<i32>(), org.parse::<i32>()) else {
+            return Err(ApiError::forbidden());
+        };
+        // The client names the organisation, so look up whether the caller is in it.
+        let member = membership::Entity::find()
+            .filter(membership::Column::UserId.eq(user))
+            .filter(membership::Column::OrgId.eq(org))
+            .one(&self.db)
+            .await?;
+        let member = member.ok_or_else(ApiError::forbidden)?;
+        Ok(who.claim("org", org).role(member.role))
+    }
+}
+```
+
+```rust
+App::new()
+    .users::<user::Entity>()
+    .caller_processor::<ActiveOrg>()
+```
+
+An endpoint then takes the organisation like any other claim, and a caller without one gets a 403:
+
+```rust
+use std::time::Duration;
+
+use hworks::prelude::*;
+
+#[request]
+pub struct CloseBooksRequest {
+    #[claim("org")]
+    pub org: i32,
+    pub year: i32,
+}
+
+#[endpoint]
+pub struct CloseBooks;
+
+impl Endpoint for CloseBooks {
+    type Request = CloseBooksRequest;
+    type Response = NoContent;
+
+    // For owners of the organisation, whose members have 100 calls a minute together.
+    fn configure(c: &mut Config<Self>) {
+        c.post("/books/close")
+            .roles(["owner"])
+            .throttle_by_claim("org", 100, Duration::from_secs(60));
+    }
+
+    async fn handle(&self, req: CloseBooksRequest) -> Result<NoContent> {
+        hworks::tracing::info!(org = req.org, year = req.year, "books closed");
+        Ok(NoContent)
+    }
+}
+```
+
+- The claim also keeps answers apart: what `output_cache` or `idempotent` stored for a caller in one organisation is not given to the same caller in another. Without it, both are the same caller.
+- `HEADER` puts the header into the OpenAPI document, the headers that CORS allows, the `Vary` of cached responses and the `keys` of the TypeScript client.
+- The roles of the account stay on the caller. Give the roles within an organisation names of their own, or an `admin` of one organisation passes for an `admin` of the application.
+- HWorks does not add the organisation to your queries. Filter by it in each one, or have the database do it, as PostgreSQL does with row-level security.
+- `throttle_by_claim` counts after sign-in and the access rules, so that nobody else can use up the calls of an organisation. A caller without the claim gets a 403. `throttle_by_claim("sub", ..)` is a limit for each caller.
+- In a test, `as_user` gives the caller as they are and skips caller processors: `app.as_user(Principal::new("7").claim("org", 1).role("owner"))`.
+
+`cargo hworks make processor ActiveOrg --caller` writes a caller processor with a test, and adds it to `app()`.
+
+### A file as the whole body
+
+An `UploadedFile` or `UploadStream` is a part of a form. For a client that sends the bytes of the file and nothing around them, take a `RawBody`. The other fields come from the route, the query string, headers and claims.
+
+```rust
+use hworks::prelude::*;
+
+#[request]
+pub struct ReplaceLogoRequest {
+    pub shop: i32,
+    pub image: RawBody,
+}
+
+#[endpoint]
+pub struct ReplaceLogo;
+
+impl Endpoint for ReplaceLogo {
+    type Request = ReplaceLogoRequest;
+    type Response = NoContent;
+
+    fn configure(c: &mut Config<Self>) {
+        c.put("/shops/{shop}/logo")
+            .accepts(["image/png", "image/webp"])
+            .max_body(1024 * 1024);
+    }
+
+    async fn handle(&self, mut req: ReplaceLogoRequest) -> Result<NoContent> {
+        let mut size = 0;
+        while let Some(chunk) = req.image.chunk().await? {
+            // Write the chunk to where the file is kept.
+            size += chunk.len();
+        }
+        let kind = req.image.content_type();
+        hworks::tracing::info!(shop = req.shop, kind, size, "logo replaced");
+        Ok(NoContent)
+    }
+}
+```
+
+```sh
+curl -X PUT http://127.0.0.1:3000/shops/1/logo \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: image/png' --data-binary @logo.png
+```
+
+- `accepts` is required. Another content type, or none, gets a 415 before the body is read. A range takes more: `"image/*"`, or `"*/*"` for anything.
+- A body longer than `max_body` gets a 413, at once when the client says how long it is.
+- `chunk` gives the bytes as they arrive. An error from it means that the body is not whole, so discard what you have written. `bytes` gives a small body in one piece, held in memory.
+- The content type is what the client says. Look at the bytes before you rely on it.
+
+### HTTPS and client certificates
+
+`serve` answers HTTPS when `app()` has a certificate and its key. Turn on the feature `tls-aws-lc-rs` or `tls-ring`, for the cryptography library of that name:
+
+```sh
+cargo add hworks --features tls-aws-lc-rs
+```
+
+Each setting is the path of a PEM file or the PEM itself. With `client_ca`, a client has to show a certificate from one of the authorities in that file, or it is not connected. An `Authenticator` says who the holder is:
+
+```rust
+use hworks::prelude::*;
+use hworks::{Authenticator, RequestHead, SignInScheme};
+
+pub struct Machines;
+
+impl Authenticator for Machines {
+    fn scheme(&self) -> SignInScheme {
+        SignInScheme::ClientCertificate
+    }
+
+    fn applies(&self, head: &RequestHead) -> bool {
+        ClientCertificate::of(head).is_some()
+    }
+
+    async fn authenticate(&self, head: &RequestHead) -> Result<Option<Principal>> {
+        let certificate = ClientCertificate::of(head);
+        let names = certificate.map_or_else(Vec::new, ClientCertificate::dns_names);
+        let billing = names.contains(&"billing.internal");
+        Ok(billing.then(|| Principal::new("billing").role("service")))
+    }
+}
+
+pub fn app() -> App {
+    let tls = Tls::new(Env("TLS_CERTIFICATE"), Env("TLS_KEY")).client_ca(Env("TLS_CLIENT_CA"));
+    App::new().tls(tls).authenticator(Machines)
+}
+```
+
+An endpoint asks for a certain caller as always, here with `c.roles(["service"])`.
+
+- `Tls::optional_client_certificate()` also connects clients that show no certificate, for an application that has other ways to sign in or public endpoints. A certificate that is shown is checked all the same.
+- `ClientCertificate` has the DNS names and URIs of a certificate, its SHA-256 fingerprint, and the certificate in DER for a crate that reads the rest.
+- The files are read once, when the application starts, so restart it after you renew a certificate. For renewal without a restart, or for revoked client certificates, give `App::tls_config` a `ServerConfig` of `hworks::rustls`.
+- With `tls-ring`, TLS uses `ring`. HWorks uses `aws-lc-rs` for tokens and hashes in any case. The feature `tls` alone brings no cryptography for TLS, for an application that installs a `CryptoProvider` or makes the `ServerConfig` itself.
+- `serve` speaks HTTP/1.1 only, also over TLS.
+- A browser sends its certificate along with requests that other sites make, as it does cookies. If people sign in with certificates in a browser, check the `Origin` header of what changes something.
+- In a test, `app.client_certificate(ClientCertificate::from_pem(pem)?)` makes calls as the holder of a certificate. `TestApp` itself uses no TLS.
+
 ### An idempotent endpoint with a rate limit
 
 Only a `customer` may call this. It needs an `Idempotency-Key` header, a repeat with the same key gets the first answer back without running `handle` again, and one address gets 10 calls a minute. A repeat with another body, or from a caller whose roles, permissions or claims have changed since, is refused with a 422.
@@ -634,7 +820,7 @@ The `Cache` service also keeps values of your own, with `get`, `set`, `get_or_se
 - A request body is at most 2 MiB (`c.max_body` changes it per endpoint). Reading it into your types has a memory budget (16.8 MB at that size) and a work limit; past either the answer is 413.
 - Some values are small to send and costly to use, so they have limits of their own: a `BigDecimal` is out of range when it takes more than 16,384 digits to write out, and a `Url` is refused when its host is longer than any host can be. These limits, and the memory budget, reach inside a type of your own when it is a `#[dto]`. They do not reach inside one with serde's own `#[derive(Deserialize)]` that is untagged, tagged or has a flattened field: only the copy that serde makes of it first is counted there.
 - Request bodies that are still arriving may take 640 MiB of memory together, one client address a tenth of it, and remote calls half; past that the answer is 503. `App::max_body_memory` changes it. Neither is ever less than one body of the largest `c.max_body`, and uploads that are streamed do not count.
-- Slow clients are cut off: 30 seconds for the request head, and 408 for a body that stays silent for 30 seconds.
+- Slow clients are cut off: 30 seconds for the request head, the TLS handshake included, and 408 for a body that stays silent for 30 seconds.
 - `serve` holds at most 10,000 connections, and one client address at most a tenth of them.
 - What is kept in memory without a database is shared out, so that one caller cannot fill it for the others. The requests of one caller queue at most half of the jobs that fit. For idempotent endpoints a caller may hold a quarter of the room the others leave, and callers who are not signed in, who are told apart by address, have half of all of it between them.
 - A rule written in `#[validate]` runs, or the build fails.
@@ -647,7 +833,7 @@ The `Cache` service also keeps values of your own, with `get`, `set`, `get_or_se
 - A sign-in goes on for as long as its client renews the tokens, unless `RefreshTokens::sign_in_valid_for` sets when it ends, as `make auth` does: 90 days.
 - With `App::users`, which `make auth` sets up, the caller's account is read for every request with a token or sign-in cookie. Disabling or deleting an account, or changing its role, counts from the next request on.
 - CORS is off until `App::cors` is called. It has to name an origin or call `allow_any_origin()`, and credentials cannot be allowed for any origin.
-- A stored response is given only to the caller it was made for, unless the endpoint says `shared()`. Callers who are not signed in share one. Sign-in, the access check, rate limits, validation and pre-processors run on a hit too.
+- A stored response is given only to the caller it was made for, with the same roles, permissions and claims, unless the endpoint says `shared()`. Callers who are not signed in share one. Sign-in, the access check, rate limits, validation and pre-processors run on a hit too.
 - The key shared between two applications is compared in constant time.
 - The framework's crates declare `#![forbid(unsafe_code)]`.
 
@@ -673,7 +859,7 @@ Tests that need a database server or Node are marked `ignore` and do not run by 
 
 ## Before you deploy
 
-- `serve` speaks HTTP/1.1 without TLS. Put a reverse proxy in front for TLS and HTTP/2.
+- `serve` speaks plain HTTP/1.1 unless `App::tls` gives it a certificate. Put a reverse proxy in front for TLS without it, and for HTTP/2.
 - Rate limits and the cache are kept in memory, in each instance; `App::cache_storage` takes a shared store for the cache. Without a database, jobs, refresh tokens and idempotency records are in memory too, and lost on restart. When large answers of idempotent endpoints fill that memory, a retry is told that the request was completed, without its answer.
 - Limits for each client address, and the shares of callers who are not signed in, need the address of the client: behind a reverse proxy call `App::trust_forwarded_for()`, or all clients count as one.
 - A new password or a sign-out does not end the access tokens and sign-in cookies already issued. Keep their lifetimes short.

@@ -86,7 +86,8 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 subtle = "2"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false }
+rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
 multer = "3.1"
 serde_stacker = "0.1.14"
 jsonschema = { version = "0.67", default-features = false }

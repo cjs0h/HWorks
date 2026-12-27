@@ -18,6 +18,9 @@ pub type RequestHead = Parts;
 pub enum SignInScheme {
     Bearer,
     Cookie(String),
+    /// The certificate a client shows on its TLS connection. One that a proxy passes on in a
+    /// header is `Custom`.
+    ClientCertificate,
     Custom(String),
 }
 

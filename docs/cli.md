@@ -763,7 +763,7 @@ error: the handler cannot be named `PostPublished`, as the event is: give it a n
 
 ### make processor
 
-Adds a processor that runs before or after `handle`.
+Adds a processor that runs before or after `handle`, or one that completes the signed-in caller.
 
 ```text
 cargo hworks make processor [OPTIONS] <NAME>
@@ -774,6 +774,7 @@ cargo hworks make processor [OPTIONS] <NAME>
 | `NAME` | | Such as `TenantCheck`. |
 | `--post` | off | Run after `handle`, not before. |
 | `--global` | off | Run for every endpoint; it is added to `app()`. |
+| `--caller` | off | Run for every signed-in caller, before the access rules; it is added to `app()`. Not together with `--post` or `--global`. |
 | `--dry-run` | off | Write nothing. |
 
 Writes `src/processors/<name>.rs`: a processor that logs, and a test with a probe endpoint. Without `--global`, attach it yourself; the command prints the line:
@@ -787,6 +788,14 @@ created src/processors/tenant_check.rs
 changed src/processors/mod.rs
 next: in an endpoint's `configure`, add `c.pre_processor::<crate::processors::tenant_check::TenantCheck>();`
 ```
+
+With `--caller` it writes a `CallerProcessor`, which returns the caller of a request with more roles, permissions or claims than the account has, such as the organisation they are working in. It leaves the caller as they are until you write `run`. `.jwt(..)` is added to `app()` if there is no way to sign in.
+
+```sh
+cargo hworks make processor ActiveOrg --caller
+```
+
+Set `HEADER` to the header that `run` reads: OpenAPI, CORS, cached responses and the TypeScript client go by it. The [README](../README.md#callers-who-work-in-several-organisations) has a whole one. Its test signs in with a token, because `as_user` gives a caller as they are and skips caller processors; it has an application of its own, so a service that the processor needs is added there.
 
 ### make group
 
@@ -883,7 +892,7 @@ cargo hworks make auth [--dry-run]
 
 A new account has the role `user`; `UserEntity::principal` can add permissions and claims. No generated endpoint changes a role or disables an account: `Users::set_role` and `Users::disable` do.
 
-`.users::<..>()` reads the caller's account for every request with a token or sign-in cookie. A changed role, and a disabled or deleted account, count from the next request on. Callers who are not in the table, such as another service, need an `Authenticator` of their own.
+`.users::<..>()` reads the caller's account for every request with a token or sign-in cookie. A changed role, and a disabled or deleted account, count from the next request on. What depends on the request too, such as the role in the organisation that a header names, is for a [caller processor](#make-processor). Callers who are not in the table, such as another service, need an `Authenticator` of their own.
 
 `POST /auth/password` answers 204 and ends every session of the account, the caller's too: sign in again with the new password. Access tokens issued before stay valid until they expire, also after a sign-out.
 
@@ -923,9 +932,9 @@ cargo hworks routes [OPTIONS]
 | `--bin <name>` | | Binary of the application. |
 | `--features <list>` | | Cargo features to build it with. |
 
-What an endpoint takes from its groups is included. The columns are method, path, endpoint type, who may call it, version, and what is switched on (`cache`, `output cache`, `throttle`, `idempotent`, `max body`, `form`, `upload`, `events`). `cache` is `c.cache`, which sends headers; `output cache` is `c.output_cache`, which stores the response on the server.
+What an endpoint takes from its groups is included. The columns are method, path, endpoint type, who may call it, version, and what is switched on (`cache`, `output cache`, `throttle`, `idempotent`, `max body`, `form`, `upload`, `raw body` with the content types it takes, `events`). `throttle` is any of the rate limits. `cache` is `c.cache`, which sends headers; `output cache` is `c.output_cache`, which stores the response on the server.
 
-`--json` prints these keys for each endpoint: `method`, `path`, `endpoint`, `groups` (outermost first), `access` (`anonymous`, `roles`, `permissions`, `policy`), `version`, `deprecated_at`, `cache`, `output_cache`, `throttle`, `idempotent`, `max_body`, `form`, `upload` and `event_stream`. `cache`, `output_cache`, `throttle` and `idempotent` are only true or false. Summaries, tags and processors are not listed.
+`--json` prints these keys for each endpoint: `method`, `path`, `endpoint`, `groups` (outermost first), `access` (`anonymous`, `roles`, `permissions`, `policy`), `version`, `deprecated_at`, `cache`, `output_cache`, `throttle`, `idempotent`, `max_body`, `form`, `upload`, `accepts` (the content types of a raw body, or `null`) and `event_stream`. `cache`, `output_cache`, `throttle` and `idempotent` are only true or false. Summaries, tags and processors are not listed.
 
 `routes`, `migrate`, `openapi` and `client typescript` build your application with `cargo run` and have it do the job instead of serving. So `main` must call `serve()` or `into_router()` on the `App`.
 
@@ -1219,10 +1228,11 @@ With `.openapi(..)` in `app()`, the running application serves the document at `
 The client file has:
 
 - An interface for each request and response. Optional request fields are optional properties; dates and times are strings.
+- A file is a `File` or `Blob`. One that is the whole body (`RawBody`) is sent with its own `type`. If it has none, it goes as the content type that the endpoint accepts, or as `application/octet-stream` when that is more than one.
 - `createClient(options)`, with one method for each endpoint, named after its type: `CreatePost` is `createPost`.
 - `ApiError`, thrown for an answer outside 2xx, with `status` and `problem` (the problem details body, with a `code` and `errors` by field). In an application with `.error_body(..)` it has `body` in place of `problem`: the type you gave, or `undefined` when the answer was not JSON, as from a proxy.
 
-It uses `fetch` and has no dependencies. A call that sends a body or headers of its own does not follow a redirect, which would pass them on to another address: it fails, and `baseUrl` has to be the address that answers. `ClientOptions` takes `baseUrl`, `token` (a string or a function that returns one), `fetch`, and `keys` when the document declares API keys sent in headers. A method of an endpoint with request fields takes the request and then the options, as in `listPosts(request, options?)`. A method of an endpoint without them takes the options only: `me(options?)`, `listNotes(options?)`. The options hold `signal`. Methods of idempotent endpoints also take `idempotencyKey`; event-stream endpoints return an async iterable with `opened` and `close()`.
+It uses `fetch` and has no dependencies. A call that sends a body or headers of its own does not follow a redirect, which would pass them on to another address: it fails, and `baseUrl` has to be the address that answers. `ClientOptions` takes `baseUrl`, `token` (a string or a function that returns one), `fetch`, and `keys` when the document declares API keys sent in headers or the application has a caller processor with a `HEADER`: `keys: { "x-org-id": () => currentOrg }` sends that header with each call of an endpoint that needs a signed-in caller. A method of an endpoint with request fields takes the request and then the options, as in `listPosts(request, options?)`. A method of an endpoint without them takes the options only: `me(options?)`, `listNotes(options?)`. The options hold `signal`. Methods of idempotent endpoints also take `idempotencyKey`; event-stream endpoints return an async iterable with `opened` and `close()`.
 
 This runs against the walkthrough's application with `node` 26:
 
@@ -1259,7 +1269,7 @@ Generate the client again after you change an endpoint. It is not updated by its
 
 ## What the generators do not do
 
-- They write no business logic. Command, job and event handlers, processors, services and `add` endpoints are stubs. A command with a required result answers 501 until you write it.
+- They write no business logic. Command, job and event handlers, processors, services and `add` endpoints are stubs. No generator writes an endpoint with a `RawBody`: change the request of one from `add`. A command with a required result answers 501 until you write it.
 - They connect nothing to your endpoints: no endpoint for a command, no publishing of an event, no enqueueing of a job.
 - Resources have no ownership rules, filtering, search, sorting or partial update. `make resource` does not put its endpoints in a group: add `c.group::<..>()` to each.
 - The only relation they write is belongs-to. There is nothing for has-many or many-to-many, and no self-reference from the command line.

@@ -7,7 +7,7 @@ use super::{TestApp, TestRequest};
 use crate::binding::{FieldKind, FieldSource, RequestInfo, Text};
 use crate::endpoint::EndpointMeta;
 use crate::idempotency::Idempotent;
-use crate::upload::{UploadedFile, set_aside};
+use crate::upload::{UploadedFile, is_raw, set_aside};
 
 const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -77,7 +77,10 @@ pub(super) fn request(app: &TestApp, meta: &EndpointMeta, request: &impl Seriali
         test = test.header(name, value);
     }
     if meta.request.reads_body() {
-        let (content_type, body) = if meta.request.form {
+        let (content_type, body) = if is_raw(meta) {
+            // Alone in the request.
+            files.first().map(raw).unwrap_or_default()
+        } else if meta.request.form {
             form(&meta.request, body, &files)
         } else {
             let json = Value::Object(body).to_string();
@@ -96,6 +99,11 @@ pub(super) fn request(app: &TestApp, meta: &EndpointMeta, request: &impl Seriali
     }
     test = crate::rate_limit::identify(app, meta, test);
     test
+}
+
+fn raw(body: &UploadedFile) -> (String, Vec<u8>) {
+    let content_type = body.content_type().unwrap_or_default().to_owned();
+    (content_type, body.bytes().to_vec())
 }
 
 enum Part<'a> {

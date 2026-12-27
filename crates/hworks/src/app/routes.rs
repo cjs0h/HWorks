@@ -4,6 +4,7 @@ use super::Model;
 use crate::binding::FieldKind;
 use crate::endpoint::{EndpointMeta, GroupInfo};
 use crate::pipeline::BodyLimit;
+use crate::upload::{Accepts, accepted};
 use crate::{cache, idempotency, rate_limit, server_cache};
 
 // One entry for each endpoint of the model the router is built from, in its order. What the
@@ -27,6 +28,7 @@ pub(super) fn list(model: &Model) -> String {
 fn entry(endpoint: &EndpointMeta) -> Value {
     let access = &endpoint.access;
     let fields = &endpoint.request.fields;
+    let file = |kind| matches!(kind, FieldKind::File | FieldKind::Upload);
     json!({
         "method": endpoint.method.as_str(),
         "path": endpoint.path,
@@ -47,7 +49,9 @@ fn entry(endpoint: &EndpointMeta) -> Value {
         "idempotent": idempotency::idempotent(endpoint),
         "max_body": endpoint.extensions.get::<BodyLimit>().map(|limit| limit.0),
         "form": endpoint.request.form,
-        "upload": fields.iter().any(|field| field.kind != FieldKind::Value),
+        "upload": fields.iter().any(|field| file(field.kind)),
+        // Of a raw body.
+        "accepts": accepted(endpoint).map(Accepts::types),
         "event_stream": endpoint.response.doc.content_type == Some("text/event-stream"),
     })
 }
