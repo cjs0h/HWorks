@@ -52,6 +52,18 @@ pub(crate) struct Limits {
     // How long a connection is idle before it may be closed for a newcomer, so that one just
     // admitted has the time to send its request.
     pub(crate) eviction: Duration,
+    // For what a client still sends of a body when its request has been answered.
+    pub(crate) rest: Rest,
+}
+
+// How long, and how much of it, is read for a client to come to its answer. A connection closed
+// with bytes unread is reset, which fails what the client is sending and can take the answer from it.
+#[derive(Clone, Copy)]
+pub(crate) struct Rest {
+    pub(crate) time: Duration,
+    // How long nothing may arrive.
+    pub(crate) silence: Duration,
+    pub(crate) bytes: usize,
 }
 
 impl Default for Limits {
@@ -62,6 +74,11 @@ impl Default for Limits {
             write: PATIENCE,
             rate: LEAST_RATE,
             eviction: Duration::from_millis(50),
+            rest: Rest {
+                time: Duration::from_secs(10),
+                silence: Duration::from_secs(2),
+                bytes: 64 << 20,
+            },
         }
     }
 }
@@ -126,6 +143,8 @@ pub(super) struct Socket {
     stream: Arc<TcpStream>,
     connection: Arc<Connection>,
     writing: Writing,
+    // Once nothing more is written, while the client may still be sending.
+    closing: Option<Closing>,
     _tracked: TaskTrackerToken,
     _place: OwnedSemaphorePermit,
     _held: Option<Held>,
@@ -138,6 +157,13 @@ struct Writing {
     // When to ask the system whether it has room after all.
     ask: Option<Instant>,
     alarm: Option<Pin<Box<Sleep>>>,
+}
+
+struct Closing {
+    // When to stop reading whatever arrives, and how much more of it to take.
+    until: Instant,
+    left: usize,
+    alarm: Pin<Box<Sleep>>,
 }
 
 // How much longer the client may leave the server waiting to write. What it takes earns it
@@ -236,6 +262,7 @@ impl Listening {
                 ask: None,
                 alarm: None,
             },
+            closing: None,
             _tracked: self.tracker.token(),
             _place: place,
             _held: held,
@@ -372,6 +399,42 @@ impl Socket {
             cx.waker().wake_by_ref();
         }
         Poll::Pending
+    }
+
+    // Reads and drops what still arrives, until the client has closed its end or has had its share.
+    fn read_the_rest(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let rest = self.connection.limits().rest;
+        let closing = self.closing.get_or_insert_with(|| {
+            let now = Instant::now();
+            Closing {
+                until: after(now, rest.time),
+                left: rest.bytes,
+                alarm: Box::pin(sleep_until(after(now, rest.silence.min(rest.time)))),
+            }
+        });
+        let mut dropped = [0; 8 << 10];
+        let mut heard = false;
+        while let Poll::Ready(ready) = self.stream.poll_read_ready(cx) {
+            let read = ready.and_then(|()| self.stream.try_read(&mut dropped));
+            match read {
+                Ok(read) if read > 0 && read < closing.left => {
+                    closing.left -= read;
+                    heard = true;
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                _ => return Poll::Ready(()),
+            }
+        }
+        if heard {
+            // Looked at here too: the alarm does not come to ring while bytes arrive all the time.
+            let now = Instant::now();
+            if now >= closing.until {
+                return Poll::Ready(());
+            }
+            let silent = after(now, rest.silence);
+            closing.alarm.as_mut().reset(silent.min(closing.until));
+        }
+        closing.alarm.as_mut().poll(cx)
     }
 }
 
@@ -577,8 +640,14 @@ impl AsyncWrite for Socket {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(SockRef::from(&*self.stream).shutdown(Shutdown::Write))
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.closing.is_none() {
+            SockRef::from(&*self.stream).shutdown(Shutdown::Write)?;
+            if !self.connection.left_unread() {
+                return Poll::Ready(Ok(()));
+            }
+        }
+        self.read_the_rest(cx).map(Ok)
     }
 }
 

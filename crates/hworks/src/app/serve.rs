@@ -27,7 +27,7 @@ use tower::{Service as _, layer::layer_fn};
 #[cfg(feature = "tls")]
 use super::listen::Socket;
 use super::listen::{self, Limits, Listening};
-use super::open::Connection;
+use super::open::{Arriving, Connection};
 use super::{App, Running};
 use crate::errors::{ApiError, ErrorFormat, StartupError};
 use crate::log;
@@ -285,7 +285,7 @@ fn connection<S, R>(
 ) -> impl Future<Output = ()> + Send + 'static + use<S, R>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    R: tower::Service<Request<Incoming>, Response = Response, Error = Infallible>
+    R: tower::Service<Request<Arriving>, Response = Response, Error = Infallible>
         + Clone
         + Send
         + 'static,
@@ -301,9 +301,10 @@ where
     let requests = state.clone();
     let service = service_fn(move |request: Request<Incoming>| {
         let tunnel = request.method() == Method::CONNECT;
-        let run = requests
-            .request()
-            .map(|in_flight| (in_flight, service.call(request)));
+        let run = requests.request().map(|in_flight| {
+            let request = request.map(|body| Arriving::new(body, &requests));
+            (in_flight, service.call(request))
+        });
         async move {
             // Given up for a newcomer: the request is not run, and nothing answers it.
             let Some((in_flight, response)) = run else {
@@ -449,9 +450,9 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use crate::app::listen::tests::{AFTER_SHORT_READ, with_a_port};
-    use crate::app::listen::{Limits, Listening};
+    use crate::app::listen::{Limits, Listening, Rest};
     use crate::app::open::lock;
-    use crate::http::Method;
+    use crate::http::{Method, StatusCode};
     use crate::prelude::*;
     use crate::services::Tasks;
 
@@ -778,6 +779,174 @@ mod tests {
         let peer = (socket.connection(), from);
         super::connection(&http, socket, peer, router, tasks, cut).await;
         assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
+
+    // Refuses a body at `/refuse` without reading it, and reads one at `/take`.
+    fn refusing(rest: Rest) -> App {
+        let refuse = || async { StatusCode::UNSUPPORTED_MEDIA_TYPE };
+        let take = |body: Bytes| async move { body.len().to_string() };
+        let mut app = App::new()
+            .without_discovery()
+            .route(Method::POST, "/refuse", move |_| post(refuse))
+            .route(Method::POST, "/take", move |_| post(take))
+            .max_connections_per_address(usize::MAX);
+        app.limits.rest = rest;
+        app
+    }
+
+    // Longer and more than any of these tests takes.
+    const NO_END: Rest = Rest {
+        time: Duration::from_secs(60),
+        silence: Duration::from_secs(60),
+        bytes: usize::MAX,
+    };
+
+    // Sends the head of a request whose body is to be `length` bytes long.
+    async fn upload(address: SocketAddr, path: &str, length: usize) -> TcpStream {
+        let mut client = with_a_port(|| TcpStream::connect(address)).await;
+        let head =
+            format!("POST {path} HTTP/1.1\r\nhost: test\r\ncontent-length: {length}\r\n\r\n");
+        client.write_all(head.as_bytes()).await.unwrap();
+        client
+    }
+
+    // All that the server says until it ends its side of the connection.
+    async fn all_said(client: &mut TcpStream) -> String {
+        let mut said = String::new();
+        let read = timeout(Duration::from_secs(10), client.read_to_string(&mut said)).await;
+        read.expect("still open").expect("the answer was lost");
+        said
+    }
+
+    // A client that has its answer, with a body it has not begun to send.
+    async fn refused(address: SocketAddr) -> TcpStream {
+        let mut client = upload(address, "/refuse", usize::MAX >> 1).await;
+        let said = all_said(&mut client).await;
+        assert!(said.starts_with("HTTP/1.1 415"), "{said}");
+        client
+    }
+
+    // How long the server takes what is sent, `piece` bytes at a time and resting `pause` after
+    // each, and how much that was.
+    async fn taken_from(
+        client: &mut TcpStream,
+        piece: usize,
+        pause: Duration,
+    ) -> (Duration, usize) {
+        let piece = vec![b'x'; piece];
+        let from = Instant::now();
+        let mut sent = 0;
+        while let Ok(more) = client.write(&piece).await {
+            sent += more;
+            assert!(from.elapsed() < Duration::from_secs(15), "never cut");
+            sleep(pause).await;
+        }
+        (from.elapsed(), sent)
+    }
+
+    #[tokio::test]
+    async fn a_refusal_reaches_a_client_that_sends_its_whole_body_first() {
+        let (address, _stop) = start(refusing(Limits::default().rest)).await;
+        let mut client = upload(address, "/refuse", BIG).await;
+        let body = vec![b'x'; BIG];
+        let sent = timeout(Duration::from_secs(20), client.write_all(&body)).await;
+        sent.expect("stalled").expect("cut while sending");
+        let said = all_said(&mut client).await;
+        assert!(said.starts_with("HTTP/1.1 415"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_client_that_goes_on_sending_is_cut_when_its_time_is_up() {
+        let time = Duration::from_secs(1);
+        let (address, _stop) = start(refusing(Rest { time, ..NO_END })).await;
+        let mut client = refused(address).await;
+        let (lasted, _) = taken_from(&mut client, 1, Duration::from_millis(20)).await;
+        // Its time began a moment before it had its answer.
+        assert!(lasted > time / 2, "cut after {lasted:?}");
+        assert!(lasted < time * 5, "cut only after {lasted:?}");
+    }
+
+    // From a thread of its own, which leaves the server never done with reading.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_client_that_floods_the_server_is_cut_when_its_time_is_up() {
+        let time = Duration::from_secs(1);
+        let (address, _stop) = start(refusing(Rest { time, ..NO_END })).await;
+        let mut client = refused(address).await.into_std().unwrap();
+        client.set_nonblocking(false).unwrap();
+        let flood = move || {
+            let piece = vec![b'x'; 1 << 20];
+            let from = Instant::now();
+            while client.write_all(&piece).is_ok() && from.elapsed() < time * 5 {}
+            from.elapsed()
+        };
+        let lasted = tokio::task::spawn_blocking(flood).await.unwrap();
+        assert!(lasted > time / 2, "cut after {lasted:?}");
+        assert!(lasted < time * 5, "never cut");
+    }
+
+    #[tokio::test]
+    async fn a_refused_client_is_cut_when_it_has_sent_its_share() {
+        let bytes = 4 << 20;
+        let (address, _stop) = start(refusing(Rest { bytes, ..NO_END })).await;
+        let mut client = refused(address).await;
+        let (_, sent) = taken_from(&mut client, CHUNK, Duration::ZERO).await;
+        assert!(sent >= bytes, "cut after {sent}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_client_is_waited_for_until_it_falls_silent() {
+        let silence = Duration::from_millis(500);
+        let (address, _stop) = start(refusing(Rest { silence, ..NO_END })).await;
+        let mut client = refused(address).await;
+        for _ in 0..15 {
+            sleep(silence / 5).await;
+            client.write_all(b"x").await.expect("cut while it sent");
+        }
+        sleep(silence * 3).await;
+        let (lasted, _) = taken_from(&mut client, 1, Duration::from_millis(20)).await;
+        assert!(lasted < silence, "still read from after {lasted:?}");
+    }
+
+    // Whether or not its length was given, which is what tells that nothing more will come.
+    #[tokio::test]
+    async fn a_client_whose_body_was_read_is_not_waited_for() {
+        let (address, _stop) = start(refusing(NO_END)).await;
+        for body in [
+            "content-length: 5\r\n\r\nhello",
+            "transfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        ] {
+            let mut client = with_a_port(|| TcpStream::connect(address)).await;
+            let request =
+                format!("POST /take HTTP/1.1\r\nhost: test\r\nconnection: close\r\n{body}");
+            client.write_all(request.as_bytes()).await.unwrap();
+            let said = all_said(&mut client).await;
+            assert!(said.ends_with("\r\n\r\n5"), "{said}");
+            let (lasted, _) = taken_from(&mut client, 1, Duration::from_millis(20)).await;
+            assert!(lasted < Duration::from_secs(5), "{lasted:?}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_client_that_is_still_sending_makes_room_for_a_newcomer() {
+        let (address, _stop) = start(refusing(NO_END).max_connections(1)).await;
+        let _refused = refused(address).await;
+        let next = timeout(Duration::from_secs(5), refused(address)).await;
+        next.expect("shut out");
+    }
+
+    #[tokio::test]
+    async fn a_refused_client_that_is_still_sending_holds_no_shutdown_past_its_grace() {
+        let listener = with_a_port(|| TcpListener::bind("127.0.0.1:0")).await;
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let app = refusing(NO_END).shutdown_grace(Duration::from_millis(200));
+        let serving = tokio::spawn(app.serve_listener(listener, async {
+            let _ = stopped.await;
+        }));
+        let _refused = refused(address).await;
+        stop.send(()).unwrap();
+        let ended = timeout(Duration::from_secs(10), serving).await;
+        ended.expect("held up").unwrap().unwrap();
     }
 
     // With room for a few hundred only, the last of these are not answered for many seconds.

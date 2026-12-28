@@ -3,13 +3,13 @@ use std::net::Shutdown;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::http::StatusCode;
 use axum::response::Response;
-use hyper::body::{Body as HttpBody, Frame, SizeHint};
+use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use socket2::SockRef;
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
@@ -74,6 +74,7 @@ impl Open {
             requests: 0,
             writing: false,
             upgraded: false,
+            left_unread: false,
             idle_since: Some(now),
             close_at: after(now, limits.head),
             resting: false,
@@ -139,6 +140,8 @@ struct State {
     // What is written to it is waiting for the client to take it.
     writing: bool,
     upgraded: bool,
+    // The body of the last request was not read to its end.
+    left_unread: bool,
     idle_since: Option<Instant>,
     // When to close it if it is still idle then, and whether that is still counted from the
     // last response rather than from the first byte of the next request.
@@ -183,7 +186,14 @@ impl Connection {
             return None;
         }
         state.requests += 1;
+        state.left_unread = false;
         Some(InFlight(self.clone()))
+    }
+
+    // Whether the client may still be sending a body that nobody reads.
+    pub(super) fn left_unread(&self) -> bool {
+        let state = lock(&self.state);
+        state.left_unread && !state.upgraded
     }
 
     // Its socket is being dropped.
@@ -239,6 +249,53 @@ impl InFlight {
 impl Drop for InFlight {
     fn drop(&mut self) {
         self.0.change(|state| state.requests -= 1);
+    }
+}
+
+// The body of a request, which tells its connection if it is dropped before its end.
+pub(super) struct Arriving {
+    body: Incoming,
+    // `None` once there is nothing left to read.
+    connection: Option<Arc<Connection>>,
+}
+
+impl Arriving {
+    pub(super) fn new(body: Incoming, connection: &Arc<Connection>) -> Self {
+        let connection = (!body.is_end_stream()).then(|| connection.clone());
+        Self { body, connection }
+    }
+}
+
+impl HttpBody for Arriving {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        let frame = ready!(Pin::new(&mut self.body).poll_frame(cx));
+        // One of a given length ends with its last bytes, and may not be asked for more.
+        if frame.is_none() || self.body.is_end_stream() {
+            self.connection = None;
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+impl Drop for Arriving {
+    fn drop(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            lock(&connection.state).left_unread = true;
+        }
     }
 }
 

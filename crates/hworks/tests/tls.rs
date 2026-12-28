@@ -76,6 +76,31 @@ impl Endpoint for Big {
     }
 }
 
+#[request]
+struct LogoRequest {
+    image: RawBody,
+}
+
+#[endpoint]
+struct PutLogo;
+
+impl Endpoint for PutLogo {
+    type Request = LogoRequest;
+    type Response = NoContent;
+
+    fn configure(c: &mut Config<Self>) {
+        c.put("/logo")
+            .allow_anonymous()
+            .accepts(["image/png"])
+            .max_body(1024);
+    }
+
+    async fn handle(&self, r: LogoRequest) -> Result<NoContent> {
+        r.image.bytes().await?;
+        Ok(NoContent)
+    }
+}
+
 struct Machines;
 
 impl Authenticator for Machines {
@@ -388,6 +413,26 @@ async fn connections_are_counted_before_they_shake_hands() {
     ];
     let client = authority.connector(None, &[]);
     assert!(server.get(&client, "/slow").await.is_err());
+}
+
+// A client that sends all of its body before it reads takes a connection closed on it for a failure.
+#[tokio::test]
+async fn an_upload_that_is_refused_early_gets_its_answer() {
+    let ca = Authority::new("servers");
+    let server = Server::start(app().tls(tls(&ca.server()))).await;
+    let connector = ca.connector(None, &[]);
+    let body = vec![b'x'; BIG];
+    for (content_type, status) in [("text/plain", 415), ("image/png", 413)] {
+        let mut stream = server.connect(&connector).await.unwrap();
+        let head = format!(
+            "PUT /logo HTTP/1.1\r\nhost: localhost\r\ncontent-type: {content_type}\r\n\
+             content-length: {BIG}\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        let sent = within(stream.write_all(&body)).await;
+        sent.expect("cut while sending");
+        assert_eq!(answer(&mut stream).await.unwrap().0, status);
+    }
 }
 
 #[tokio::test]
