@@ -1,6 +1,6 @@
 mod common;
 
-use cargo_hworks::typescript::{Generated, generate};
+use cargo_hworks::typescript::{Generated, generate, keep_tagged};
 use serde_json::{Value, json};
 
 fn fixture(text: &str) -> Generated {
@@ -214,8 +214,9 @@ fn failures_throw_the_problem_details() {
     );
     has(
         &code,
-        "if (!response.ok) throw new ApiError(response.status, await failure(response));",
+        "throw new ApiError(response.status, await failure(response), response.headers);",
     );
+    has(&code, "  headers: Headers;");
 }
 
 #[test]
@@ -224,7 +225,11 @@ fn failures_throw_the_shape_of_the_application() {
     assert_eq!(generated.warnings, Vec::<String>::new());
     let code = generated.code;
     has(&code, "  body: ErrorBody | undefined;");
-    has(&code, "constructor(status: number, body?: ErrorBody) {");
+    has(
+        &code,
+        "constructor(status: number, body?: ErrorBody, headers",
+    );
+    has(&code, "  headers: Headers;");
     has(declaration(&code, "ErrorBody"), "  error: ErrorInfo;");
     has(declaration(&code, "ErrorInfo"), "  code: string;");
     for absent in ["Problem", "problem", "//#", "$ERROR"] {
@@ -610,6 +615,118 @@ fn header_keys_are_options_named_after_their_schemes() {
     assert!(!method(code, "tools").contains("broken"));
     assert_eq!(generated.warnings.len(), 1);
     warned(&generated, r#""broken""#);
+}
+
+// Three operations, each with a tag, a type and a way to sign in of its own.
+fn tagged() -> Value {
+    let answers = |name: &str| {
+        let schema = json!({ "$ref": format!("#/components/schemas/{name}") });
+        json!({ "200": { "content": { "application/json": { "schema": schema } } } })
+    };
+    let record = json!({ "type": "object", "properties": { "id": { "type": "string" } } });
+    let key = |header: &str| json!({ "type": "apiKey", "in": "header", "name": header });
+    json!({
+        "openapi": "3.1.0",
+        "security": [{ "token": [] }],
+        "components": {
+            "schemas": { "Order": record, "Staff": record, "Price": record },
+            "securitySchemes": {
+                "token": { "type": "http", "scheme": "bearer" },
+                "partner": key("x-partner-key"),
+                "robot": key("x-robot-key"),
+                "session": { "type": "apiKey", "in": "cookie", "name": "session" }
+            }
+        },
+        "paths": {
+            "/orders": {
+                "get": { "operationId": "ListOrders", "tags": ["Orders", "Partners"],
+                    "security": [{ "partner": [] }], "responses": answers("Order") },
+                "post": { "operationId": "PlaceOrder", "tags": ["Orders"],
+                    "responses": answers("Order") }
+            },
+            "/staff": { "get": { "operationId": "ListStaff", "tags": ["Staff"],
+                "security": [{ "session": [] }, { "robot": [] }], "responses": answers("Staff") } },
+            "/prices": { "get": { "operationId": "ListPrices", "security": [],
+                "responses": answers("Price") } }
+        }
+    })
+}
+
+fn client_of(tags: &[&str]) -> Result<String, String> {
+    let tags: Vec<String> = tags.iter().map(|tag| (*tag).to_owned()).collect();
+    let mut document = tagged();
+    keep_tagged(&mut document, &tags).map_err(|error| error.to_string())?;
+    let generated = generate(&document).map_err(|error| error.to_string())?;
+    assert_eq!(generated.warnings, Vec::<String>::new());
+    Ok(generated.code)
+}
+
+#[test]
+fn a_client_of_a_tag_has_what_its_operations_need_and_no_more() {
+    let whole = generate(&tagged()).unwrap().code;
+    let everything = [
+        "listOrders(",
+        "placeOrder(",
+        "listStaff(",
+        "listPrices(",
+        "interface Order ",
+        "interface Staff ",
+        "interface Price ",
+        "partner?:",
+        "robot?:",
+        "connect(options, \"include\")",
+    ];
+    for part in everything {
+        assert!(whole.contains(part), "{part} in:\n{whole}");
+    }
+
+    let orders = [
+        "listOrders(",
+        "placeOrder(",
+        "interface Order ",
+        "partner?:",
+    ];
+    let partners = ["listOrders(", "interface Order ", "partner?:"];
+    let staff = [
+        "listStaff(",
+        "interface Staff ",
+        "robot?:",
+        "connect(options, \"include\")",
+    ];
+    let both: Vec<&str> = partners.iter().chain(&staff).copied().collect();
+    for (tags, expected) in [
+        (&["Orders"][..], &orders[..]),
+        (&["Partners"], &partners),
+        (&["Staff"], &staff),
+        (&["Staff", "Partners"], &both),
+    ] {
+        let code = client_of(tags).unwrap();
+        for part in everything {
+            let found = code.contains(part);
+            assert_eq!(found, expected.contains(&part), "{tags:?}: {part}");
+        }
+    }
+    // It signs in the way the document says for everything.
+    has(
+        method(&client_of(&["Orders"]).unwrap(), "placeOrder"),
+        "bearer: true",
+    );
+}
+
+#[test]
+fn a_tag_that_no_operation_has_is_refused_with_those_there_are() {
+    let there = r#"the tags are "Orders", "Partners", "Staff""#;
+    for tags in [&["orders"][..], &["Orders", "orders"]] {
+        let error = client_of(tags).unwrap_err();
+        let expected = format!(r#"no operation has the tag "orders": {there}"#);
+        assert_eq!(error, expected);
+    }
+    let mut document = document(json!({ "/a": { "get": {
+        "operationId": "A", "responses": { "200": {} }
+    } } }));
+    let error = keep_tagged(&mut document, &["A".to_owned()]).unwrap_err();
+    let error = error.to_string();
+    assert_eq!(error, r#"no operation has the tag "A": none has any"#);
 }
 
 #[test]

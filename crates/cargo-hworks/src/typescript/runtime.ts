@@ -11,23 +11,26 @@ export interface Problem {
 //#end
 export class ApiError extends Error {
   status: number;
+  headers: Headers;
 //#custom
   body: $ERROR | undefined;
 
-  constructor(status: number, body?: $ERROR) {
+  constructor(status: number, body?: $ERROR, headers: Headers = new Headers()) {
     super(`HTTP ${status}`);
     this.name = "ApiError";
     this.status = status;
+    this.headers = headers;
     this.body = body;
   }
 //#end
 //#standard
   problem: Problem;
 
-  constructor(status: number, problem: Problem) {
+  constructor(status: number, problem: Problem, headers: Headers = new Headers()) {
     super(problem.detail || problem.title || `HTTP ${status}`);
     this.name = "ApiError";
     this.status = status;
+    this.headers = headers;
     this.problem = problem;
   }
 //#end
@@ -216,7 +219,9 @@ function connect(options: ClientOptions, credentials?: "include") {
       signal: given?.signal ?? null,
       ...(credentials ? { credentials } : {}),
     });
-    if (!response.ok) throw new ApiError(response.status, await failure(response));
+    if (!response.ok) {
+      throw new ApiError(response.status, await failure(response), response.headers);
+    }
     return response;
   }
 

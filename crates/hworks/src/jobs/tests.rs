@@ -44,6 +44,29 @@ fn seconds(count: u64) -> Duration {
     Duration::from_secs(count)
 }
 
+#[tokio::test]
+async fn waits_that_never_end_make_a_job_that_never_expires() {
+    let settings = JobSettings::new().retry_waits_for::<Elsewhere>([Duration::MAX, seconds(1)]);
+    let own = &settings.waits[0];
+    assert_eq!(own.total(), Duration::MAX);
+    let waits = [0, 1, 2, 3, u32::MAX].map(|attempt| own.after(attempt));
+    let [never, second] = [Duration::MAX, seconds(1)];
+    assert_eq!(waits, [never, never, second, second, second]);
+
+    let app = App::new()
+        .without_discovery()
+        .jobs(settings)
+        .service_with(|services| async move {
+            services.get::<Bus>()?.set_sender::<Elsewhere>(Doubles)?;
+            Ok(())
+        });
+    let app = TestApp::new(app).await;
+    let id = app.jobs().enqueue(Elsewhere { number: 1 }).await.unwrap();
+    app.run_jobs().await;
+    let result = app.jobs().result::<Elsewhere>(id).await.unwrap();
+    assert_eq!(result, Some(2));
+}
+
 const AT_ONCE: Duration = Duration::ZERO;
 const HOUR: Duration = Duration::from_secs(3600);
 

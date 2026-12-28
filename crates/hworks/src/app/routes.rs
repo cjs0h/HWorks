@@ -40,6 +40,8 @@ fn entry(endpoint: &EndpointMeta) -> Value {
             "roles": access.role_rules(),
             "permissions": access.permission_rules(),
             "policy": access.has_policy(),
+            // Any one of these, and no other. Null takes every way that need not be named.
+            "sign_in_by": access.sign_in_by_names(),
         },
         "version": endpoint.version,
         "deprecated_at": endpoint.deprecate_at,

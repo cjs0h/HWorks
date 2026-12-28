@@ -42,5 +42,11 @@ export function status(error: unknown): number | undefined {
   return error instanceof ApiError ? error.status : undefined;
 }
 
+export function wait(error: ApiError): number {
+  return Number(error.headers.get("retry-after") ?? 1);
+}
+
+export const made = [new ApiError(500, {}), new ApiError(429, {}, new Headers({ "retry-after": "5" }))];
+
 export const client: Client = createClient({ baseUrl: "http://localhost", token: async () => "t" });
 export const plain: Client = createClient({ baseUrl: "", token: "t", fetch });

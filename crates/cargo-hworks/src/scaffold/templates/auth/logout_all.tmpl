@@ -1,0 +1,22 @@
+use hworks::prelude::*;
+
+#[endpoint]
+pub struct LogoutAll {
+    caller: Principal,
+    tokens: Tokens,
+}
+
+impl Endpoint for LogoutAll {
+    type Request = ();
+    type Response = NoContent;
+
+    fn configure(c: &mut Config<Self>) {
+        c.post("/auth/logout/all");
+    }
+
+    // Signs the caller out on every device, this one too.
+    async fn handle(&self, _: ()) -> Result<NoContent> {
+        self.tokens.revoke(self.caller.id()).await?;
+        Ok(NoContent)
+    }
+}

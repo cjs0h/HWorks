@@ -49,7 +49,7 @@ Generate first, then edit. Run `cargo hworks` in the folder that has `Cargo.toml
 | `cargo hworks routes [--json]` | prints each endpoint with its method, path and who may call it |
 | `cargo hworks migrate` | applies pending migrations to the database of `app()` |
 | `cargo hworks openapi --out openapi.json` | the OpenAPI document |
-| `cargo hworks client typescript --out api.ts` | a TypeScript client |
+| `cargo hworks client typescript --out api.ts` | a TypeScript client; `--tag Partners` covers only the endpoints with that tag |
 
 `add` and every `make` command take `--dry-run`, which lists the files and writes nothing. Run `cargo hworks <command> --help` for the other options. Do what the `next:` lines of the output say.
 
@@ -231,6 +231,7 @@ Every query inside a transaction goes through `&transaction`. One on `&self.db` 
 | `get`, `post`, `put`, `patch`, `delete` | method and path, with `{id}` for a parameter; one per endpoint |
 | `allow_anonymous()` | no sign-in needed; without it every endpoint needs a signed-in caller |
 | `require_sign_in()` | any signed-in caller, which is the default; for an endpoint in a public group, or a group no member may open |
+| `sign_in_by::<ApiKeys>()` | callers who sign in this way and no others; again for each further way; `Jwt` and `CookieAuth` are the built-in ones |
 | `roles(["admin"])`, `permissions(["orders.write"])` | any one of the list; a second call must pass too |
 | `policy(\|caller\| caller.has_role("admin"))` | your own rule on the `Principal` |
 | `throttle(10, Duration::from_secs(60))` | rate limit for each client address; give one to every endpoint with `allow_anonymous()`, as the generators do; or `throttle_by_header(name, hits, window)`, or `throttle_by_claim("org", hits, window)` for the callers who share a claim (`"sub"` for each caller), which answers 403 to a caller without it; one of the three |
@@ -258,7 +259,7 @@ impl EndpointGroup for Admin {
 }
 ```
 
-`cargo hworks make group Admin --roles admin` writes one, and `add accounts/list --in-group Admin` an endpoint in it. An endpoint joins with `c.group::<Admin>().get("/accounts")`, which serves `/admin/accounts`. Every setting above but the method and path works in a group, and a group can join another with `c.group`. Prefixes, tags, `responds`, processors and access rules add up; of the others the endpoint's own value counts. An endpoint cannot use `allow_anonymous()` in a group with an access rule. `allow_anonymous()` in a group opens every member, except one with an access rule or `require_sign_in()` of its own. A processor used in a group is written `impl<E: Endpoint> PreProcessor<E> for ..`. A parameter in the prefix is a field of every member's request. `endpoint.in_group::<Admin>()` tells members apart in `App::check`.
+`cargo hworks make group Admin --roles admin` writes one, and `add accounts/list --in-group Admin` an endpoint in it. An endpoint joins with `c.group::<Admin>().get("/accounts")`, which serves `/admin/accounts`. Every setting above but the method and path works in a group, and a group can join another with `c.group`. Prefixes, tags, `responds`, processors and access rules add up; of the others the endpoint's own value counts. An endpoint cannot use `allow_anonymous()` in a group with an access rule. `allow_anonymous()` in a group opens every member, except one with an access rule or `require_sign_in()` of its own. Of what a group and its member name in `sign_in_by`, only what both name is left. A processor used in a group is written `impl<E: Endpoint> PreProcessor<E> for ..`. A parameter in the prefix is a field of every member's request. `endpoint.in_group::<Admin>()` tells members apart in `App::check`.
 
 ### Where request fields come from
 
@@ -385,17 +386,17 @@ impl CommandHandler for CountProductsHandler {
 
 An event is a struct marked `#[event]`, and its handler has `type Event = ..;` and `async fn handle(&self, event: &TheEvent) -> Result<()>`.
 
-A job is a command without a result, queued. It can run more than once, so make a second run harmless. A job that fails is retried with a growing delay until it expires, after 4 hours unless set. One whose process was killed is run again after 5 minutes; `.jobs(JobSettings::new().retry_after_crash(Duration::from_secs(60)))` in `app()` shortens that, to 30 seconds at least. `publish` returns the error of a failed handler; `publish_with(event, Wait::None)` does not wait.
+A job is a command without a result, queued. It can run more than once, so make a second run harmless. A job that fails is retried with a growing delay until it expires, after 4 hours unless set. `.jobs(JobSettings::new().retry_waits_for::<SendReceipt>([Duration::from_secs(60), Duration::from_secs(600)]))` in `app()` sets the waits of one command; the last one repeats, and their sum is added to the 4 hours. One whose process was killed is run again after 5 minutes; `.jobs(JobSettings::new().retry_after_crash(Duration::from_secs(60)))` in `app()` shortens that, to 30 seconds at least. `publish` returns the error of a failed handler; `publish_with(event, Wait::None)` does not wait.
 
 ## Sign-in
 
 Run `cargo hworks make auth` (or `new --auth`). `app()` needs `.database(..)`, and `.sync_schema(..)` or migrations. It writes:
 
 - `src/entities/user.rs`: the `user` table (`email`, `password_hash`, `role`, `disabled`, `created_at`) and `pub type Users = hworks::Users<Entity>`.
-- `src/features/auth/`: `POST /auth/register`, `/auth/login`, `/auth/refresh`, `/auth/logout`, `/auth/password` and `GET /auth/me`, with tests.
+- `src/features/auth/`: `POST /auth/register`, `/auth/login`, `/auth/refresh`, `/auth/logout` (this device), `/auth/logout/all`, `/auth/password` and `GET /auth/me`, with tests.
 - `.jwt(..)`, `.refresh_tokens(..)` and `.users::<user::Entity>()` in `app()`.
 
-Access tokens last 15 minutes, refresh tokens 7 days, a sign-in at most 90 days however often it is renewed, and new users have the role `user`. Clients send `Authorization: Bearer <access_token>`. `POST /auth/password` takes `current_password` and `new_password` and ends every session, the caller's too.
+Access tokens last 15 minutes, refresh tokens 7 days, a sign-in at most 90 days however often it is renewed, and new users have the role `user`. Clients send `Authorization: Bearer <access_token>`. `POST /auth/password` takes `current_password` and `new_password` and ends every session, the caller's too. A sign-out and a new password end the access tokens from the next request on: `src/features/auth/mod.rs` calls `RefreshTokens::sign_out_at_once()`, which costs one read by an index for each request with a token.
 
 `.users::<user::Entity>()` reads the caller's account for every request with a token or sign-in cookie: a changed role, and a disabled or deleted account, count from the next request on. The caller then has the roles, permissions and claims that `UserEntity::principal` gives now; others put into a token or cookie are dropped. Callers who are not in the table, such as another service, need an `Authenticator` of their own. Without this call a token or cookie allows what it did when it was made, until it expires.
 
@@ -421,8 +422,9 @@ In tests give the secret to the app and call protected endpoints with `as_user`,
 | `users.disable(&user)`, `users.enable(&user)` | the row as changed |
 | `users.delete(&user)` | 409 while other rows point to the account |
 
-- The calls from `change_password` down end the user's refresh tokens. With `.users::<..>()` a new role, `disable` and `delete` also count for the access tokens and sign-in cookies already issued. A new password, a new address and a sign-out do not end those: they stay valid until they expire. Go on with the row a call returns.
+- The calls from `change_password` down end the user's refresh tokens. With `.users::<..>()` a new role, `disable` and `delete` also count for the access tokens and sign-in cookies already issued. A new password, a new address and a sign-out end the access tokens too under `RefreshTokens::sign_out_at_once()`, and otherwise not; a sign-in cookie stays valid until it expires in any case. Go on with the row a call returns.
 - A refresh token works once: the client keeps the one from the latest answer. When a used one comes back, its sign-in ends, and the account's others stay. For ten seconds after its renewal the token used last is only refused, so two refreshes sent at once do not sign anyone out.
+- Sign out on one device with `tokens.end_sign_in(&request)`, where `request` is a `TokenRequest`, and everywhere with `tokens.revoke(caller.id())`.
 - `RefreshTokens::sign_in_valid_for(duration)` ends a sign-in that long after it was made; without it, renewing goes on for good. The `refresh_expires_in` of a pair says how long is left when the sign-in ends first.
 - After `verify` always call `users.issue`, and for a refresh `users.refresh`. Never call `tokens.issue` or `tokens.redeem` for this. `issue` answers 401 when the password, role or address has changed, or the account was disabled, since the user was read, so no session of the old state is left. `refresh` checks that the account may still sign in and takes its role as it is now.
 - Addresses are stored trimmed and lower-case. Put `#[serde(deserialize_with = "hworks::trimmed_lowercase")]` on the field of a request.
@@ -446,7 +448,7 @@ session::Entity::find().filter(session::Column::TokenHash.eq(TokenHash::of(sent)
 
 - `TokenHash::of` takes any text, so a prefix is fine: `format!("key_live_{}", token.as_str())`, stored as `TokenHash::of(&key)`.
 - Never use it for what a person chose, such as a password or a PIN: those can be guessed from it.
-- To sign callers in with one, implement `Authenticator` and call `App::authenticator`.
+- To sign callers in with one, implement `Authenticator` and call `App::authenticator`. For API keys set `const ONLY_WHERE_NAMED: bool = true;` in it, so that a key opens only the endpoints or groups with `c.sign_in_by::<ApiKeys>()`. Never tell the kinds of callers apart in `handle`.
 
 ### Roles, permissions and claims
 

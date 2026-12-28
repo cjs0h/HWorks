@@ -4,7 +4,6 @@ use hworks::prelude::*;
 
 #[endpoint]
 pub struct Logout {
-    caller: Option<Principal>,
     tokens: Tokens,
 }
 
@@ -18,17 +17,13 @@ impl Endpoint for Logout {
             .throttle(60, Duration::from_secs(60));
     }
 
-    // A valid access token ends every session of its user, whatever has become of the refresh
-    // token. Once it has expired, the refresh token alone says who signs out. If someone else has
-    // refreshed that one already, only the sign-in it is of ends, ten seconds after they did:
-    // signing in and out again ends everything.
-    // Access tokens stay valid until they expire: they are not stored.
+    // Signs out on this device: ends the sign-in that the refresh token is of, together with its
+    // access tokens, and leaves the user's other devices signed in. A token that has been
+    // refreshed since will do too, so whoever took it and refreshed it is out as well.
+    // `POST /auth/logout/all` signs out everywhere.
     async fn handle(&self, req: TokenRequest) -> Result<NoContent> {
-        if let Some(caller) = &self.caller {
-            self.tokens.revoke(caller.id()).await?;
-        }
-        // Unknown, used, expired or someone else's: the answer does not tell which.
-        self.tokens.sign_out(&req).await?;
+        // Unknown, expired or someone else's: the answer does not tell which.
+        self.tokens.end_sign_in(&req).await?;
         Ok(NoContent)
     }
 }

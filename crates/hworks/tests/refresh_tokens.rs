@@ -640,6 +640,183 @@ async fn sign_out_with_an_expired_token_ends_nothing(app: App) {
 }
 on_every_store!(sign_out_with_an_expired_token_ends_nothing);
 
+async fn end_sign_in_ends_that_one_and_leaves_the_others(app: App) {
+    let app = TestApp::new(app).await;
+    let tokens = app.services().get::<Tokens>().unwrap();
+    let phone = login(&app, "ann").await.refresh_token;
+    let laptop = login(&app, "ann").await.refresh_token;
+    let ben = login(&app, "ben").await.refresh_token;
+    let long = "a".repeat(256);
+
+    for (user, token) in [
+        ("ben", phone.as_str()),
+        ("ANN", &phone),
+        (&long, &phone),
+        ("ann", "never-issued"),
+        ("ann", ""),
+    ] {
+        let ended = tokens.end_sign_in(&held_by(user, token)).await.unwrap();
+        assert!(!ended, "{user} {token}");
+    }
+
+    // Also by a token that has been renewed since, and while its successor is redeemed.
+    let renewed = refresh(&app, "ann", &phone).await.body().refresh_token;
+    let request = held_by("ann", &renewed);
+    let under_way = tokens.redeem(&request).await.unwrap();
+    assert!(tokens.end_sign_in(&held_by("ann", &phone)).await.unwrap());
+    assert!(under_way.issue(&Principal::new("ann")).await.is_err());
+    assert!(!tokens.end_sign_in(&request).await.unwrap(), "gone");
+
+    for (user, token) in [("ann", laptop), ("ben", ben)] {
+        let response = refresh(&app, user, &token).await;
+        assert_eq!(response.status(), StatusCode::OK, "{user}");
+    }
+}
+on_every_store!(end_sign_in_ends_that_one_and_leaves_the_others);
+
+fn at_once() -> RefreshTokens {
+    settings().sign_out_at_once()
+}
+
+// Who the access token of `pair` signs in, if anyone.
+async fn signed_in(app: &TestApp, pair: &TokenPair) -> bool {
+    let res = me(app, &pair.access_token).await;
+    if res.status() == StatusCode::UNAUTHORIZED {
+        return false;
+    }
+    assert_eq!(res.json()["id"], pair.user_id);
+    true
+}
+
+async fn an_access_token_ends_with_its_sign_in(app: App) {
+    let app = TestApp::new(app.refresh_tokens(at_once())).await;
+    let tokens = app.services().get::<Tokens>().unwrap();
+    let phone = login(&app, "ann").await;
+    let laptop = login(&app, "ann").await;
+    let ben = login(&app, "ben").await;
+
+    // The one before the renewal is of the same sign-in, and goes on as well.
+    let renewed = refresh(&app, "ann", &phone.refresh_token).await.body();
+    for pair in [&phone, &renewed, &laptop, &ben] {
+        assert!(signed_in(&app, pair).await);
+    }
+
+    let request = held_by("ann", &renewed.refresh_token);
+    assert!(tokens.end_sign_in(&request).await.unwrap());
+    for (pair, expected) in [(&phone, false), (&renewed, false), (&laptop, true)] {
+        assert_eq!(signed_in(&app, pair).await, expected);
+    }
+
+    let tablet = login(&app, "ann").await;
+    let request = held_by("ann", &tablet.refresh_token);
+    assert!(tokens.sign_out(&request).await.unwrap());
+    for pair in [&laptop, &tablet] {
+        assert!(!signed_in(&app, pair).await);
+    }
+
+    let again = login(&app, "ann").await;
+    tokens.revoke("ann").await.unwrap();
+    assert!(!signed_in(&app, &again).await);
+    assert!(signed_in(&app, &ben).await);
+}
+on_every_store!(an_access_token_ends_with_its_sign_in);
+
+#[endpoint]
+pub struct Claims {
+    user: Option<Principal>,
+}
+
+impl Endpoint for Claims {
+    type Request = ();
+    type Response = Option<String>;
+
+    fn configure(c: &mut Config<Self>) {
+        c.get("/claims").allow_anonymous();
+    }
+
+    async fn handle(&self, _: ()) -> Result<Option<String>> {
+        Ok(self.user.as_ref().map(|user| format!("{user:?}")))
+    }
+}
+
+#[tokio::test]
+async fn the_mark_of_a_sign_in_is_seen_by_nobody() {
+    let app = TestApp::new(app().endpoint::<Claims>().refresh_tokens(at_once())).await;
+    let pair = login(&app, "ann").await;
+    let claims = async |token: &str| {
+        app.request(Method::GET, "/claims")
+            .header("authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .json()
+    };
+    let seen = claims(&pair.access_token).await;
+    assert!(seen.as_str().unwrap().contains("ann"), "{seen}");
+    assert!(!seen.as_str().unwrap().contains("hworks"), "{seen}");
+
+    // Whoever is signed out is a guest where guests may come.
+    let tokens = app.services().get::<Tokens>().unwrap();
+    tokens.revoke("ann").await.unwrap();
+    assert_eq!(claims(&pair.access_token).await, Value::Null);
+
+    // A mark that is no mark of ours names no sign-in.
+    let jwt = Jwt::hs256(SECRET);
+    for mark in [json!("made up"), json!(7), json!("")] {
+        let who = Principal::new("ann").claim("hworks_sign_in", &mark);
+        let token = jwt.issue(&who, Duration::from_secs(60)).unwrap();
+        assert_eq!(claims(&token).await, Value::Null, "{mark}");
+    }
+    // One without is of nobody's sign-in here, such as another service's.
+    let token = jwt.issue(&Principal::new("ann"), Duration::from_secs(60));
+    assert!(claims(&token.unwrap()).await.is_string());
+}
+
+// The principal of another token may carry its mark into a new sign-in.
+#[tokio::test]
+async fn a_new_sign_in_gets_a_mark_of_its_own_or_none() {
+    let jwt = Jwt::hs256(SECRET);
+    let marked = Principal::new("ann").claim("hworks_sign_in", "of another");
+    for (settings, expected) in [(settings(), false), (at_once(), true)] {
+        let app = TestApp::new(app().refresh_tokens(settings)).await;
+        let tokens = app.services().get::<Tokens>().unwrap();
+        let pair = tokens.issue(&marked).await.unwrap();
+        let mark = jwt.verify(&pair.access_token).unwrap();
+        let mark = mark.claim_value("hworks_sign_in");
+        assert_eq!(mark.is_some(), expected);
+        assert_ne!(mark, Some(json!("of another")));
+        // It tells nothing of the refresh token.
+        let text = mark.map(|mark| mark.to_string()).unwrap_or_default();
+        assert!(!text.contains(&pair.refresh_token[..32]));
+        assert!(signed_in(&app, &pair).await);
+        tokens.revoke("ann").await.unwrap();
+        assert_eq!(signed_in(&app, &pair).await, !expected);
+    }
+}
+
+#[tokio::test]
+async fn an_access_token_never_says_it_outlives_its_sign_in() {
+    let short = Duration::from_secs(2);
+    let long = RefreshTokens::new()
+        .access_valid_for(Duration::from_secs(300))
+        .refresh_valid_for(short);
+    for (settings, expected) in [(long, 300), (long.sign_out_at_once(), 2)] {
+        let app = TestApp::new(app().refresh_tokens(settings)).await;
+        let pair = login(&app, "ann").await;
+        assert_eq!(pair.access_expires_in, expected);
+        let claims = Jwt::hs256(SECRET).verify(&pair.access_token).unwrap();
+        let time = |name| claims.claim_value(name).unwrap().as_u64().unwrap();
+        assert_eq!(time("exp") - time("iat"), expected);
+    }
+}
+
+// The caller of a test has no sign-in that could have ended.
+#[tokio::test]
+async fn a_test_calls_as_a_user_who_never_signed_in() {
+    let app = TestApp::new(app().refresh_tokens(at_once())).await;
+    let res = app.as_user(Principal::new("ann")).call::<Me>(()).await;
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
 // Either `sign_out` says true and nothing of the user's works, or it says false and the
 // refreshed pair does.
 async fn sign_out_racing_a_refresh_ends_it_or_says_no(app: App) {
@@ -1084,6 +1261,27 @@ mod shared_database {
         }
     }
     crate::databases::on_every_database!(a_missing_table_stops_the_start_and_names_the_command);
+
+    // Whether a sign-in goes on is not known then, so its token opens nothing.
+    async fn nobody_gets_in_when_the_sign_ins_cannot_be_read(url: String) {
+        let app = app().endpoint::<Claims>().refresh_tokens(at_once());
+        let app = TestApp::new(app.database(url)).await;
+        let pair = login(&app, "ann").await;
+        assert!(signed_in(&app, &pair).await);
+        let db = app.services().get::<Db>().unwrap();
+        let drop = "DROP TABLE hworks_refresh_tokens";
+        db.execute_unprepared(drop).await.unwrap();
+
+        assert_eq!(me(&app, &pair.access_token).await.status(), 500);
+        // Also where nobody has to sign in. Who sends no token is not looked up.
+        let open = || app.request(Method::GET, "/claims");
+        let bearer = format!("Bearer {}", pair.access_token);
+        let res = open().header("authorization", bearer).send().await;
+        assert_eq!(res.status(), 500);
+        assert!(!res.text().contains("hworks_refresh_tokens"));
+        assert_eq!(open().send().await.status(), 200);
+    }
+    super::databases::on_every_database!(nobody_gets_in_when_the_sign_ins_cannot_be_read);
 
     async fn rows(db: &Db) -> i64 {
         let count = Statement::from_string(

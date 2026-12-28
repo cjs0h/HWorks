@@ -74,6 +74,7 @@ impl Endpoint for Ruled {
             .roles(["staff"])
             .permissions(["things.delete"])
             .policy(|_| true)
+            .sign_in_by::<Jwt>()
             .idempotent()
             .max_body(100)
             .version(2)
@@ -255,7 +256,13 @@ fn entry(method: &str, path: &str, endpoint: &str, changes: Value) -> Value {
         "path": path,
         "endpoint": endpoint,
         "groups": [],
-        "access": {"anonymous": false, "roles": [], "permissions": [], "policy": false},
+        "access": {
+            "anonymous": false,
+            "roles": [],
+            "permissions": [],
+            "policy": false,
+            "sign_in_by": null,
+        },
         "version": 1,
         "deprecated_at": null,
         "cache": false,
@@ -275,7 +282,13 @@ fn entry(method: &str, path: &str, endpoint: &str, changes: Value) -> Value {
 }
 
 fn anonymous() -> Value {
-    json!({"anonymous": true, "roles": [], "permissions": [], "policy": false})
+    json!({
+        "anonymous": true,
+        "roles": [],
+        "permissions": [],
+        "policy": false,
+        "sign_in_by": null,
+    })
 }
 
 fn listed() -> PathBuf {
@@ -357,6 +370,7 @@ fn the_list_is_the_endpoints_the_router_serves() {
                     "roles": [["admin", "owner"], ["staff"]],
                     "permissions": [["things.delete"]],
                     "policy": true,
+                    "sign_in_by": ["Jwt"],
                 },
                 "version": 2,
                 "deprecated_at": 3,

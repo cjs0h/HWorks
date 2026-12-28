@@ -52,6 +52,11 @@ fn access(access: &Value) -> String {
         return "anonymous".to_owned();
     }
     let mut rules = Vec::new();
+    // Missing from the list of an application on an older hworks.
+    if let Some(ways) = access["sign_in_by"].as_array() {
+        let ways: Vec<&str> = ways.iter().filter_map(Value::as_str).collect();
+        rules.push(format!("signed in by {}", ways.join(" or ")));
+    }
     for kind in ["roles", "permissions"] {
         for any_of in access[kind].as_array().into_iter().flatten() {
             let names = any_of.as_array().into_iter().flatten();
@@ -199,7 +204,18 @@ mod tests {
                 "Note",
                 json!({"access": {"anonymous": true}, "form": true})
             ),
-            entry("DELETE", "/c", "Remove", json!({})),
+            entry(
+                "DELETE",
+                "/c",
+                "Remove",
+                json!({
+                    "access": {
+                        "anonymous": false,
+                        "roles": [["admin"]],
+                        "sign_in_by": ["ApiKeys", "Jwt"],
+                    },
+                })
+            ),
             entry(
                 "PUT",
                 "/c",
@@ -212,7 +228,7 @@ METHOD  PATH  ENDPOINT  ACCESS                                                  
 POST    /a    Note      anonymous                                                      -                   form
 GET     /b    Read      signed in                                                      1                   cache, output cache, throttle, events
 PUT     /b    Replace   roles: admin, owner; roles: staff; permissions: write; policy  2, deprecated at 3  idempotent, max body 100, upload
-DELETE  /c    Remove    signed in                                                      -                   -
+DELETE  /c    Remove    signed in by ApiKeys or Jwt; roles: admin                      -                   -
 PUT     /c    Logo      signed in                                                      -                   max body 9, raw body image/png image/\\u{1b}*
 ";
         assert_eq!(table(&list.to_string()).unwrap(), expected);

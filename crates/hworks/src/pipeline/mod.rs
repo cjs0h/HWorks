@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, FromRequestParts, RawPathParams, Request};
-use axum::http::{HeaderValue, StatusCode, header::WWW_AUTHENTICATE};
+use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
@@ -22,6 +23,7 @@ use crate::binding::{Incoming, RequestInfo, bind};
 use crate::endpoint::{Endpoint, EndpointMeta};
 use crate::errors::{ApiError, ErrorFormat, ErrorMaps, panic_text};
 use crate::rate_limit::{Limits, check_claim};
+use crate::refresh_tokens::{SIGN_IN_CLAIM, Tokens};
 use crate::response::{Reply, Respond, error_reply};
 use crate::services::Services;
 use crate::services::inject::Scope;
@@ -50,11 +52,27 @@ pub(crate) use processor::{ErasedCaller, ErasedPost, ErasedPre, Step};
 pub(crate) use processor::{ErasedGlobalPost, ErasedGlobalPre};
 pub use state::RequestState;
 
+// A way to sign in, among those it is tried with.
+pub(crate) struct SignIn {
+    pub(crate) authenticator: Arc<dyn DynAuthenticator>,
+    // The sign-in cookie, tried beside tokens: an `Authorization` header leaves the request to
+    // its token.
+    pub(crate) yields_to_tokens: bool,
+}
+
+impl SignIn {
+    fn applies(&self, head: &RequestHead) -> bool {
+        !(self.yields_to_tokens && head.headers.contains_key(AUTHORIZATION))
+            && self.authenticator.applies(head)
+    }
+}
+
 pub(crate) struct Runtime {
     pub(crate) services: Services,
-    pub(crate) authenticators: Vec<Arc<dyn DynAuthenticator>>,
-    // What a 401 says in `WWW-Authenticate`.
-    pub(crate) challenges: Vec<HeaderValue>,
+    // Every way there is. An endpoint may take fewer.
+    pub(crate) sign_in: Vec<SignIn>,
+    // Under `RefreshTokens::sign_out_at_once`: they know which sign-ins have ended.
+    pub(crate) sign_ins: Option<Tokens>,
     pub(crate) accounts: Option<Arc<dyn Accounts>>,
     pub(crate) callers: Vec<Arc<dyn ErasedCaller>>,
     pub(crate) error_maps: ErrorMaps,
@@ -77,6 +95,9 @@ pub(crate) struct EndpointState {
     pub(crate) meta: Arc<EndpointMeta>,
     pub(crate) runtime: Arc<Runtime>,
     pub(crate) handler: Arc<dyn Run>,
+    pub(crate) sign_in: Vec<SignIn>,
+    // What a 401 says in `WWW-Authenticate`.
+    pub(crate) challenges: Vec<HeaderValue>,
     pub(crate) before: Vec<Arc<dyn DynBeforeAuth>>,
     pub(crate) around: Vec<Arc<dyn DynAround>>,
     pub(crate) finishers: Vec<Arc<dyn Finisher>>,
@@ -131,7 +152,7 @@ pub(crate) async fn serve(state: Arc<EndpointState>, request: Request) -> Respon
 
     if reply.status() == StatusCode::UNAUTHORIZED && !reply.headers().contains_key(WWW_AUTHENTICATE)
     {
-        for challenge in &state.runtime.challenges {
+        for challenge in &state.challenges {
             reply
                 .headers_mut()
                 .append(WWW_AUTHENTICATE, challenge.clone());
@@ -199,18 +220,20 @@ async fn sign_in(
     state: &EndpointState,
     head: &RequestHead,
 ) -> Result<Option<Arc<Principal>>, ApiError> {
-    let authenticator = state
-        .runtime
-        .authenticators
-        .iter()
-        .find(|a| a.applies(head));
+    // The caller of `TestApp::as_user` is taken everywhere, whatever their credential is.
+    let given = head.extensions.get::<TakenAsGiven>().is_some();
+    let ways = if given {
+        &state.runtime.sign_in
+    } else {
+        &state.sign_in
+    };
+    let authenticator = ways.iter().find(|way| way.applies(head));
+    let authenticator = authenticator.map(|way| &way.authenticator);
     let mut principal = match authenticator {
         Some(authenticator) => authenticator.authenticate(head).await?,
         None => None,
     };
-    if head.extensions.get::<TakenAsGiven>().is_none()
-        && let Some(who) = principal.take()
-    {
+    if !given && let Some(who) = principal.take() {
         let of_users = authenticator.is_some_and(|a| a.signs_in_users());
         principal = complete(state, head, who, of_users).await?;
     }
@@ -230,10 +253,17 @@ async fn sign_in(
 async fn complete(
     state: &EndpointState,
     head: &RequestHead,
-    credential: Principal,
+    mut credential: Principal,
     of_users: bool,
 ) -> Result<Option<Principal>, ApiError> {
     let runtime = &state.runtime;
+    // Off in any case: two tokens of one caller differ in it, and nobody else has a use for it.
+    if let Some(claim) = credential.claims.remove(SIGN_IN_CLAIM)
+        && let Some(sign_ins) = &runtime.sign_ins
+        && !sign_ins.goes_on(&claim, credential.id()).await?
+    {
+        return Ok(None);
+    }
     let as_credential = (!runtime.callers.is_empty()).then(|| credential.clone());
     // A token or cookie says what its account was allowed when it was made.
     let mut who = match &runtime.accounts {

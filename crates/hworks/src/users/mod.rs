@@ -522,7 +522,9 @@ impl App {
     ///
     /// It costs one read by primary key for each request that carries a valid token or cookie.
     /// A request or an event stream that has begun goes on. A new password and a sign-out do not
-    /// end the access tokens and cookies that are out: keep their lifetimes short.
+    /// end the sign-in cookies that are out, and the access tokens only under
+    /// [`RefreshTokens::sign_out_at_once`](crate::RefreshTokens::sign_out_at_once): keep the
+    /// lifetimes of the others short.
     pub fn users<E>(mut self) -> Self
     where
         E: UserEntity,

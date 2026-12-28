@@ -152,7 +152,7 @@ cargo hworks client typescript --out web/api.ts
 | Request binding | Fills one struct from the route, query string, headers, token claims and a JSON or form body | `#[request]`, `#[query]`, `#[header("..")]`, `#[claim("..")]` |
 | Validation | Checks rules on fields before `handle` runs | `#[validate(..)]` |
 | Responses and errors | Typed responses; errors as problem details (`application/problem+json`), or in a shape of your own | `#[response]`, `Created`, `Accepted`, `NoContent`, `ApiError`, `App::map_error`, `App::error_body` |
-| Sign-in | JWT bearer tokens, encrypted sign-in cookies, rotating refresh tokens, or your own scheme | `App::jwt`, `App::cookie_auth`, `App::refresh_tokens`, `App::authenticator` |
+| Sign-in | JWT bearer tokens, encrypted sign-in cookies, rotating refresh tokens, or your own scheme, and which of them an endpoint takes | `App::jwt`, `App::cookie_auth`, `App::refresh_tokens`, `App::authenticator`, `Config::sign_in_by` |
 | User store | Accounts in a table of your own, with argon2id password hashing, sign-in, refresh, roles and disabling; takes the bcrypt hashes of an older application | `App::users`, `Users`, `UserEntity`, `Passwords` |
 | Tokens of your own | Random tokens for sessions, API keys and links, and the hash to store and find them by | `RandomToken`, `TokenHash` |
 | Authorization | Roles, permissions and policy functions on each endpoint | `c.roles`, `c.permissions`, `c.policy`, `Principal` |
@@ -316,6 +316,7 @@ impl Endpoint for CloseAccount {
 
 - Prefixes, tags, documented responses, processors and access rules add up. An endpoint can add an access rule to those of its group, and cannot lift one: `allow_anonymous()` in a group with a rule stops the application from starting.
 - `allow_anonymous()` in a group opens every member to everyone. A member closes itself again with an access rule, or with `require_sign_in()` when any signed-in caller will do, and the others stay open.
+- When a group and its member both call `sign_in_by`, only the ways to sign in that both name are left.
 - Of any other setting, such as `throttle`, `max_body` or `version`, the endpoint's own value counts, then that of the innermost group. It does not matter where in `configure` the group is named.
 - A group joins another one with `c.group` in its own `configure`. The pre-processors of the outer one run first, and its post-processors last.
 - A rate limit counts for each endpoint by itself, not for the group together.
@@ -418,7 +419,82 @@ impl Endpoint for Login {
 }
 ```
 
-`cargo hworks make auth` writes all of this, with endpoints to register, refresh, sign out, change the password and read your own account.
+`cargo hworks make auth` writes all of this, with endpoints to register, refresh, sign out on one device or on all, change the password and read your own account.
+
+An access token goes on working until it expires, also after a sign-out. To end it together with its sign-in, call `sign_out_at_once`, as `make auth` does:
+
+```rust
+RefreshTokens::new()
+    .access_valid_for(Duration::from_secs(15 * 60))
+    .refresh_valid_for(Duration::from_secs(7 * 24 * 60 * 60))
+    .sign_out_at_once()
+```
+
+`tokens.end_sign_in(&request)` ends the one sign-in that a refresh token is of, which is signing out on this device, and `tokens.revoke(user_id)` ends all of the user's. HWorks then looks the sign-in up for each request with a token, one read by an index. An event stream that is open goes on, and so does a sign-in cookie, which is not kept anywhere.
+
+### API keys beside tokens
+
+An application can sign callers in in several ways, and an endpoint says which it takes. Here partners send a key, and reach only the endpoints made for them. `api_key` is an ordinary SeaORM entity with a unique `token_hash: TokenHash`.
+
+```rust
+use hworks::prelude::*;
+use hworks::{Authenticator, RequestHead, SignInScheme, TokenHash};
+
+use crate::entities::api_key;
+
+pub struct ApiKeys {
+    db: Db,
+}
+
+impl Authenticator for ApiKeys {
+    const HEADER: &'static str = "x-api-key";
+    // A key opens an endpoint only when that names `ApiKeys`.
+    const ONLY_WHERE_NAMED: bool = true;
+
+    fn scheme(&self) -> SignInScheme {
+        SignInScheme::Custom("api-key".into())
+    }
+
+    fn applies(&self, head: &RequestHead) -> bool {
+        head.headers.contains_key(Self::HEADER)
+    }
+
+    async fn authenticate(&self, head: &RequestHead) -> Result<Option<Principal>> {
+        let key = head.headers.get(Self::HEADER);
+        let Some(key) = key.and_then(|key| key.to_str().ok()) else {
+            return Ok(None);
+        };
+        let row = api_key::Entity::find()
+            .filter(api_key::Column::TokenHash.eq(TokenHash::of(key)))
+            .one(&self.db)
+            .await?;
+        Ok(row.map(|row| Principal::new(format!("partner-{}", row.partner_id))))
+    }
+}
+
+pub struct Partners;
+
+impl EndpointGroup for Partners {
+    fn configure<E: Endpoint>(c: &mut Config<E>) {
+        c.prefix("/partners").sign_in_by::<ApiKeys>();
+    }
+}
+
+pub fn app() -> App {
+    App::new()
+        .database(Env("DATABASE_URL"))
+        .jwt(Jwt::hs256(Env("JWT_SECRET")))
+        .authenticator_with(SignInScheme::Custom("api-key".into()), |startup| {
+            Ok(ApiKeys { db: startup.get()? })
+        })
+}
+```
+
+- An endpoint that names nothing takes every way to sign in that is not `ONLY_WHERE_NAMED`. A new endpoint is therefore closed to the partners until it says otherwise.
+- Call `sign_in_by` again to take another kind too: `c.sign_in_by::<Jwt>().sign_in_by::<ApiKeys>()`. `Jwt` and `CookieAuth` stand for the built-in ones.
+- A credential of a kind that the endpoint does not take counts for nothing, also beside one that it takes.
+- The OpenAPI document lists for each endpoint what it takes, and the TypeScript client sends nothing else.
+- The application does not start when an endpoint names a way to sign in that it does not have, or when none is left.
 
 ### Callers who work in several organisations
 
@@ -703,6 +779,17 @@ App::new().jobs(JobSettings::new().retry_after_crash(Duration::from_secs(60)))
 
 An instance that cannot reach the database for about that long stops its running jobs, and they are run again.
 
+A job that fails is tried again after a second, then after twice as long each time, up to five minutes. A command can have waits of its own, such as for a service that asks to be left alone for a while:
+
+```rust
+let minutes = |count: u64| Duration::from_secs(count * 60);
+App::new().jobs(
+    JobSettings::new().retry_waits_for::<SendReceipt>([minutes(1), minutes(10), minutes(60)]),
+)
+```
+
+The last wait is repeated until the job expires. That is four hours after it was queued, plus the time of the waits given here, unless `JobOptions::expire_after` says when.
+
 ### An event and its handler
 
 ```rust
@@ -832,6 +919,8 @@ The `Cache` service also keeps values of your own, with `get`, `set`, `get_or_se
 - A change of password, role or address through `Users`, and disabling or deleting an account, ends the account's refresh tokens.
 - A refresh token works once. When a used one comes back, the sign-in it belongs to ends, and the account's others stay. For ten seconds after its renewal the token used last is only refused, because a client may send a refresh twice.
 - A sign-in goes on for as long as its client renews the tokens, unless `RefreshTokens::sign_in_valid_for` sets when it ends, as `make auth` does: 90 days.
+- With `RefreshTokens::sign_out_at_once`, which `make auth` sets, a sign-out, a new password and `Tokens::revoke` count for the access tokens from the next request on.
+- An API key or another credential of your own opens only the endpoints that name it, when its `Authenticator` is `ONLY_WHERE_NAMED`.
 - With `App::users`, which `make auth` sets up, the caller's account is read for every request with a token or sign-in cookie. Disabling or deleting an account, or changing its role, counts from the next request on.
 - CORS is off until `App::cors` is called. It has to name an origin or call `allow_any_origin()`, and credentials cannot be allowed for any origin.
 - A stored response is given only to the caller it was made for, with the same roles, permissions and claims, unless the endpoint says `shared()`. Callers who are not signed in share one. Sign-in, the access check, rate limits, validation and pre-processors run on a hit too.
@@ -863,7 +952,7 @@ Tests that need a database server or Node are marked `ignore` and do not run by 
 - `serve` speaks plain HTTP/1.1 unless `App::tls` gives it a certificate. Put a reverse proxy in front for TLS without it, and for HTTP/2.
 - Rate limits and the cache are kept in memory, in each instance; `App::cache_storage` takes a shared store for the cache. Without a database, jobs, refresh tokens and idempotency records are in memory too, and lost on restart. When large answers of idempotent endpoints fill that memory, a retry is told that the request was completed, without its answer.
 - Limits for each client address, and the shares of callers who are not signed in, need the address of the client: behind a reverse proxy call `App::trust_forwarded_for()`, or all clients count as one.
-- A new password or a sign-out does not end the access tokens and sign-in cookies already issued. Keep their lifetimes short.
+- A new password or a sign-out does not end the sign-in cookies already issued. Nor does it end the access tokens without `RefreshTokens::sign_out_at_once`. Keep their lifetimes short.
 - Cookie sign-in relies on `SameSite=Lax`; there is no CSRF token. A front end on another site needs bearer tokens.
 - HWorks sends no mail: e-mail verification and password reset are yours to build.
 

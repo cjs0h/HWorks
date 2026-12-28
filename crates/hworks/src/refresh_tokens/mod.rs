@@ -11,9 +11,11 @@ use std::time::Duration;
 
 use aws_lc_rs::{digest, rand};
 use axum::http::{HeaderValue, StatusCode, header};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::app::{App, Model, Phase};
 use crate::auth::{Jwt, Principal, RequestHead, SignInScheme};
@@ -31,6 +33,7 @@ pub struct RefreshTokens {
     access: Option<Duration>,
     refresh: Option<Duration>,
     sign_in: Option<Duration>,
+    at_once: bool,
 }
 
 impl RefreshTokens {
@@ -52,6 +55,20 @@ impl RefreshTokens {
     /// it a client that goes on renewing them stays signed in for good.
     pub fn sign_in_valid_for(mut self, lifetime: Duration) -> Self {
         self.sign_in = Some(lifetime);
+        self
+    }
+
+    /// Ends the access tokens of a sign-in together with it, so that signing out, a new password
+    /// and `Tokens::revoke` count from the next request. Without it an access token that is out
+    /// goes on working until it expires.
+    ///
+    /// Each request with a token then looks its sign-in up, which is one read by an index. Without
+    /// a database the sign-ins are in the memory of one instance: after a restart, or at another
+    /// instance, the tokens are refused. Tokens issued before this was set pass until they expire,
+    /// and so do those that [`Jwt::issue`] makes. An event stream that is open stays open, and
+    /// another application that takes the same tokens does not know which sign-ins have ended.
+    pub fn sign_out_at_once(mut self) -> Self {
+        self.at_once = true;
         self
     }
 }
@@ -80,14 +97,15 @@ pub(crate) fn install(app: App) -> App {
         .own_table::<database::entity::Entity>(|_| true)
         .service(Enabled);
     app.provide(Phase::BeforeServices, |startup| async move {
-        let (access, refresh) = startup
+        let (access, refresh, at_once) = startup
             .model()
             .extensions()
             .get::<RefreshTokens>()
             .and_then(|settings| {
                 let token = settings.refresh?;
                 let sign_in = settings.sign_in;
-                Some((settings.access?, Lifetime { token, sign_in }))
+                let refresh = Lifetime { token, sign_in };
+                Some((settings.access?, refresh, settings.at_once))
             })
             .ok_or("App::refresh_tokens needs both lifetimes")?;
         Ok(Tokens {
@@ -95,6 +113,7 @@ pub(crate) fn install(app: App) -> App {
             store: store(&startup)?,
             access,
             refresh,
+            at_once,
         })
     })
     .background(|startup| async move {
@@ -171,7 +190,12 @@ pub struct Tokens {
     store: Arc<dyn TokenStore>,
     access: Duration,
     refresh: Lifetime,
+    at_once: bool,
 }
+
+// Which sign-in an access token is of: the hash of its family, as the store has it. The pipeline
+// takes it off the caller, so that nothing else sees it.
+pub(crate) const SIGN_IN_CLAIM: &str = "hworks_sign_in";
 
 // What the database's column holds. MySQL outside strict mode would cut a longer id to this,
 // making two users one, so every store refuses it alike.
@@ -244,6 +268,36 @@ impl Tokens {
         Ok(true)
     }
 
+    /// Ends the one sign-in that the request holds a refresh token of, and leaves the user's
+    /// others: signing out on this device. Any token of the sign-in will do, also one that has
+    /// been renewed since. False if there is no such sign-in, or it is over.
+    ///
+    /// Its access tokens end with it under [`RefreshTokens::sign_out_at_once`], and otherwise when
+    /// they expire.
+    pub async fn end_sign_in(&self, request: &TokenRequest) -> Result<bool, ApiError> {
+        if request.user_id.len() > MAX_USER_ID {
+            return Ok(false);
+        }
+        let of = hashes(&request.refresh_token);
+        self.store.end(of, &request.user_id).await
+    }
+
+    pub(crate) fn at_once(&self) -> bool {
+        self.at_once
+    }
+
+    // Whether the sign-in that an access token of this user names in `SIGN_IN_CLAIM` goes on.
+    pub(crate) async fn goes_on(&self, claim: &Value, user_id: &str) -> Result<bool, ApiError> {
+        let family = claim
+            .as_str()
+            .and_then(|claim| URL_SAFE_NO_PAD.decode(claim).ok())
+            .and_then(|family| TokenHash::try_from(family).ok());
+        match family {
+            Some(family) if user_id.len() <= MAX_USER_ID => self.store.lives(family, user_id).await,
+            _ => Ok(false),
+        }
+    }
+
     pub async fn revoke(&self, user_id: &str) -> Result<(), ApiError> {
         check_id(user_id)?;
         self.store.revoke(user_id).await
@@ -264,17 +318,26 @@ impl Tokens {
         family: &str,
         lifetime: Duration,
     ) -> Result<(TokenPair, Hashes), ApiError> {
-        let access_token = self.jwt.issue(principal, self.access)?;
         let mut random = [0u8; 32];
         rand::fill(&mut random).map_err(ApiError::internal)?;
         let mut refresh_token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
         refresh_token.replace_range(..family.len(), family);
         let hashes = hashes(&refresh_token);
+        // A principal read from another token may still have the claim.
+        let mut principal = principal.clone();
+        principal.claims.remove(SIGN_IN_CLAIM);
+        let mut access = self.access;
+        if self.at_once {
+            principal = principal.claim(SIGN_IN_CLAIM, URL_SAFE_NO_PAD.encode(hashes.family));
+            // It would be refused from then on, whatever it says of itself.
+            access = access.min(lifetime);
+        }
+        let access_token = self.jwt.issue(&principal, access)?;
         let pair = TokenPair {
-            user_id: principal.id().to_owned(),
+            user_id: principal.id,
             access_token,
             refresh_token,
-            access_expires_in: self.access.as_secs(),
+            access_expires_in: access.as_secs(),
             refresh_expires_in: lifetime.as_secs(),
         };
         Ok((pair, hashes))

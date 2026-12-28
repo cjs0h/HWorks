@@ -4,6 +4,7 @@ use hworks::prelude::*;
 
 pub mod login;
 pub mod logout;
+pub mod logout_all;
 pub mod me;
 pub mod password;
 pub mod refresh;
@@ -17,4 +18,6 @@ pub fn refresh_tokens() -> RefreshTokens {
         .access_valid_for(Duration::from_secs(15 * 60))
         .refresh_valid_for(Duration::from_secs(7 * 24 * 60 * 60))
         .sign_in_valid_for(Duration::from_secs(90 * 24 * 60 * 60))
+        // Looks the sign-in up for each request with a token.
+        .sign_out_at_once()
 }

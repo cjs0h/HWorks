@@ -1,9 +1,24 @@
+use std::any::{TypeId, type_name};
 use std::fmt;
 use std::sync::Arc;
 
-use super::Principal;
+use super::{Authenticator, Principal};
+use crate::services::walk::short_name;
 
 pub(crate) type Policy = Arc<dyn Fn(&Principal) -> bool + Send + Sync>;
+
+// An `Authenticator` that `sign_in_by` names.
+#[derive(Clone, Copy)]
+pub(crate) struct Named {
+    pub(crate) id: TypeId,
+    type_name: &'static str,
+}
+
+impl Named {
+    pub(crate) fn name(&self) -> String {
+        short_name(self.type_name)
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct Access {
@@ -11,6 +26,8 @@ pub struct Access {
     // Asked for by name. Without it a caller who is not signed in is refused too, but an inner
     // group or an endpoint can still say `allow_anonymous()`.
     pub(crate) sign_in: bool,
+    // The only ways to sign in here. `None` takes every one that does not ask to be named.
+    pub(crate) sign_in_by: Option<Vec<Named>>,
     // Every name that some rule lists, which is not enough to decide access.
     pub(crate) roles: Option<Vec<String>>,
     pub(crate) permissions: Option<Vec<String>>,
@@ -41,6 +58,18 @@ impl Access {
         &self.permission_rules
     }
 
+    // Any one of those named on the same endpoint or group will do.
+    pub(crate) fn sign_in_by<A: Authenticator>(&mut self) {
+        let named = Named {
+            id: TypeId::of::<A>(),
+            type_name: type_name::<A>(),
+        };
+        let all = self.sign_in_by.get_or_insert_default();
+        if !all.iter().any(|other| other.id == named.id) {
+            all.push(named);
+        }
+    }
+
     pub(crate) fn require_roles(&mut self, any_of: Vec<String>) {
         add(&mut self.roles, &mut self.role_rules, any_of);
     }
@@ -58,6 +87,13 @@ impl Access {
         }
         self.anonymous |= inner.anonymous;
         self.sign_in |= inner.sign_in;
+        self.sign_in_by = match (self.sign_in_by.take(), inner.sign_in_by) {
+            (Some(mut outer), Some(inner)) => {
+                outer.retain(|named| inner.iter().any(|other| other.id == named.id));
+                Some(outer)
+            }
+            (outer, inner) => outer.or(inner),
+        };
         for any_of in inner.role_rules {
             self.require_roles(any_of);
         }
@@ -72,7 +108,7 @@ impl Access {
     }
 
     pub(crate) fn has_rules(&self) -> bool {
-        self.sign_in || self.names_callers()
+        self.sign_in || self.sign_in_by.is_some() || self.names_callers()
     }
 
     // Whether being signed in is not enough.
@@ -91,6 +127,11 @@ impl Access {
             && self.policies.iter().all(|policy| policy(principal))
     }
 
+    pub(crate) fn sign_in_by_names(&self) -> Option<Vec<String>> {
+        let named = self.sign_in_by.as_ref()?;
+        Some(named.iter().map(Named::name).collect())
+    }
+
     pub fn describe(&self) -> String {
         if self.anonymous {
             return "anonymous".to_owned();
@@ -102,6 +143,9 @@ impl Access {
         rules.extend(self.permission_rules.iter().map(listed("permissions")));
         if self.has_policy() {
             rules.push("policy".to_owned());
+        }
+        if let Some(by) = self.sign_in_by_names() {
+            rules.insert(0, format!("signed in by {}", by.join(" or ")));
         }
         if rules.is_empty() {
             "signed in".to_owned()

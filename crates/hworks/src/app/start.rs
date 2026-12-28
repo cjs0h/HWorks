@@ -12,13 +12,15 @@ use axum::routing::{MethodFilter, on};
 use super::listen::Limits;
 use super::{Assembled, Model, Queued, StartStep, Wrapper, command, with_method_fallback};
 use crate::auth::{DynAuthenticator, Jwt, SignInScheme};
+use crate::cookie_auth::CookieAuth;
 use crate::cors::Cors;
 use crate::endpoint::EndpointMeta;
 use crate::errors::{ErrorFormat, StartupError};
 use crate::log;
 use crate::pipeline::{
-    self, Arriving, BodyLimit, DEFAULT_BODY_LIMIT, EndpointState, Order, Runtime,
+    self, Arriving, BodyLimit, DEFAULT_BODY_LIMIT, EndpointState, Order, Runtime, SignIn,
 };
+use crate::refresh_tokens::Tokens;
 use crate::services::walk::short_name;
 use crate::services::{Registry, Services, Startup, Tasks};
 
@@ -169,6 +171,23 @@ fn challenge(
     })
 }
 
+// The ways to sign in numbered `these`, in the order they are tried.
+fn sign_in(
+    model: &Model,
+    authenticators: &[Arc<dyn DynAuthenticator>],
+    these: impl Iterator<Item = usize> + Clone,
+) -> Vec<SignIn> {
+    let tokens = these
+        .clone()
+        .any(|at| model.sign_in()[at] == SignInScheme::Bearer);
+    these
+        .map(|at| SignIn {
+            authenticator: authenticators[at].clone(),
+            yields_to_tokens: tokens && model.ways[at].id == TypeId::of::<CookieAuth>(),
+        })
+        .collect()
+}
+
 async fn build(
     (_, name, factory): (TypeId, &'static str, StartStep),
     startup: &Startup,
@@ -274,12 +293,12 @@ impl Assembled {
         let mut authenticators: Vec<Arc<dyn DynAuthenticator>> = Vec::new();
         let mut challenges = Vec::new();
         if let Some(jwt) = jwt {
-            challenges.extend(challenge(&SignInScheme::Bearer, &jwt)?);
+            challenges.push(challenge(&SignInScheme::Bearer, &jwt)?);
             authenticators.push(Arc::new(jwt));
         }
-        for (scheme, make) in app.authenticators {
+        for (scheme, _, make) in app.authenticators {
             let authenticator = make(&startup)?;
-            challenges.extend(challenge(&scheme, &*authenticator)?);
+            challenges.push(challenge(&scheme, &*authenticator)?);
             authenticators.push(authenticator);
         }
 
@@ -319,8 +338,8 @@ impl Assembled {
             limits: model.extensions().get().cloned().unwrap_or_default(),
             arriving,
             services: startup.services(),
-            authenticators,
-            challenges,
+            sign_in: sign_in(&model, &authenticators, 0..authenticators.len()),
+            sign_ins: startup.get::<Tokens>().ok().filter(Tokens::at_once),
             accounts,
             callers: app.callers,
             error_maps: app.error_maps,
@@ -345,7 +364,13 @@ impl Assembled {
             let filter = MethodFilter::try_from(meta.method.clone())
                 .map_err(|e| StartupError::new(e.to_string()))?;
             let path = meta.path.clone();
+            let taken: Vec<usize> = model.sign_in_at(&meta.access).collect();
             let state = Arc::new(EndpointState {
+                sign_in: sign_in(&model, &authenticators, taken.iter().copied()),
+                challenges: taken
+                    .iter()
+                    .filter_map(|at| challenges[*at].clone())
+                    .collect(),
                 before: before.cloned().collect(),
                 finishers: finishers.cloned().collect(),
                 body_limit: body_limit(&meta),

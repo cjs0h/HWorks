@@ -24,12 +24,18 @@ pub enum SignInScheme {
     Custom(String),
 }
 
-// The first authenticator whose `applies` is true decides about a request.
+// Of those that an endpoint takes, the first whose `applies` is true decides about a request.
 pub trait Authenticator: Send + Sync + 'static {
     // The header a `Custom` scheme reads its credentials from, for the OpenAPI document and for
     // the `Vary` of cached responses. Left empty, the document says `authorization` and a
     // response that is not public says `Vary: *`.
     const HEADER: &'static str = "";
+
+    /// Whether this signs a caller in only where `Config::sign_in_by` names it. Anywhere else the
+    /// credential then counts for nothing, so an endpoint that forgets to say who it is for stays
+    /// closed to it. Set it for callers that are to reach a part of the application, as with API
+    /// keys.
+    const ONLY_WHERE_NAMED: bool = false;
 
     fn scheme(&self) -> SignInScheme;
 

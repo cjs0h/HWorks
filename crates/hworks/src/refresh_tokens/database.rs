@@ -182,6 +182,21 @@ impl DatabaseStore {
         Ok(())
     }
 
+    // By its key: one replaced since it was read is of the same sign-in still. False when there is
+    // none.
+    async fn remove_found(&self, record: Select<Entity>) -> Result<bool, ApiError> {
+        let Some(id) = self.id_of(record).await? else {
+            return Ok(false);
+        };
+        retried(|| Entity::delete_by_id(id).exec(&self.0)).await?;
+        Ok(true)
+    }
+
+    async fn id_of(&self, record: Select<Entity>) -> Result<Option<i64>, ApiError> {
+        let id = record.select_only().column(Column::Id).into_tuple();
+        Ok(id.one(&self.0).await?)
+    }
+
     // At most `BATCH` of them.
     pub(super) async fn expired(&self) -> Result<Vec<i64>, ApiError> {
         Ok(Entity::find()
@@ -336,21 +351,38 @@ impl TokenStore for DatabaseStore {
                     .add(Column::Previous.ne(token))
                     .add(long_ago(Column::ReplacedAt)),
             );
-            let record: Option<i64> = Entity::find()
-                .select_only()
-                .column(Column::Id)
+            let record = Entity::find()
                 .filter(Column::Family.eq(used.family.as_slice()))
                 .filter(Column::UserId.eq(user_id.as_bytes()))
-                .filter(Condition::any().add(its_own).add(older))
-                .into_tuple()
-                .one(&self.0)
-                .await?;
-            let Some(id) = record else {
-                return Ok(false);
-            };
-            // By its key: one replaced since it was read is of the same sign-in still.
-            retried(|| Entity::delete_by_id(id).exec(&self.0)).await?;
-            Ok(true)
+                .filter(Condition::any().add(its_own).add(older));
+            self.remove_found(record).await
+        })
+    }
+
+    fn end<'a>(&'a self, of: Hashes, user_id: &'a str) -> BoxFuture<'a, Result<bool, ApiError>> {
+        Box::pin(async move {
+            let its = Condition::any()
+                .add(Column::Family.eq(of.family.as_slice()))
+                .add(Column::Hash.eq(of.token.as_slice()));
+            let record = Entity::find()
+                .filter(its)
+                .filter(Column::UserId.eq(user_id.as_bytes()))
+                .filter(Expr::col(Column::ExpiresAt).gt(self.now()));
+            self.remove_found(record).await
+        })
+    }
+
+    fn lives<'a>(
+        &'a self,
+        family: TokenHash,
+        user_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, ApiError>> {
+        Box::pin(async move {
+            let record = Entity::find()
+                .filter(Column::Family.eq(family.as_slice()))
+                .filter(Column::UserId.eq(user_id.as_bytes()))
+                .filter(Expr::col(Column::ExpiresAt).gt(self.now()));
+            Ok(self.id_of(record).await?.is_some())
         })
     }
 

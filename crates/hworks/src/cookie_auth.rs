@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use aws_lc_rs::aead::{AES_256_GCM, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
 use aws_lc_rs::error::Unspecified;
 use aws_lc_rs::hkdf;
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, COOKIE, SET_COOKIE};
+use axum::http::header::{CACHE_CONTROL, COOKIE, SET_COOKIE};
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -29,9 +29,8 @@ pub struct CookieAuth {
     key: Setting,
     lifetime: Option<Duration>,
     secure: bool,
-    // Both are filled in when the application starts.
+    // Filled in when the application starts.
     sealer: Option<Arc<RandomizedNonceKey>>,
-    tokens: bool,
 }
 
 // What the cookie holds, encrypted.
@@ -51,7 +50,6 @@ impl CookieAuth {
             lifetime: None,
             secure: true,
             sealer: None,
-            tokens: false,
         }
     }
 
@@ -168,13 +166,12 @@ impl CookieAuth {
             .filter_map(move |pair| pair.trim_ascii().strip_prefix(name)?.strip_prefix(b"="))
     }
 
-    fn ready(mut self, key: &str, tokens: bool) -> Result<Self, String> {
+    fn ready(mut self, key: &str) -> Result<Self, String> {
         if let Some(problem) = too_short(key) {
             return Err(problem);
         }
         let sealer = derive(key).map_err(|_| "App::cookie_auth: the key could not be derived")?;
         self.sealer = Some(Arc::new(sealer));
-        self.tokens = tokens;
         Ok(self)
     }
 }
@@ -207,10 +204,8 @@ impl Authenticator for CookieAuth {
         SignInScheme::Cookie(self.name().to_owned())
     }
 
-    // With tokens on, an `Authorization` header leaves the request to its token.
     fn applies(&self, head: &RequestHead) -> bool {
-        !(self.tokens && head.headers.contains_key(AUTHORIZATION))
-            && self.values(head).next().is_some()
+        self.values(head).next().is_some()
     }
 
     async fn authenticate(&self, head: &RequestHead) -> Result<Option<Principal>, ApiError> {
@@ -265,8 +260,7 @@ impl App {
                 .get()
                 .ok_or("cookie sign-in has no settings")?;
             let key = startup.resolve(&cookies.key)?;
-            let tokens = startup.model().sign_in().contains(&SignInScheme::Bearer);
-            Ok(cookies.clone().ready(&key, tokens)?)
+            Ok(cookies.clone().ready(&key)?)
         })
         .authenticator_with(scheme, |startup| startup.get::<CookieAuth>())
         .check(|model, problems| {

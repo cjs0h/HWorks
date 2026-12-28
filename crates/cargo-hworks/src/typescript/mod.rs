@@ -7,6 +7,7 @@ use std::fmt;
 
 use serde_json::{Map, Value};
 
+pub use document::keep_tagged;
 use document::{Body, Encoding, Key, Location, Operation, Segment, Success};
 use names::{literal, pascal};
 use schema::{Field, Level, Ts, Types, interface, is_plain_object, ref_key};

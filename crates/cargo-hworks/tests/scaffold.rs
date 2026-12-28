@@ -833,6 +833,14 @@ impl EndpointGroup for Members {
     }
 }
 
+pub struct Keyed;
+
+impl EndpointGroup for Keyed {
+    fn configure<E: Endpoint>(c: &mut Config<E>) {
+        c.sign_in_by::<Jwt>();
+    }
+}
+
 pub struct Lobby;
 
 impl EndpointGroup for Lobby {
@@ -1044,6 +1052,10 @@ fn add_refuses_a_group_it_cannot_join() {
         (
             vec!["add", "a/b", "--in-group", "Members", "--anonymous"],
             "the group `Members` has an access rule",
+        ),
+        (
+            vec!["add", "a/b", "--in-group", "Keyed", "--anonymous"],
+            "the group `Keyed` has an access rule",
         ),
         (
             vec!["add", "a/b", "--in-group", "Shop", "--route", "/b/{shop}"],

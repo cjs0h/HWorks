@@ -67,3 +67,43 @@ fn failures_write_nothing() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("`cargo run` for `openapi` failed"));
     assert!(!out.exists());
 }
+
+#[test]
+fn a_client_can_be_of_some_tags_only() {
+    let directory = directory("cli-tags");
+    let document = directory.join("openapi.json");
+    fs::write(
+        &document,
+        r#"{ "openapi": "3.1.0", "paths": {
+            "/a": { "get": { "operationId": "GetA", "tags": ["One"], "responses": { "200": {} } } },
+            "/b": { "get": { "operationId": "GetB", "tags": ["Two"], "responses": { "200": {} } } },
+            "/c": { "get": { "operationId": "GetC", "tags": ["Three"], "responses": { "200": {} } } }
+        } }"#,
+    )
+    .unwrap();
+    let out = directory.join("api.ts");
+    let generate = |tags: &[&str]| {
+        let mut arguments = vec!["client", "typescript", "--from", document.to_str().unwrap()];
+        arguments.extend(["--out", out.to_str().unwrap()]);
+        arguments.extend(tags.iter().flat_map(|tag| ["--tag", tag]));
+        run(&arguments)
+    };
+
+    let output = generate(&["One", "Four"]);
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8_lossy(&output.stderr);
+    let expected = r#"error: no operation has the tag "Four": the tags are "One", "Three", "Two""#;
+    assert_eq!(error.trim_end(), expected);
+    assert!(!out.exists());
+
+    for (tags, expected) in [
+        (&["One"][..], [true, false, false]),
+        (&["One", "Two"], [true, true, false]),
+        (&[], [true, true, true]),
+    ] {
+        assert!(generate(tags).status.success());
+        let code = fs::read_to_string(&out).unwrap();
+        let found = ["getA(", "getB(", "getC("].map(|method| code.contains(method));
+        assert_eq!(found, expected, "{tags:?}");
+    }
+}

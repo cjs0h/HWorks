@@ -23,6 +23,10 @@ const FILES: &[(&[&str], &str)] = &[
         include_str!("templates/auth/logout.tmpl"),
     ),
     (
+        &["features", "auth", "logout_all"],
+        include_str!("templates/auth/logout_all.tmpl"),
+    ),
+    (
         &["features", "auth", "me"],
         include_str!("templates/auth/me.tmpl"),
     ),
@@ -315,7 +319,11 @@ mod tests {
         let request = &register[..register.find("pub struct RegisterResponse").unwrap()];
         assert!(!request.contains("role"), "{request}");
         assert!(request.contains("length(min = 8, max = 128)"));
-        assert!(!file("me").contains("allow_anonymous"));
+        for name in ["me", "logout_all"] {
+            assert!(!file(name).contains("allow_anonymous"), "{name}");
+        }
+        // Whoever is signed out is out at once.
+        assert!(file("mod").contains(".sign_out_at_once()"));
         // The environment alone gives the secret; a test module alone holds one as text.
         assert!(FOLDER.contains("#[cfg(test)]\nmod tests;"));
         for (path, text) in FILES.iter().chain(&[(&["mod"][..], FOLDER)]) {

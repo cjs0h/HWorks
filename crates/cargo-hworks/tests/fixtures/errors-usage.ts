@@ -10,6 +10,8 @@ export async function create(name: string): Promise<string> {
   } catch (error) {
     if (!(error instanceof ApiError)) throw error;
     const status: number = error.status;
+    const wait: string | null = error.headers.get("retry-after");
+    if (wait !== null) return `${status} in ${wait} s`;
     const body: ErrorBody | undefined = error.body;
     // @ts-expect-error an answer without JSON has no body
     error.body.error;

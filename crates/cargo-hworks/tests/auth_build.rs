@@ -347,6 +347,11 @@ fn the_running_accounts_log_no_secret_and_turn_a_flood_away() {
     let (status, second) = post("/auth/refresh", &renewal(&first));
     assert_eq!(status, 200, "{second}");
     assert_eq!(post("/auth/logout", &renewal(&second)).0, 204);
+    // The access tokens of that sign-in went with it, the one before the refresh too.
+    for pair in [&first, &second] {
+        let bearer = format!("Bearer {}", token(pair, "access_token"));
+        assert_eq!(server.ask("GET", "/auth/me", &bearer, &Value::Null).0, 401);
+    }
     assert_eq!(sign_out(&server, 1, &second), 204);
     assert_eq!(post("/auth/refresh", &renewal(&second)).0, 400);
 

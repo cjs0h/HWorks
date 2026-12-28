@@ -2,7 +2,7 @@ use axum::http::{Method, StatusCode};
 
 use super::group::Joined;
 use super::{Endpoint, VersionChoice};
-use crate::auth::{Access, Principal};
+use crate::auth::{Access, Authenticator, Principal};
 use crate::extensions::Extensions;
 use crate::pipeline::{ErasedPost, ErasedPre, PostProcessor, PreProcessor, Step};
 
@@ -77,6 +77,17 @@ impl<E: Endpoint> Config<E> {
     /// is for one inside a group with `allow_anonymous()`, and for a group that no member may open.
     pub fn require_sign_in(&mut self) -> &mut Self {
         self.access.sign_in = true;
+        self
+    }
+
+    /// Takes callers who sign in this way, and no others: a credential of another kind counts for
+    /// nothing here. Call it again for each further way that will do. `A` is what
+    /// `App::authenticator` was given, [`Jwt`](crate::Jwt) or [`CookieAuth`](crate::CookieAuth).
+    ///
+    /// Inside a group that names some too, only those that both name are left. The OpenAPI document
+    /// lists what is left, and a generated client sends nothing else.
+    pub fn sign_in_by<A: Authenticator>(&mut self) -> &mut Self {
+        self.access.sign_in_by::<A>();
         self
     }
 

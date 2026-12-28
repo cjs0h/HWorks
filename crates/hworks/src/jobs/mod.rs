@@ -35,6 +35,7 @@ use crate::services::walk::short_name;
 
 pub use id::JobId;
 pub use settings::{JobOptions, JobSettings};
+use settings::{Limits, Waits};
 use store::DynJobStore;
 pub use store::{Job, JobState, JobStore, NewJob};
 
@@ -81,16 +82,26 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Core {
+    fn limits(&self, name: &str) -> Option<&Limits> {
+        let mut all = self.settings.limits.iter();
+        all.find(|limits| limits.command.name == name)
+    }
+
+    fn waits(&self, name: &str) -> Option<&Waits> {
+        let mut all = self.settings.waits.iter();
+        all.find(|waits| waits.command.name == name)
+    }
+
     fn concurrency(&self, name: &str) -> usize {
-        let own = self.settings.limits.iter().find(|l| l.name == name);
-        own.map(|limits| limits.concurrency)
+        self.limits(name)
+            .map(|limits| limits.concurrency)
             .or(self.settings.max_concurrency)
             .unwrap_or(self.processors)
     }
 
     fn time_limit(&self, name: &str) -> Option<Duration> {
-        let own = self.settings.limits.iter().find(|l| l.name == name);
-        own.map(|limits| limits.time_limit)
+        self.limits(name)
+            .map(|limits| limits.time_limit)
             .or(self.settings.time_limit)
     }
 
@@ -105,11 +116,25 @@ impl Core {
         self.settings.size_limit.unwrap_or(SIZE_LIMIT)
     }
 
+    // How long a job of this command lasts when nobody says: long enough for every wait it has.
+    fn expiry(&self, name: &str) -> Duration {
+        let waits = self.waits(name).map(Waits::total);
+        EXPIRY.saturating_add(waits.unwrap_or_default())
+    }
+
+    // What production waits before a job that failed is due again.
+    fn backoff(&self, job: &Job) -> Duration {
+        match self.waits(&job.name) {
+            Some(waits) => waits.after(job.attempts),
+            None => worker::retry_delay(job.attempts),
+        }
+    }
+
     // Before a failed job is due again: at once in a `TestApp`, so that no test has to sleep.
-    fn delay(&self, attempts: u32) -> Duration {
+    fn delay(&self, job: &Job) -> Duration {
         match self.queued {
             Some(_) => Duration::ZERO,
-            None => worker::retry_delay(attempts),
+            None => self.backoff(job),
         }
     }
 
@@ -182,7 +207,9 @@ impl Jobs {
             )));
         }
         let run_after = options.run_after.unwrap_or_default();
-        let expire_after = options.expire_after.unwrap_or(EXPIRY);
+        let expire_after = options
+            .expire_after
+            .unwrap_or_else(|| self.core.expiry(name));
         if expire_after <= run_after {
             return Err(refuse(format!(
                 "a `{name}` job would expire before it may run: give JobOptions::expire_after \
@@ -343,20 +370,30 @@ fn check(model: &Model, problems: &mut Vec<String>) {
     }
     let commands = catalog(model).commands;
     for limits in &settings.limits {
-        let command = short_name(limits.command_type);
+        let command = short_name(limits.command.type_name);
         if limits.concurrency == 0 {
             problems.push(format!(
                 "App::jobs: limits_for::<{command}> gives a concurrency of 0, which would never \
                  run `{command}`: give it at least 1"
             ));
         }
-        if commands
-            .iter()
-            .any(|c| c.type_id == limits.command && c.streams)
-        {
+    }
+    for own in &settings.waits {
+        let command = short_name(own.command.type_name);
+        // The last one is waited again and again.
+        if own.waits.last().is_none_or(Duration::is_zero) {
             problems.push(format!(
-                "App::jobs: limits_for::<{command}>: `{command}` is a streaming command, which \
-                 cannot be queued: remove this limits_for"
+                "App::jobs: retry_waits_for::<{command}> gives no wait to go on with: end the \
+                 list with one that is longer than zero"
+            ));
+        }
+    }
+    for (target, call) in settings.targets() {
+        let command = short_name(target.type_name);
+        if commands.iter().any(|c| c.type_id == target.id && c.streams) {
+            problems.push(format!(
+                "App::jobs: {call}::<{command}>: `{command}` is a streaming command, which \
+                 cannot be queued: remove this {call}"
             ));
         }
     }
@@ -381,13 +418,13 @@ async fn when_started(startup: Startup) -> Result<(), BoxError> {
     }
     let problems: Vec<String> = settings
         .iter()
-        .flat_map(|settings| &settings.limits)
-        .filter(|limits| !(limits.handled)(&bus))
-        .map(|limits| {
-            let command = short_name(limits.command_type);
+        .flat_map(|settings| settings.targets())
+        .filter(|(target, _)| !(target.handled)(&bus))
+        .map(|(target, call)| {
+            let command = short_name(target.type_name);
             format!(
-                "App::jobs: limits_for::<{command}>: nothing handles `{command}`: add a \
-                 #[command_handler] for it, or remove this limits_for"
+                "App::jobs: {call}::<{command}>: nothing handles `{command}`: add a \
+                 #[command_handler] for it, or remove this {call}"
             )
         })
         .collect();

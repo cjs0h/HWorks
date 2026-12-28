@@ -63,10 +63,11 @@ fn refused(folder: &Path, arguments: &[&str], why: &str) {
     assert_eq!(disk(folder), before, "{arguments:?} changed the disk");
 }
 
-const CREATED: [&str; 9] = [
+const CREATED: [&str; 10] = [
     "src/entities/user.rs",
     "src/features/auth/login.rs",
     "src/features/auth/logout.rs",
+    "src/features/auth/logout_all.rs",
     "src/features/auth/me.rs",
     "src/features/auth/mod.rs",
     "src/features/auth/password.rs",

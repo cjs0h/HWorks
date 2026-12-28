@@ -82,13 +82,14 @@ impl TestApp {
 
     /// Calls as this principal, taken as given: with `App::users` too it needs no account, and
     /// has the roles it is given here. To test what a disabled or demoted user may do, send a
-    /// token of theirs with `request(..).header(..)`.
+    /// token of theirs with `request(..).header(..)`. The same goes for `Config::sign_in_by`: this
+    /// caller gets in whatever way to sign in the endpoint names.
     // The credential is signed here, once, and every call through the handle carries it, as
     // the calls of a client do.
     pub fn as_user(&self, principal: Principal) -> Self {
-        let mut authenticators = self.running.runtime.authenticators.iter();
+        let mut ways = self.running.runtime.sign_in.iter();
         Self {
-            signed_in: Some(authenticators.find_map(|a| a.test_header(&principal))),
+            signed_in: Some(ways.find_map(|way| way.authenticator.test_header(&principal))),
             ..self.clone()
         }
     }

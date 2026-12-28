@@ -84,6 +84,18 @@ pub(crate) trait TokenStore: Send + Sync {
         user_id: &'a str,
     ) -> BoxFuture<'a, Result<bool, ApiError>>;
 
+    // Deletes the user's record of the sign-in that the token of `of` is or was of, unless it has
+    // expired, whether or not it is redeeming. One that 0.1.0 wrote has no family, and is known by
+    // its own token alone. True if there was such a record.
+    fn end<'a>(&'a self, of: Hashes, user_id: &'a str) -> BoxFuture<'a, Result<bool, ApiError>>;
+
+    // Whether the user has a record of this family that has not expired. Changes nothing.
+    fn lives<'a>(
+        &'a self,
+        family: TokenHash,
+        user_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, ApiError>>;
+
     // Deletes the user's records, active and redeeming.
     fn revoke<'a>(&'a self, user_id: &'a str) -> BoxFuture<'a, Result<(), ApiError>>;
 
@@ -201,6 +213,16 @@ impl Held {
             self.remove(&hash);
         }
         Ok(())
+    }
+
+    // The user's record of this family, unless it has expired.
+    fn of_family(&self, family: &TokenHash, user_id: &str, now: i64) -> Option<TokenHash> {
+        let mut hashes = self.users.get(user_id)?.iter();
+        let found = hashes.find(|hash| {
+            let record = self.records.get(*hash);
+            record.is_some_and(|record| record.family == *family && record.expires_at > now)
+        });
+        found.copied()
     }
 
     fn remove(&mut self, hash: &TokenHash) -> Option<Record> {
@@ -372,6 +394,25 @@ impl TokenStore for MemoryStore {
             };
             held.remove(&ended);
             Ok(true)
+        })
+    }
+
+    fn end<'a>(&'a self, of: Hashes, user_id: &'a str) -> BoxFuture<'a, Result<bool, ApiError>> {
+        Box::pin(async move {
+            let (mut held, now) = self.held();
+            let found = held.of_family(&of.family, user_id, now);
+            Ok(found.is_some_and(|hash| held.remove(&hash).is_some()))
+        })
+    }
+
+    fn lives<'a>(
+        &'a self,
+        family: TokenHash,
+        user_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, ApiError>> {
+        Box::pin(async move {
+            let (held, now) = self.held();
+            Ok(held.of_family(&family, user_id, now).is_some())
         })
     }
 

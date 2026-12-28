@@ -57,8 +57,7 @@ pub(super) fn build(model: &Model, title: &str, version: &str, top: u32) -> (Val
         })
         .collect();
 
-    let schemes = security_schemes(model);
-    let signed_in: Vec<Value> = schemes.keys().map(|name| json!({ (name): [] })).collect();
+    let (schemes, names) = security_schemes(model);
     let of_callers = model.extensions().get::<CallerHeaders>();
     let of_callers = of_callers.map(|all| &all.0[..]).unwrap_or_default();
 
@@ -96,8 +95,16 @@ pub(super) fn build(model: &Model, title: &str, version: &str, top: u32) -> (Val
         );
         if endpoint.access.is_anonymous() {
             operation.insert("security".into(), json!([]));
-        } else if !signed_in.is_empty() {
-            operation.insert("security".into(), signed_in.clone().into());
+        } else {
+            let taken: Vec<&String> = model
+                .sign_in_at(&endpoint.access)
+                .map(|at| &names[at])
+                .collect();
+            let taken = schemes.keys().filter(|name| taken.contains(name));
+            let taken: Vec<Value> = taken.map(|name| json!({ (name): [] })).collect();
+            if !taken.is_empty() {
+                operation.insert("security".into(), taken.into());
+            }
         }
         // OpenAPI wants `{name}` to match the parameter, so a wildcard loses its `*`.
         let path = endpoint.path.replace("{*", "{");
@@ -492,9 +499,11 @@ fn answers(
         .collect()
 }
 
-fn security_schemes(model: &Model) -> Map<String, Value> {
+// Also the name of the one that each entry of `Model::sign_in` is.
+fn security_schemes(model: &Model) -> (Map<String, Value>, Vec<String>) {
     let headers = model.extensions().get::<SignInHeaders>();
     let mut schemes = Map::new();
+    let mut names = Vec::new();
     for scheme in model.sign_in() {
         let (name, scheme) = match scheme {
             SignInScheme::Bearer => ("bearer", json!({ "type": "http", "scheme": "bearer" })),
@@ -522,7 +531,8 @@ fn security_schemes(model: &Model) -> Map<String, Value> {
             number += 1;
             name = format!("{base}{number}");
         }
+        names.push(name.clone());
         schemes.insert(name, scheme);
     }
-    schemes
+    (schemes, names)
 }

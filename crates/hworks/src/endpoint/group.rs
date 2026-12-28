@@ -41,7 +41,8 @@ impl<E: Endpoint> Config<E> {
     ///
     /// - Prefixes, tags, documented responses, processors and access rules add up. An access rule
     ///   of a group can only be added to, never lifted. One of the endpoint, or of an inner group,
-    ///   closes what the group opened with `allow_anonymous()`.
+    ///   closes what the group opened with `allow_anonymous()`. Of the ways to sign in that two
+    ///   name with `sign_in_by`, those that both name are left.
     /// - Of any other setting the endpoint's own counts, then that of the innermost group.
     ///
     /// Of two calls, the first names the outer group. The pre-processors of an outer group run

@@ -13,7 +13,7 @@ impl Endpoint for Logout {
 
     fn configure(c: &mut Config<Self>) {
         c.post("/auth/logout")
-            .summary("Clear the cookie and end every refresh token");
+            .summary("Clear the cookie and end every token");
     }
 
     async fn handle(&self, _: ()) -> Result<SignedOut> {
@@ -24,6 +24,7 @@ impl Endpoint for Logout {
 
 #[cfg(test)]
 mod tests {
+    use hworks::http::Method;
     use hworks::prelude::*;
 
     use super::Logout;
@@ -32,7 +33,7 @@ mod tests {
     use crate::tests::{PASSWORD, member, register, start};
 
     #[tokio::test]
-    async fn clears_the_cookie_and_ends_the_refresh_tokens() {
+    async fn clears_the_cookie_and_ends_the_tokens() {
         let app = start().await;
         let user = register(&app, "ann@example.com").await;
         let tokens = app
@@ -42,10 +43,18 @@ mod tests {
             })
             .await
             .body();
+        let path = format!("/v1/users/{}", user.id);
+        let reads_itself = async || {
+            let request = app.request(Method::GET, &path);
+            let token = format!("Bearer {}", tokens.access_token);
+            request.header("authorization", token).send().await.status()
+        };
+        assert_eq!(reads_itself().await, 200);
 
         let res = app.as_user(member(user.id)).call::<Logout>(()).await;
         assert!(res.status().is_success(), "{}", res.text());
         assert!(res.header("set-cookie").unwrap().contains("Max-Age=0"));
+        assert_eq!(reads_itself().await, 401);
         let res = app
             .call::<RefreshToken>(TokenRequest {
                 user_id: tokens.user_id,

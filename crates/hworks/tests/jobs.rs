@@ -628,6 +628,67 @@ async fn a_failed_job_is_tried_again_after_a_growing_delay() {
 }
 
 #[tokio::test]
+async fn a_command_can_have_waits_of_its_own_and_the_last_one_goes_on() {
+    capture_logs();
+    let world = World::default();
+    // The other way round from the usual ones.
+    let waits = [2, 1].map(Duration::from_secs);
+    let settings = JobSettings::new()
+        .retry_waits_for::<Flaky>([Duration::from_secs(60)])
+        .retry_waits_for::<Flaky>(waits);
+    let running = serve(world.app().jobs(settings)).await;
+    let started = Instant::now();
+    let id = jobs_of(&running).enqueue(flaky(3)).await.unwrap();
+
+    let mut before = Duration::ZERO;
+    for (tries, wait) in [(2, 1900), (3, 900), (4, 900)] {
+        until(|| world.tries.count() == tries).await;
+        let waited = started.elapsed() - before;
+        assert!(waited >= Duration::from_millis(wait), "{tries}: {waited:?}");
+        before = started.elapsed();
+    }
+    running.shutdown().await;
+    let lines = logged(id);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    for (line, seconds) in lines.iter().zip([2, 1, 1]) {
+        let part = format!("tried again in {seconds} s");
+        assert!(line.contains(&part), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn waits_of_its_own_count_for_the_expiry_but_make_no_test_wait() {
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+    capture_logs();
+    let world = World::default();
+    let settings = JobSettings::new().retry_waits_for::<Flaky>([HOUR; 3]);
+    let app = TestApp::new(world.app().jobs(settings)).await;
+    let jobs = app.jobs();
+
+    // Four hours and the three of its waits, where another command has the four.
+    for (after, fits) in [(6, true), (8, false)] {
+        let options = JobOptions::new().run_after(HOUR * after);
+        let queued = jobs.enqueue_with(flaky(0), options).await;
+        assert_eq!(queued.is_ok(), fits, "{after}");
+    }
+    let options = JobOptions::new().run_after(HOUR * 6);
+    let other = jobs.enqueue_with(BuildReport { month: 1 }, options).await;
+    assert!(other.is_err());
+
+    let id = jobs.enqueue(flaky(1)).await.unwrap();
+    app.run_jobs().await;
+    app.run_jobs().await;
+    assert_eq!(jobs.result::<Flaky>(id).await.unwrap(), Some(2));
+
+    // What production would wait still says that this one has no time for another try.
+    let options = JobOptions::new().expire_after(HOUR / 2);
+    let id = jobs.enqueue_with(flaky(9), options).await.unwrap();
+    app.run_jobs().await;
+    let lines = logged(id);
+    assert!(lines[0].contains("kept as failed"), "{lines:?}");
+}
+
+#[tokio::test]
 async fn a_panic_is_a_failed_attempt() {
     capture_logs();
     let world = World::default();
@@ -1000,7 +1061,12 @@ fn settings_that_cannot_work_are_startup_problems() {
         .max_concurrency(0)
         .retry_after_crash(Duration::from_secs(29))
         .limits_for::<BuildReport>(0, Duration::from_secs(1))
-        .limits_for::<Numbers>(1, Duration::from_secs(1));
+        .limits_for::<Numbers>(1, Duration::from_secs(1))
+        .retry_waits_for::<BuildReport>([])
+        .retry_waits_for::<Flaky>([Duration::from_secs(1), Duration::ZERO])
+        // At once, and then after a while.
+        .retry_waits_for::<Slow>([Duration::ZERO, Duration::from_secs(1)])
+        .retry_waits_for::<Numbers>([Duration::MAX, Duration::MAX]);
     let assembled = World::default().app().jobs(settings).assemble();
     assert_eq!(
         assembled.problems(),
@@ -1011,8 +1077,14 @@ fn settings_that_cannot_work_are_startup_problems() {
              seconds to 24 hours",
             "App::jobs: limits_for::<BuildReport> gives a concurrency of 0, which would never \
              run `BuildReport`: give it at least 1",
+            "App::jobs: retry_waits_for::<BuildReport> gives no wait to go on with: end the \
+             list with one that is longer than zero",
+            "App::jobs: retry_waits_for::<Flaky> gives no wait to go on with: end the list with \
+             one that is longer than zero",
             "App::jobs: limits_for::<Numbers>: `Numbers` is a streaming command, which cannot \
              be queued: remove this limits_for",
+            "App::jobs: retry_waits_for::<Numbers>: `Numbers` is a streaming command, which \
+             cannot be queued: remove this retry_waits_for",
         ]
     );
 }
@@ -1033,9 +1105,12 @@ fn the_wait_after_a_crash_has_a_least_and_a_most() {
 }
 
 #[tokio::test]
-async fn limits_for_a_command_that_nothing_handles_are_a_startup_problem() {
+async fn settings_for_a_command_that_nothing_handles_are_a_startup_problem() {
     capture_logs();
+    let second = Duration::from_secs(1);
     let settings = JobSettings::new()
+        .retry_waits_for::<Unhandled>([second])
+        .retry_waits_for::<BuildReport>([second])
         .limits_for::<Unhandled>(1, Duration::from_secs(1))
         .limits_for::<BuildReport>(1, Duration::from_secs(1));
     let error = World::default()
@@ -1045,10 +1120,10 @@ async fn limits_for_a_command_that_nothing_handles_are_a_startup_problem() {
         .await
         .unwrap_err();
     let problems = error.to_string();
-    assert!(
-        problems.contains("limits_for::<Unhandled>: nothing handles `Unhandled`"),
-        "{problems}"
-    );
+    for call in ["limits_for", "retry_waits_for"] {
+        let problem = format!("App::jobs: {call}::<Unhandled>: nothing handles `Unhandled`");
+        assert!(problems.contains(&problem), "{problems}");
+    }
     assert!(problems.contains("#[command_handler]"), "{problems}");
     assert!(!problems.contains("BuildReport"), "{problems}");
 }

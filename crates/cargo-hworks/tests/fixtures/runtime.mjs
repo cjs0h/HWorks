@@ -109,6 +109,14 @@ reply = (outgoing) => {
 };
 await assert.rejects(client.health(), (error) => error.status === 502 && error.problem.status === 502);
 
+// What the answer said beside its body.
+reply = (outgoing) => {
+  outgoing.writeHead(429, { "content-type": "application/problem+json", "retry-after": "7" });
+  outgoing.end(JSON.stringify({ status: 429 }));
+};
+await assert.rejects(client.health(), (error) => error.headers.get("Retry-After") === "7");
+assert.equal(new ApiError(500, {}).headers.get("retry-after"), null);
+
 const shaped = createShapedClient({ baseUrl });
 const taken = { error: { code: "username_taken", message: "the username is taken" } };
 reply = json(taken, 409);
@@ -124,7 +132,11 @@ reply = (outgoing) => {
   outgoing.writeHead(502, { "content-type": "text/html" });
   outgoing.end("<h1>bad gateway</h1>");
 };
-await assert.rejects(shaped.health(), (error) => error.status === 502 && error.body === undefined);
+await assert.rejects(
+  shaped.health(),
+  (error) =>
+    error.status === 502 && error.body === undefined && error.headers.get("content-type") === "text/html",
+);
 
 const count = requests.length;
 for (const symbol of ["", ".", ".."]) {

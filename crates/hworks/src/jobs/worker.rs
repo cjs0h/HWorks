@@ -627,7 +627,7 @@ impl<'a> Run<'a> {
     async fn failed_try(&self, failure: &str) -> Result<bool> {
         let (id, store, what) = (self.job.id, &self.core.store, &self.what);
         // What production would wait, in a `TestApp` too.
-        let backoff = retry_delay(self.job.attempts);
+        let backoff = self.core.backoff(self.job);
         let expiring = store.fail_expiring(id, self.token, backoff);
         if self.core.ask(expiring).await? {
             log::error(&format!(
@@ -635,7 +635,7 @@ impl<'a> Run<'a> {
             ));
             return Ok(true);
         }
-        let delay = self.core.delay(self.job.attempts);
+        let delay = self.core.delay(self.job);
         let released = self.core.ask(store.release(id, self.token, delay)).await?;
         if released {
             let seconds = delay.as_secs();

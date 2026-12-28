@@ -17,7 +17,8 @@ pub fn app() -> App {
             RefreshTokens::new()
                 .access_valid_for(Duration::from_secs(5 * 60))
                 .refresh_valid_for(Duration::from_secs(4 * 60 * 60))
-                .sign_in_valid_for(Duration::from_secs(30 * 24 * 60 * 60)),
+                .sign_in_valid_for(Duration::from_secs(30 * 24 * 60 * 60))
+                .sign_out_at_once(),
         )
         .cookie_auth(CookieAuth::new(Env("COOKIE_KEY")).valid_for(Duration::from_secs(60 * 60)))
         .users::<user::Entity>()

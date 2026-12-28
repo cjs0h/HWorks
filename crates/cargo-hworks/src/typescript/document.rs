@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde_json::{Map, Value};
 
@@ -81,6 +81,69 @@ pub enum Success<'a> {
 
 const ANY: &Value = &Value::Bool(true);
 
+// Leaves only the operations that have one of `tags`, and the sign-in schemes that these take.
+pub fn keep_tagged(document: &mut Value, tags: &[String]) -> Result<(), Error> {
+    let paths = document.get("paths").and_then(Value::as_object);
+    let operations = paths
+        .into_iter()
+        .flat_map(Map::values)
+        .flat_map(|item| METHODS.iter().filter_map(|method| item.get(*method)));
+    let there: BTreeSet<&str> = operations.flat_map(tags_of).collect();
+    if let Some(unknown) = tags.iter().find(|tag| !there.contains(tag.as_str())) {
+        let there: Vec<String> = there.iter().map(|tag| format!("{tag:?}")).collect();
+        return Err(Error(if there.is_empty() {
+            format!("no operation has the tag {unknown:?}: none has any")
+        } else {
+            let there = there.join(", ");
+            format!("no operation has the tag {unknown:?}: the tags are {there}")
+        }));
+    }
+
+    let everywhere = document.get("security").cloned();
+    let mut taken = HashSet::new();
+    let paths = document.get_mut("paths").and_then(Value::as_object_mut);
+    for item in paths
+        .into_iter()
+        .flat_map(Map::values_mut)
+        .filter_map(Value::as_object_mut)
+    {
+        for method in METHODS {
+            let Some(operation) = item.get(*method) else {
+                continue;
+            };
+            if tags_of(operation).any(|tag| tags.iter().any(|wanted| wanted == tag)) {
+                let security = operation.get("security").or(everywhere.as_ref());
+                taken.extend(schemes_of(security).map(str::to_owned));
+            } else {
+                item.remove(*method);
+            }
+        }
+    }
+    let schemes = document
+        .pointer_mut("/components/securitySchemes")
+        .and_then(Value::as_object_mut);
+    if let Some(schemes) = schemes {
+        schemes.retain(|name, _| taken.contains(name));
+    }
+    Ok(())
+}
+
+fn tags_of(operation: &Value) -> impl Iterator<Item = &str> {
+    let tags = operation.get("tags").and_then(Value::as_array);
+    tags.into_iter().flatten().filter_map(Value::as_str)
+}
+
+// The names of the schemes that `security` accepts, any of them.
+fn schemes_of(security: Option<&Value>) -> impl Iterator<Item = &str> {
+    security
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .flat_map(Map::keys)
+        .map(String::as_str)
+}
+
 pub fn read<'a>(document: &'a Value, warnings: &mut Vec<String>) -> Result<Api<'a>, Error> {
     let version = document.get("openapi").and_then(Value::as_str);
     if !version.is_some_and(|version| version.starts_with("3.1")) {
@@ -138,14 +201,7 @@ pub fn read<'a>(document: &'a Value, warnings: &mut Vec<String>) -> Result<Api<'
             let security = operation
                 .get("security")
                 .or_else(|| document.get("security"));
-            let accepted: Vec<&str> = security
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_object)
-                .flat_map(Map::keys)
-                .map(String::as_str)
-                .collect();
+            let accepted: Vec<&str> = schemes_of(security).collect();
             let bearer = accepted.iter().any(|name| bearer_schemes.contains(name));
             let request_name = operation
                 .get("x-hworks-request")

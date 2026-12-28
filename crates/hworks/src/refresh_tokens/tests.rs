@@ -98,6 +98,18 @@ impl TokenStore for IgnoresCase {
         Box::pin(async move { self.0.end_if_used(used, &user_id.to_lowercase()).await })
     }
 
+    fn end<'a>(&'a self, of: Hashes, user_id: &'a str) -> BoxFuture<'a, Result<bool, ApiError>> {
+        Box::pin(async move { self.0.end(of, &user_id.to_lowercase()).await })
+    }
+
+    fn lives<'a>(
+        &'a self,
+        family: TokenHash,
+        user_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, ApiError>> {
+        Box::pin(async move { self.0.lives(family, &user_id.to_lowercase()).await })
+    }
+
     fn revoke<'a>(&'a self, user_id: &'a str) -> BoxFuture<'a, Result<(), ApiError>> {
         self.0.revoke(user_id)
     }
@@ -114,6 +126,7 @@ async fn a_renewal_names_the_user_as_stored() {
         store: Arc::new(IgnoresCase(MemoryStore::default())),
         access: Duration::from_secs(60),
         refresh: lasting(secs(60)),
+        at_once: false,
     };
     let pair = tokens.issue(&Principal::new("ann")).await.unwrap();
     let request = TokenRequest {
@@ -427,6 +440,43 @@ async fn ends_a_sign_in_on_time(store: &impl Aging) {
     assert!(begin(store, "jan", 8201).await, "the longest lifetimes");
 }
 
+// A sign-in goes on through its renewals, and `end` takes it and no other.
+async fn knows_which_sign_ins_go_on(store: &impl Aging) {
+    let lives = async |family: usize| store.lives(numbered(family), "kim").await.unwrap();
+    let end = async |n: usize, family: usize, user: &str| {
+        let ended = store.end(of_family(n, family), user).await;
+        ended.unwrap()
+    };
+    for n in [9000, 9100, 9200, 9300] {
+        save(store, "kim", n, HOUR).await;
+    }
+    assert!(!store.lives(numbered(9000), "KIM").await.unwrap());
+    assert!(!lives(9400).await, "never made");
+    assert!(begin(store, "kim", 9000).await);
+    assert!(lives(9000).await, "redeeming");
+    assert!(replace(store, 9000, 9001).await);
+    assert!(lives(9000).await, "renewed");
+
+    assert!(!end(9001, 9000, "KIM").await, "someone else's");
+    assert!(!end(9400, 9400, "kim").await, "never made");
+    // By a token that was replaced since, while the new one is redeemed, and by the only one.
+    assert!(begin(store, "kim", 9001).await);
+    assert!(end(9000, 9000, "kim").await);
+    assert!(!replace(store, 9001, 9002).await, "ended");
+    assert!(end(9100, 9100, "kim").await);
+    assert!(!end(9100, 9100, "kim").await, "already ended");
+    for (family, goes_on) in [(9000, false), (9100, false), (9200, true)] {
+        assert_eq!(lives(family).await, goes_on, "{family}");
+    }
+
+    store.age(HOUR).await;
+    assert!(!lives(9200).await, "expired");
+    assert!(!end(9200, 9200, "kim").await, "expired");
+    save(store, "kim", 9500, HOUR).await;
+    store.revoke("kim").await.unwrap();
+    assert!(!lives(9500).await, "revoked");
+}
+
 async fn keeps_the_contract(store: &impl Aging) {
     save(store, "eve", 1, HOUR).await;
     assert!(!replace(store, 1, 2).await, "not begun");
@@ -444,6 +494,7 @@ async fn keeps_the_contract(store: &impl Aging) {
     finds_live_records(store).await;
     ends_a_sign_in_whose_used_token_comes_back(store).await;
     ends_a_sign_in_on_time(store).await;
+    knows_which_sign_ins_go_on(store).await;
 }
 
 #[tokio::test]
@@ -519,6 +570,7 @@ async fn a_user_id_over_255_bytes_is_refused_before_anything_is_written() {
         store: memory.clone(),
         access: Duration::from_secs(60),
         refresh: lasting(secs(60)),
+        at_once: false,
     };
     // 256 bytes each, the second of 128 characters.
     for id in ["a".repeat(256), "\u{e9}".repeat(128)] {
@@ -533,6 +585,7 @@ async fn a_user_id_over_255_bytes_is_refused_before_anything_is_written() {
             refresh_token: "planted".into(),
         };
         assert!(tokens.redeem(&request).await.is_err());
+        assert!(!tokens.end_sign_in(&request).await.unwrap());
         memory.revoke(&request.user_id).await.unwrap();
     }
 }
@@ -606,13 +659,17 @@ mod in_a_database {
             db.execute(&index).await.unwrap();
         }
         let old = "5a".repeat(32);
-        let record = released::ActiveModel {
-            hash: Set(hash(&old).to_vec()),
+        let elsewhere = "a5".repeat(32);
+        let records = [&old, &elsewhere].map(|token| released::ActiveModel {
+            hash: Set(hash(token).to_vec()),
             user_id: Set("ann".into()),
             expires_at: Set(i64::MAX / 2),
             ..Default::default()
-        };
-        released::Entity::insert(record).exec(&db).await.unwrap();
+        });
+        released::Entity::insert_many(records)
+            .exec(&db)
+            .await
+            .unwrap();
 
         // As `serve` starts it.
         let start = |app: App| {
@@ -633,6 +690,9 @@ mod in_a_database {
             user_id: "ann".into(),
             refresh_token: token.into(),
         };
+        // Its family was not written down, so only the token itself tells which sign-in it is.
+        assert!(tokens.end_sign_in(&holding(&elsewhere)).await.unwrap());
+        assert!(tokens.redeem(&holding(&elsewhere)).await.is_err());
         let renewal = tokens.redeem(&holding(&old)).await.unwrap();
         let new = renewal.issue(&ann).await.unwrap().refresh_token;
         store.age(secs(11)).await;

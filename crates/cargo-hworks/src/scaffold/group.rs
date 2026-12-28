@@ -352,7 +352,7 @@ fn shared(
                     own.closed = true;
                     false
                 }
-                "require_sign_in" => {
+                "require_sign_in" | "sign_in_by" => {
                     own.closed = true;
                     true
                 }

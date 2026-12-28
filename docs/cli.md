@@ -113,7 +113,7 @@ cargo hworks make resource post title:string slug:string:unique 'body:text?' pub
 cargo hworks make auth
 ```
 
-This writes `src/entities/user.rs` and the endpoints `register`, `login`, `refresh`, `logout`, `me` and `password` with their tests in `src/features/auth/`. It adds `.refresh_tokens(..)` and `.users::<..>()` to `app()`.
+This writes `src/entities/user.rs` and the endpoints `register`, `login`, `refresh`, `logout`, `logout_all`, `me` and `password` with their tests in `src/features/auth/`. It adds `.refresh_tokens(..)` and `.users::<..>()` to `app()`.
 
 ### 4. Run it
 
@@ -886,7 +886,8 @@ cargo hworks make auth [--dry-run]
 | `POST /auth/register` | `email`, `password` (8 to 128 characters) | 5 a minute |
 | `POST /auth/login` | `email`, `password` | 10 a minute |
 | `POST /auth/refresh` | `refresh_token`, `user_id` | 60 a minute |
-| `POST /auth/logout` | `refresh_token`, `user_id` | 60 a minute |
+| `POST /auth/logout` | `refresh_token`, `user_id`; signs out on this device | 60 a minute |
+| `POST /auth/logout/all` | none; signed in; signs out on every device | none |
 | `GET /auth/me` | none; signed in | none |
 | `POST /auth/password` | `current_password`, `new_password` (8 to 128 characters); signed in | 5 a minute |
 
@@ -894,9 +895,11 @@ A new account has the role `user`; `UserEntity::principal` can add permissions a
 
 `.users::<..>()` reads the caller's account for every request with a token or sign-in cookie. A changed role, and a disabled or deleted account, count from the next request on. What depends on the request too, such as the role in the organisation that a header names, is for a [caller processor](#make-processor). Callers who are not in the table, such as another service, need an `Authenticator` of their own.
 
-`POST /auth/password` answers 204 and ends every session of the account, the caller's too: sign in again with the new password. Access tokens issued before stay valid until they expire, also after a sign-out.
+`POST /auth/password` answers 204 and ends every session of the account, the caller's too: sign in again with the new password.
 
-A refresh token works once. When a used one comes back, to `/auth/refresh` or `/auth/logout`, somebody else may hold the tokens of that sign-in, so it ends: its user signs in again, and the account's other sign-ins stay. For ten seconds after its renewal the token used last is only refused, because a client may send a refresh twice.
+A sign-out and a new password end the access tokens as well, from the next request on. For that `sign_out_at_once` in `src/features/auth/mod.rs` looks the sign-in up for each request with a token. Without that line access tokens stay valid until they expire. An event stream that is open goes on.
+
+A refresh token works once. When a used one comes back to `/auth/refresh`, somebody else may hold the tokens of that sign-in, so it ends: its user signs in again, and the account's other sign-ins stay. For ten seconds after its renewal the token used last is only refused, because a client may send a refresh twice.
 
 A sign-in ends 90 days after it was made, however often its tokens are renewed. `sign_in_valid_for` in `src/features/auth/mod.rs` changes that.
 
@@ -934,7 +937,7 @@ cargo hworks routes [OPTIONS]
 
 What an endpoint takes from its groups is included. The columns are method, path, endpoint type, who may call it, version, and what is switched on (`cache`, `output cache`, `throttle`, `idempotent`, `max body`, `form`, `upload`, `raw body` with the content types it takes, `events`). `throttle` is any of the rate limits. `cache` is `c.cache`, which sends headers; `output cache` is `c.output_cache`, which stores the response on the server.
 
-`--json` prints these keys for each endpoint: `method`, `path`, `endpoint`, `groups` (outermost first), `access` (`anonymous`, `roles`, `permissions`, `policy`), `version`, `deprecated_at`, `cache`, `output_cache`, `throttle`, `idempotent`, `max_body`, `form`, `upload`, `accepts` (the content types of a raw body, or `null`) and `event_stream`. `cache`, `output_cache`, `throttle` and `idempotent` are only true or false. Summaries, tags and processors are not listed.
+`--json` prints these keys for each endpoint: `method`, `path`, `endpoint`, `groups` (outermost first), `access` (`anonymous`, `roles`, `permissions`, `policy`, and `sign_in_by`: the only ways to sign in there, or `null` when it names none), `version`, `deprecated_at`, `cache`, `output_cache`, `throttle`, `idempotent`, `max_body`, `form`, `upload`, `accepts` (the content types of a raw body, or `null`) and `event_stream`. `cache`, `output_cache`, `throttle` and `idempotent` are only true or false. Summaries, tags and processors are not listed.
 
 `routes`, `migrate`, `openapi` and `client typescript` build your application with `cargo run` and have it do the job instead of serving. So `main` must call `serve()` or `into_router()` on the `App`.
 
@@ -1013,18 +1016,23 @@ cargo hworks client typescript --out <file.ts> [OPTIONS]
 | `--out <file>` | required | File to write. |
 | `--from <openapi.json>` | | Read this OpenAPI 3.1 document and do not build the application. |
 | `--release <name>` | | Cover this release only. Not with `--from`. |
+| `--tag <name>` | | Cover only the operations with this tag. Give it again for each further one. |
 | `-p`, `--bin`, `--features` | | As for [routes](#routes). Not with `--from`. |
 
 ```sh
 cargo hworks client typescript --out web/api.ts
 cargo hworks client typescript --from openapi.json --out web/api.ts
+cargo hworks client typescript --tag Partners --out partners/api.ts
 ```
+
+With `--tag` the client leaves out the methods, types and API keys of everything else, for a client that you hand to others. `c.tag("Partners")` in a group tags all of its endpoints.
 
 Parts of a document it cannot type become `unknown` and are reported as `warning:` lines.
 
 ```text
 error: cannot read "missing.json": No such file or directory (os error 2)
 error: the argument '--from <openapi.json>' cannot be used with '--release <name>'
+error: no operation has the tag "partners": the tags are "Auth", "Partners"
 ```
 
 A document that is not OpenAPI 3.1, or has an operation without an `operationId`, is refused.
@@ -1230,7 +1238,9 @@ The client file has:
 - An interface for each request and response. Optional request fields are optional properties; dates and times are strings.
 - A file is a `File` or `Blob`. One that is the whole body (`RawBody`) is sent with its own `type`. If it has none, it goes as the content type that the endpoint accepts, or as `application/octet-stream` when that is more than one.
 - `createClient(options)`, with one method for each endpoint, named after its type: `CreatePost` is `createPost`.
-- `ApiError`, thrown for an answer outside 2xx, with `status` and `problem` (the problem details body, with a `code` and `errors` by field). In an application with `.error_body(..)` it has `body` in place of `problem`: the type you gave, or `undefined` when the answer was not JSON, as from a proxy.
+- `ApiError`, thrown for an answer outside 2xx, with `status`, `headers` (the `Headers` of the answer) and `problem` (the problem details body, with a `code` and `errors` by field). In an application with `.error_body(..)` it has `body` in place of `problem`: the type you gave, or `undefined` when the answer was not JSON, as from a proxy.
+
+`error.headers.get("retry-after")` says how long to wait after a 429 or 503. A page on another origin can read that one, and headers of your own when the application names them with `Cors::expose_headers`.
 
 It uses `fetch` and has no dependencies. A call that sends a body or headers of its own does not follow a redirect, which would pass them on to another address: it fails, and `baseUrl` has to be the address that answers. `ClientOptions` takes `baseUrl`, `token` (a string or a function that returns one), `fetch`, and `keys` when the document declares API keys sent in headers or the application has a caller processor with a `HEADER`: `keys: { "x-org-id": () => currentOrg }` sends that header with each call of an endpoint that needs a signed-in caller. A method of an endpoint with request fields takes the request and then the options, as in `listPosts(request, options?)`. A method of an endpoint without them takes the options only: `me(options?)`, `listNotes(options?)`. The options hold `signal`. Methods of idempotent endpoints also take `idempotencyKey`; event-stream endpoints return an async iterable with `opened` and `close()`.
 

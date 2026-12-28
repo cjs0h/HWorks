@@ -74,6 +74,12 @@ enum Language {
         out: PathBuf,
         #[arg(long, value_name = "name", help = "Cover this release only")]
         release: Option<String>,
+        #[arg(
+            long = "tag",
+            value_name = "name",
+            help = "Cover only the operations with this tag; give it again for each further one"
+        )]
+        tags: Vec<String>,
         #[command(flatten)]
         application: Application,
     },
@@ -108,12 +114,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             from,
             out,
             release,
+            tags,
             application,
         }) => {
-            let document = match from {
+            let mut document = match from {
                 Some(from) => read_document(&from)?,
                 None => serde_json::from_str(&application.openapi_document(release.as_deref())?)?,
             };
+            if !tags.is_empty() {
+                typescript::keep_tagged(&mut document, &tags)?;
+            }
             write_typescript(&document, &out)
         }
         Command::Migrate { application } => application.migrate(),

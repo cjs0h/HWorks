@@ -36,6 +36,7 @@ use crate::setting::Setting;
 
 pub use assemble::Assembled;
 pub use model::Model;
+use model::Way;
 pub(crate) use serve::{with_fallbacks, with_method_fallback};
 pub use start::{Phase, Running, StartOptions};
 
@@ -71,7 +72,7 @@ pub struct App {
     before: Vec<Arc<dyn DynBeforeAuth>>,
     around: Vec<Arc<dyn DynAround>>,
     finishers: Vec<Arc<dyn Finisher>>,
-    authenticators: Vec<(SignInScheme, SignIn)>,
+    authenticators: Vec<(SignInScheme, Way, SignIn)>,
     jwt: Option<Jwt>,
     callers: Vec<Arc<dyn ErasedCaller>>,
     global_pre: Vec<(Order, Arc<dyn ErasedGlobalPre>)>,
@@ -299,7 +300,7 @@ impl App {
         let make: SignIn = Box::new(move |startup| {
             make(startup).map(|a| Arc::new(a) as Arc<dyn DynAuthenticator>)
         });
-        self.authenticators.push((scheme, make));
+        self.authenticators.push((scheme, Way::of::<A>(), make));
         self
     }
 

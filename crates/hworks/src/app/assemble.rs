@@ -4,9 +4,11 @@ use std::sync::Arc;
 
 use axum::http::Method;
 
+use super::model::Way;
 use super::{App, Model, builtin};
-use crate::auth::{Jwt, SignInScheme};
+use crate::auth::{Access, Jwt, SignInScheme};
 use crate::binding::{Target, route_params};
+use crate::cookie_auth::CookieAuth;
 use crate::discovery::{self, Discovered, EndpointEntry};
 use crate::endpoint::{EndpointDef, EndpointMeta};
 use crate::pipeline::{Order, Run};
@@ -39,7 +41,7 @@ impl Assembled {
 
 struct Context<'a> {
     provided: HashSet<TypeId>,
-    has_sign_in: bool,
+    ways: &'a [Way],
     route_prefix: &'a str,
 }
 
@@ -72,12 +74,16 @@ impl App {
                 .or_default() += 1;
         }
 
-        let mut sign_in: Vec<SignInScheme> =
-            self.jwt.iter().map(|_| SignInScheme::Bearer).collect();
-        sign_in.extend(self.authenticators.iter().map(|(scheme, _)| scheme.clone()));
+        let tokens = self
+            .jwt
+            .iter()
+            .map(|_| (SignInScheme::Bearer, Way::of::<Jwt>()));
+        let others = self.authenticators.iter();
+        let others = others.map(|(scheme, way, _)| (scheme.clone(), *way));
+        let (sign_in, ways): (Vec<_>, Vec<_>) = tokens.chain(others).unzip();
         let context = Context {
             provided: self.provided(),
-            has_sign_in: !sign_in.is_empty(),
+            ways: &ways,
             route_prefix: &route_prefix,
         };
 
@@ -112,7 +118,7 @@ impl App {
         };
         for step in &self.callers {
             let name = short_name(step.name());
-            if !context.has_sign_in {
+            if context.ways.is_empty() {
                 walk.problems.push(format!(
                     "`{name}` is a caller processor, but nobody can sign in: add App::jwt, \
                      App::cookie_auth or App::authenticator"
@@ -160,6 +166,7 @@ impl App {
         let model = Arc::new(Model {
             endpoints: handlers.iter().map(|(meta, _)| meta.clone()).collect(),
             sign_in,
+            ways,
             route_prefix,
             versioning: self.versioning.clone(),
             routes,
@@ -271,6 +278,8 @@ impl App {
         if anonymous && definition.access.has_rules() {
             let rule = if definition.access.names_callers() {
                 "roles, permissions or a policy"
+            } else if definition.access.sign_in_by.is_some() {
+                "sign_in_by"
             } else {
                 "require_sign_in()"
             };
@@ -292,11 +301,8 @@ impl App {
                 )
             });
         }
-        if !anonymous && !context.has_sign_in {
-            problems.push(format!(
-                "`{name}` requires a signed-in user, but no sign-in method is configured: call \
-                 App::jwt(Jwt::hs256(..)) or App::cookie_auth(..), or add c.allow_anonymous()"
-            ));
+        if !anonymous {
+            sign_in_problems(&name, &definition.access, context.ways, problems);
         }
 
         let provided = |id| context.provided.contains(&id);
@@ -386,6 +392,48 @@ impl App {
             extensions: definition.extensions,
         };
         Some((Arc::new(meta), definition.handler))
+    }
+}
+
+// What would leave an endpoint that asks for a caller without a way to sign in.
+fn sign_in_problems(name: &str, access: &Access, ways: &[Way], problems: &mut Vec<String>) {
+    let Some(named) = &access.sign_in_by else {
+        if ways.is_empty() {
+            problems.push(format!(
+                "`{name}` requires a signed-in user, but no sign-in method is configured: call \
+                 App::jwt(Jwt::hs256(..)) or App::cookie_auth(..), or add c.allow_anonymous()"
+            ));
+        } else if !ways.iter().any(|way| way.opens(access)) {
+            problems.push(format!(
+                "`{name}` requires a signed-in user, but every sign-in method of the application \
+                 is ONLY_WHERE_NAMED: name one with c.sign_in_by, or add c.allow_anonymous()"
+            ));
+        }
+        return;
+    };
+    if named.is_empty() {
+        problems.push(format!(
+            "`{name}` has no way left to sign in: what it and its groups name in sign_in_by has \
+             nothing in common"
+        ));
+    }
+    // Told once for each type, not for each endpoint that names it.
+    for named in named {
+        if ways.iter().any(|way| way.id == named.id) {
+            continue;
+        }
+        let call = if named.id == TypeId::of::<Jwt>() {
+            "App::jwt(Jwt::hs256(..))"
+        } else if named.id == TypeId::of::<CookieAuth>() {
+            "App::cookie_auth(..)"
+        } else {
+            "App::authenticator(..)"
+        };
+        problems.push(format!(
+            "sign_in_by::<{}>() names a sign-in method that the application does not have: add \
+             {call}",
+            named.name()
+        ));
     }
 }
 

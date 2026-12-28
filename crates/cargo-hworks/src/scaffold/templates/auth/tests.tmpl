@@ -1,13 +1,11 @@
-use std::time::Duration;
-
 use hworks::http::{Method, StatusCode};
 use hworks::prelude::*;
 use hworks::serde_json::json;
 use tokio::task::yield_now;
-use tokio::time::sleep;
 
 use super::login::{Login, LoginRequest};
 use super::logout::Logout;
+use super::logout_all::LogoutAll;
 use super::me::Me;
 use super::password::{ChangePassword, ChangePasswordRequest};
 use super::refresh::RefreshToken;
@@ -68,15 +66,26 @@ async fn renews(app: &TestApp, pair: &TokenPair) -> bool {
     app.call::<RefreshToken>(renewal(pair)).await.status() == 200
 }
 
-// Signs out as a client that sends the access token `access` along.
-async fn sign_out(app: &TestApp, access: &str, body: &TokenRequest) {
-    let res = app
-        .request(Method::POST, "/auth/logout")
-        .header("authorization", format!("Bearer {access}"))
-        .json(&json!({ "user_id": body.user_id, "refresh_token": body.refresh_token }))
-        .send()
-        .await;
+// The status of a call without a body that sends the access token `access` along.
+async fn asks(app: &TestApp, method: Method, path: &str, access: &str) -> StatusCode {
+    let request = app.request(method, path);
+    let request = request.header("authorization", format!("Bearer {access}"));
+    request.send().await.status()
+}
+
+// Whether the access token of `pair` still signs its user in.
+async fn gets_in(app: &TestApp, pair: &TokenPair) -> bool {
+    asks(app, Method::GET, "/auth/me", &pair.access_token).await == 200
+}
+
+async fn sign_out(app: &TestApp, pair: &TokenPair) {
+    let res = app.call::<Logout>(renewal(pair)).await;
     assert_eq!(res.status(), 204);
+}
+
+async fn sign_out_everywhere(app: &TestApp, pair: &TokenPair) {
+    let status = asks(app, Method::POST, "/auth/logout/all", &pair.access_token).await;
+    assert_eq!(status, 204);
 }
 
 #[tokio::test]
@@ -148,97 +157,84 @@ async fn a_refresh_token_works_once_and_signing_out_ends_it() {
     let res = app.call::<RefreshToken>(renewal(&first)).await;
     assert_eq!(res.status(), 400);
 
-    let res = app.call::<Logout>(renewal(&second)).await;
-    assert_eq!(res.status(), 204);
+    sign_out(&app, &second).await;
     let res = app.call::<RefreshToken>(renewal(&second)).await;
     assert_eq!(res.status(), 400);
 }
 
 // The answer is 204 whatever the token, so that it tells nobody anything.
 #[tokio::test]
-async fn a_wrong_refresh_token_alone_signs_nobody_out() {
+async fn a_wrong_refresh_token_signs_nobody_out() {
     let app = start().await;
-    let first = signed_in(&app).await;
-    let second = app.call::<RefreshToken>(renewal(&first)).await.body();
+    let pair = signed_in(&app).await;
     let guess = TokenRequest {
-        user_id: first.user_id.clone(),
+        user_id: pair.user_id.clone(),
         refresh_token: "0".repeat(64),
     };
     let not_theirs = TokenRequest {
         user_id: "0".to_owned(),
-        refresh_token: second.refresh_token.clone(),
+        refresh_token: pair.refresh_token.clone(),
     };
 
-    for wrong in [guess, renewal(&first), not_theirs] {
+    for wrong in [guess, not_theirs] {
         assert_eq!(app.call::<Logout>(wrong).await.status(), 204);
     }
 
-    assert!(renews(&app, &second).await);
+    assert!(gets_in(&app, &pair).await);
+    assert!(renews(&app, &pair).await);
 }
 
+// The access token too, from the next request on.
 #[tokio::test]
-async fn an_expired_access_token_and_the_refresh_token_end_every_session() {
+async fn signing_out_ends_this_device_and_leaves_the_others() {
     let app = start().await;
-    let first = signed_in(&app).await;
-    let who = Principal::new(&first.user_id);
-    let elsewhere = app.service::<Tokens>().issue(&who).await.unwrap();
-    let expired = app.service::<Jwt>().issue(&who, Duration::ZERO).unwrap();
-    sleep(Duration::from_millis(1100)).await;
-    let res = app
-        .request(Method::GET, "/auth/me")
-        .header("authorization", format!("Bearer {expired}"))
-        .send()
-        .await;
-    assert_eq!(res.status(), 401);
+    let phone = signed_in(&app).await;
+    let login = app.call::<Login>(credentials("ann@example.com", PASSWORD));
+    let laptop = login.await.body();
+    assert!(gets_in(&app, &phone).await);
 
-    sign_out(&app, &expired, &renewal(&first)).await;
+    sign_out(&app, &phone).await;
 
-    for ended in [&first, &elsewhere] {
-        assert!(!renews(&app, ended).await);
-    }
+    assert!(!gets_in(&app, &phone).await);
+    assert!(!renews(&app, &phone).await);
+    assert!(gets_in(&app, &laptop).await);
+    assert!(renews(&app, &laptop).await);
 }
 
 // Whoever took a refresh token and used it first holds its successor.
 #[tokio::test]
-async fn an_access_token_ends_every_session_also_of_a_token_refreshed_already() {
+async fn signing_out_ends_the_tokens_someone_else_got_for_that_sign_in() {
     let app = start().await;
     let first = signed_in(&app).await;
-    let who = Principal::new(&first.user_id);
-    let elsewhere = app.service::<Tokens>().issue(&who).await.unwrap();
     let thiefs = app.call::<RefreshToken>(renewal(&first)).await.body();
 
-    sign_out(&app, &first.access_token, &renewal(&first)).await;
+    sign_out(&app, &first).await;
 
-    for ended in [&thiefs, &elsewhere] {
-        assert!(!renews(&app, ended).await);
-    }
+    assert!(!gets_in(&app, &thiefs).await);
+    assert!(!renews(&app, &thiefs).await);
 }
 
 #[tokio::test]
-async fn an_access_token_ends_the_sessions_of_its_own_user_alone() {
+async fn signing_out_everywhere_ends_every_device_of_the_caller_alone() {
     let app = start().await;
-    let ann = signed_in(&app).await;
-    let ben = signed_in_as(&app, "ben@example.com").await;
-    let guess = TokenRequest {
-        user_id: ben.user_id.clone(),
-        refresh_token: "0".repeat(64),
-    };
-
-    sign_out(&app, &ann.access_token, &guess).await;
-    assert!(!renews(&app, &ann).await);
-    let ben = app.call::<RefreshToken>(renewal(&ben)).await.body();
-
-    // Ben's own refresh token signs Ben out, whoever else's access token comes along.
+    let phone = signed_in(&app).await;
     let login = app.call::<Login>(credentials("ann@example.com", PASSWORD));
-    let ann = login.await.body();
-    sign_out(&app, &ann.access_token, &renewal(&ben)).await;
-    assert!(!renews(&app, &ann).await);
-    assert!(!renews(&app, &ben).await);
+    let laptop = login.await.body();
+    let ben = signed_in_as(&app, "ben@example.com").await;
+    assert_eq!(app.call::<LogoutAll>(()).await.status(), 401);
+
+    sign_out_everywhere(&app, &phone).await;
+
+    for ended in [&phone, &laptop] {
+        assert!(!gets_in(&app, ended).await);
+        assert!(!renews(&app, ended).await);
+    }
+    assert!(gets_in(&app, &ben).await);
+    assert!(renews(&app, &ben).await);
 }
 
-// A sign-out while a refresh runs ends the new token too: by the access token with that very
-// refresh token, and by the refresh token of another session alone. The new pair has to come from
-// the `Renewal` for this.
+// A sign-out while a refresh runs ends the new tokens too. They have to come from the `Renewal`
+// for this.
 #[tokio::test]
 async fn signing_out_during_a_refresh_ends_the_new_token_as_well() {
     let app = start().await;
@@ -248,9 +244,8 @@ async fn signing_out_during_a_refresh_ends_the_new_token_as_well() {
 
     // The sign-out starts a little later each time, to fall on every step of the refresh.
     for round in 0..50 {
-        for with_access_token in [true, false] {
+        for everywhere in [true, false] {
             let one = tokens.issue(&who).await.unwrap();
-            let other = tokens.issue(&who).await.unwrap();
             let client = app.from_address([10, 0, 0, round].into());
 
             let (refreshed, ()) =
@@ -258,17 +253,18 @@ async fn signing_out_during_a_refresh_ends_the_new_token_as_well() {
                     for _ in 0..round {
                         yield_now().await;
                     }
-                    if with_access_token {
-                        sign_out(&client, &one.access_token, &renewal(&one)).await;
+                    if everywhere {
+                        sign_out_everywhere(&client, &one).await;
                     } else {
-                        let res = client.call::<Logout>(renewal(&other)).await;
-                        assert_eq!(res.status(), 204);
+                        sign_out(&client, &one).await;
                     }
                 });
 
+            assert!(!gets_in(&client, &one).await, "({round}, {everywhere})");
             if refreshed.status() == 200 {
-                let outlived = renews(&client, &refreshed.body()).await;
-                assert!(!outlived, "({round}, {with_access_token})");
+                let renewed = refreshed.body();
+                let outlived = gets_in(&client, &renewed).await || renews(&client, &renewed).await;
+                assert!(!outlived, "({round}, {everywhere})");
             }
         }
     }
@@ -375,6 +371,7 @@ async fn a_new_password_ends_every_session_and_is_the_one_from_then_on() {
     assert_eq!(status, 204);
 
     for ended in [&first, &second] {
+        assert!(!gets_in(&app, ended).await);
         assert!(!renews(&app, ended).await);
     }
     let old = app.call::<Login>(credentials("ann@example.com", PASSWORD));
