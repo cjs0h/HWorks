@@ -24,9 +24,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
-use tokio_rustls::TlsAcceptor;
-use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::crypto::{CryptoProvider, aws_lc_rs};
+use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio_rustls::rustls::server::Acceptor;
+use tokio_rustls::rustls::{CipherSuite, NamedGroup, ServerConfig, SignatureScheme};
+use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor};
 use tower::ServiceExt;
 
 #[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
@@ -546,13 +549,15 @@ fn server() -> App {
 
 // An application that sends them to `url`.
 fn client_of(url: &str) -> App {
-    bare().remote(
-        Remote::new(url, KEY)
-            .command::<FullName>()
-            .command::<Count>()
-            .command::<Flood>()
-            .command::<Quiet>(),
-    )
+    bare().remote(remote_to(url))
+}
+
+fn remote_to(url: &str) -> Remote {
+    Remote::new(url, KEY)
+        .command::<FullName>()
+        .command::<Count>()
+        .command::<Flood>()
+        .command::<Quiet>()
 }
 
 fn publisher(events: RemoteServer) -> App {
@@ -2727,11 +2732,19 @@ impl Endpoint for Taken {
 
 // A CA of its own, and a certificate from it for "localhost".
 fn certificates() -> (String, CertificateDer<'static>, PrivateKeyDer<'static>) {
+    let [authority, certificate, key] = pems(&rcgen::PKCS_ECDSA_P384_SHA384);
+    let certificate = CertificateDer::from_pem_slice(certificate.as_bytes()).unwrap();
+    let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
+    (authority, certificate, key)
+}
+
+// An authority, and a certificate of it for localhost with its key.
+fn pems(algorithm: &'static rcgen::SignatureAlgorithm) -> [String; 3] {
     use rcgen::{
         BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
         KeyPair, KeyUsagePurpose,
     };
-    let ca_key = KeyPair::generate().unwrap();
+    let ca_key = KeyPair::generate_for(algorithm).unwrap();
     let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
@@ -2739,12 +2752,11 @@ fn certificates() -> (String, CertificateDer<'static>, PrivateKeyDer<'static>) {
         .push(DnType::CommonName, "HWorks test CA");
     let ca_pem = ca.self_signed(&ca_key).unwrap().pem();
     let issuer = Issuer::new(ca, ca_key);
-    let key = KeyPair::generate().unwrap();
+    let key = KeyPair::generate_for(algorithm).unwrap();
     let mut leaf = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
     leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let leaf = leaf.signed_by(&key, &issuer).unwrap();
-    let key = PrivateKeyDer::Pkcs8(key.serialize_der().into());
-    (ca_pem, leaf.der().clone(), key)
+    [ca_pem, leaf.pem(), key.serialize_pem()]
 }
 
 // TLS in front of `upstream`, on a port of its own.
@@ -2753,7 +2765,10 @@ async fn tls_in_front(
     certificate: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
 ) -> u16 {
-    let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+    let provider = CryptoProvider {
+        kx_groups: aws_lc_rs::ALL_KX_GROUPS.to_vec(),
+        ..aws_lc_rs::default_provider()
+    };
     let config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -2789,13 +2804,108 @@ async fn an_https_certificate_from_an_unknown_authority_is_refused() {
     server.stop().await;
 }
 
+// The key exchanges, ciphers and signatures that a call over https:// offers.
+async fn offered(
+    remote: fn(&str) -> Remote,
+) -> (Vec<NamedGroup>, Vec<CipherSuite>, Vec<SignatureScheme>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = bare().remote(remote(&format!("https://localhost:{port}")));
+    let client = TestApp::new(app).await;
+    let hello = async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let begun = LazyConfigAcceptor::new(Acceptor::default(), tcp).await;
+        let begun = begun.unwrap();
+        let hello = begun.client_hello();
+        (
+            hello.named_groups().unwrap().to_vec(),
+            hello.cipher_suites().to_vec(),
+            hello.signature_schemes().to_vec(),
+        )
+    };
+    let bus = client.bus();
+    tokio::select! {
+        offered = within(hello) => offered,
+        answer = bus.send(john()) => panic!("no server answered {answer:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_call_over_https_offers_only_post_quantum_key_exchanges_and_that_of_cnsa_2_0_first() {
+    let (key_exchanges, ciphers, signatures) = offered(remote_to).await;
+    assert_eq!(
+        key_exchanges,
+        [
+            NamedGroup::MLKEM1024,
+            NamedGroup::secp384r1MLKEM1024,
+            NamedGroup::X25519MLKEM768
+        ]
+    );
+    assert_eq!(ciphers, [CipherSuite::TLS13_AES_256_GCM_SHA384]);
+    assert!(signatures.contains(&SignatureScheme::ECDSA_NISTP384_SHA384));
+}
+
+#[tokio::test]
+async fn cnsa_only_offers_nothing_else() {
+    let (key_exchanges, ciphers, signatures) = offered(|url| remote_to(url).cnsa_only()).await;
+    assert_eq!(key_exchanges, [NamedGroup::MLKEM1024]);
+    assert_eq!(ciphers, [CipherSuite::TLS13_AES_256_GCM_SHA384]);
+    assert_eq!(signatures, [SignatureScheme::ML_DSA_87]);
+}
+
+#[tokio::test]
+async fn cnsa_only_refuses_an_address_without_tls() {
+    let problem = problems(bare().remote(remote_to("http://orders.test").cnsa_only())).await;
+    let expected = "Remote::cnsa_only: http://orders.test is plain http:// to another machine";
+    assert!(problem.contains(expected), "{problem}");
+    // Two with the same address are one, which the later one does not loosen.
+    let app = bare()
+        .remote(Remote::new("http://orders.test", KEY).cnsa_only())
+        .remote(remote_to("http://orders.test"));
+    let problem = problems(app).await;
+    assert!(problem.contains(expected), "{problem}");
+
+    let server = serve(server()).await;
+    let here = remote_to(&format!("http://{}", server.address)).cnsa_only();
+    let client = TestApp::new(bare().remote(here)).await;
+    let name = within(client.bus().send(john())).await.unwrap();
+    assert_eq!(name, "john snow");
+    server.stop().await;
+}
+
 // Which certificates are trusted comes from the system, which `SSL_CERT_FILE` stands in for on
-// Linux. It is set for a process of its own: this one runs the test again in a child.
+// Linux. It is set for a process of its own: this runs the test named `test` again in a child, which
+// trusts `authorities` and finds `address` in `ADDRESS`.
+#[cfg(target_os = "linux")]
+async fn again_trusting(authorities: &str, test: &'static str, address: String) {
+    static NUMBER: AtomicUsize = AtomicUsize::new(0);
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+    let file = format!("hworks-test-ca-{}-{number}.pem", std::process::id());
+    let file = std::env::temp_dir().join(file);
+    std::fs::write(&file, authorities).unwrap();
+    let trusted = file.clone();
+    let child = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(ADDRESS, address)
+            .env("SSL_CERT_FILE", &trusted)
+            .output()
+            .unwrap()
+    });
+    let output = within(child).await.unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{said}");
+    assert!(said.contains("1 passed"), "{said}");
+}
+
+#[cfg(target_os = "linux")]
+const ADDRESS: &str = "HWORKS_TEST_TLS_ADDRESS";
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_trusted_https_certificate_is_checked_for_its_host_name() {
-    const PORT: &str = "HWORKS_TEST_TLS_PORT";
-    if let Ok(port) = std::env::var(PORT) {
+    if let Ok(port) = std::env::var(ADDRESS) {
         let client = TestApp::new(client_of(&format!("https://localhost:{port}"))).await;
         assert_eq!(client.bus().send(john()).await.unwrap(), "john snow");
         let command = Count {
@@ -2813,27 +2923,43 @@ async fn a_trusted_https_certificate_is_checked_for_its_host_name() {
     let server = serve(server()).await;
     let (authority, certificate, key) = certificates();
     let port = tls_in_front(server.address, certificate, key).await;
-    let file =
-        std::env::temp_dir().join(format!("hworks-test-ca-{}-{port}.pem", std::process::id()));
-    std::fs::write(&file, authority).unwrap();
-    let trusted = file.clone();
-    let child = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "a_trusted_https_certificate_is_checked_for_its_host_name",
-            ])
-            .env(PORT, port.to_string())
-            .env("SSL_CERT_FILE", &trusted)
-            .output()
-            .unwrap()
-    });
-    let output = within(child).await.unwrap();
-    std::fs::remove_file(&file).unwrap();
-    let said = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success(), "{said}");
-    assert!(said.contains("1 passed"), "{said}");
+    let test = "a_trusted_https_certificate_is_checked_for_its_host_name";
+    again_trusting(&authority, test, port.to_string()).await;
     server.stop().await;
+}
+
+#[cfg(all(target_os = "linux", feature = "tls-aws-lc-rs"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn cnsa_only_on_both_sides_makes_a_call_and_takes_no_older_certificate() {
+    if let Ok(ports) = std::env::var(ADDRESS) {
+        let (of_cnsa, older) = ports.split_once(',').unwrap();
+        let of_cnsa = format!("https://localhost:{of_cnsa}");
+        let older = format!("https://localhost:{older}");
+        for remote in [
+            remote_to(&of_cnsa).cnsa_only(),
+            remote_to(&of_cnsa),
+            remote_to(&older),
+        ] {
+            let client = TestApp::new(bare().remote(remote)).await;
+            assert_eq!(client.bus().send(john()).await.unwrap(), "john snow");
+        }
+        // That one has ML-KEM-1024 too, and is trusted.
+        let client = TestApp::new(bare().remote(remote_to(&older).cnsa_only())).await;
+        let error = client.bus().send(john()).await.unwrap_err();
+        assert_eq!(remote_failure(&error), Some(RemoteFailure::NotSent));
+        return;
+    }
+    let [authority, certificate, key] = pems(&rcgen::PKCS_ML_DSA_87);
+    let tls = hworks::Tls::new(certificate, key).cnsa_only();
+    let of_cnsa = serve(server().tls(tls)).await;
+    let (older_authority, certificate, key) = certificates();
+    let plain = serve(server()).await;
+    let older = tls_in_front(plain.address, certificate, key).await;
+    let test = "cnsa_only_on_both_sides_makes_a_call_and_takes_no_older_certificate";
+    let ports = format!("{},{older}", of_cnsa.address.port());
+    again_trusting(&(authority + &older_authority), test, ports).await;
+    of_cnsa.stop().await;
+    plain.stop().await;
 }
 
 // What would look like a card number where something else belongs.

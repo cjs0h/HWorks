@@ -1641,6 +1641,8 @@ dependencies = [
  "reqwest",
  "rust_decimal",
  "rustix",
+ "rustls",
+ "rustls-platform-verifier",
  "rustls-webpki",
  "rustversion",
  "schemars",

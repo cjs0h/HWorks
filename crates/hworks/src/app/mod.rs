@@ -405,8 +405,8 @@ impl App {
     }
 
     /// `serve` speaks HTTPS, and no plain HTTP, with this certificate. The time to shake hands
-    /// counts toward `header_read_timeout`. `TestApp` calls in process, without TLS, and reads
-    /// none of the settings.
+    /// counts toward `header_read_timeout`. A client needs TLS 1.3 and a post-quantum key exchange,
+    /// as `Tls` says. `TestApp` calls in process, without TLS, and reads none of the settings.
     #[cfg(feature = "tls")]
     pub fn tls(mut self, tls: crate::Tls) -> Self {
         self.tls = Some(crate::tls::Wanted::Settings(tls));
@@ -414,7 +414,8 @@ impl App {
     }
 
     /// As `tls`, for what `Tls` has no setting for, such as revoked client certificates or a
-    /// certificate that is renewed while the application runs. `serve` speaks HTTP/1.1 only, so
+    /// certificate that is renewed while the application runs, or for clients that `Tls` refuses.
+    /// Its key exchanges and versions are taken as they are. `serve` speaks HTTP/1.1 only, so
     /// HTTP/2 is taken off the protocols it offers, and so is early data.
     #[cfg(feature = "tls")]
     pub fn tls_config(mut self, config: impl Into<Arc<crate::rustls::ServerConfig>>) -> Self {

@@ -175,7 +175,7 @@ cargo hworks client typescript --out web/api.ts
 | Job queues | Commands run later, with retries; kept in the database if there is one | `Jobs::enqueue`, `Jobs::enqueue_in`, `App::jobs` |
 | Remote calls | Commands and events between applications (feature `remote`) | `App::remote_server`, `App::remote` |
 | Database | SeaORM 2 on SQLite, PostgreSQL, MySQL or MariaDB, with migrations or schema sync | `App::database`, `Db`, `App::migrations`, `App::sync_schema` |
-| TLS | Serves HTTPS, and can ask clients for certificates to sign in with (feature `tls-aws-lc-rs` or `tls-ring`) | `App::tls`, `Tls`, `ClientCertificate` |
+| TLS | Serves HTTPS, and can ask clients for certificates to sign in with (feature `tls-aws-lc-rs`) | `App::tls`, `Tls`, `ClientCertificate` |
 | OpenAPI | An OpenAPI 3.1 document and a viewer | `App::openapi` |
 | TypeScript client | A typed client generated from the document | `cargo hworks client typescript` |
 | Testing | Calls the application in process, with a chosen user, fake handlers and job runs, on a new database of your own server for each test | `TestApp`, `App::test_database` |
@@ -633,7 +633,7 @@ curl -X PUT http://127.0.0.1:3000/shops/1/logo \
 
 ### HTTPS and client certificates
 
-`serve` answers HTTPS when `app()` has a certificate and its key. Turn on the feature `tls-aws-lc-rs` or `tls-ring`, for the cryptography library of that name:
+`serve` answers HTTPS when `app()` has a certificate and its key. Turn on the feature `tls-aws-lc-rs`, for the cryptography library of that name:
 
 ```sh
 cargo add hworks --features tls-aws-lc-rs
@@ -675,7 +675,12 @@ An endpoint asks for a certain caller as always, here with `c.roles(["service"])
 - `Tls::optional_client_certificate()` also connects clients that show no certificate, for an application that has other ways to sign in or public endpoints. A certificate that is shown is checked all the same.
 - `ClientCertificate` has the DNS names and URIs of a certificate, its SHA-256 fingerprint, and the certificate in DER for a crate that reads the rest.
 - The files are read once, when the application starts, so restart it after you renew a certificate. For renewal without a restart, or for revoked client certificates, give `App::tls_config` a `ServerConfig` of `hworks::rustls`.
-- With `tls-ring`, TLS uses `ring`. HWorks uses `aws-lc-rs` for tokens and hashes in any case. The feature `tls` alone brings no cryptography for TLS, for an application that installs a `CryptoProvider` or makes the `ServerConfig` itself.
+- Only TLS 1.3 is spoken, and only with a post-quantum key exchange and AES-256. A client that offers ML-KEM-1024, the key exchange of [CNSA 2.0](https://datatracker.ietf.org/doc/draft-becker-cnsa2-tls-profile/), is given that one. The others get a hybrid with ML-KEM, which current browsers have. A client with neither, or without TLS 1.3, is refused. The log says so, once a minute at most.
+- The certificate is yours to choose. CNSA 2.0 asks for ML-DSA-87, which an authority of your own can issue. Otherwise use P-384 or RSA with 3072 bits, not P-256 or Ed25519.
+- An `https://` address of a `Remote` is called in the same way, so a proxy in front of the other application needs TLS 1.3 and a post-quantum key exchange too.
+- `cnsa_only()` on `Tls` and on `Remote` takes the algorithms of CNSA 2.0 and no others: ML-KEM-1024 without a hybrid, and ML-DSA-87 for every certificate. The application does not start with another certificate or `client_ca`, and a `Remote` with it refuses plain `http://` to another machine. Browsers and most other clients do not offer ML-KEM-1024 yet, so use it between applications of your own. To call one by hand, `curl --curves MLKEM1024` does. It does not check whether a certificate was revoked, which the CNSA 2.0 profile asks for too.
+- TLS to PostgreSQL and MySQL offers a post-quantum key exchange first, but takes an older one if the server has no better. Turn those off in the database server.
+- For clients that are refused, give `App::tls_config` a `ServerConfig` of your own. The feature `tls-ring` brings `ring` for one. `App::tls` cannot use it, as `ring` has no post-quantum key exchange. The feature `tls` alone brings no cryptography for TLS, for an application that installs a `CryptoProvider` or makes the `ServerConfig` itself.
 - `serve` speaks HTTP/1.1 only, also over TLS.
 - A browser sends its certificate along with requests that other sites make, as it does cookies. If people sign in with certificates in a browser, check the `Origin` header of what changes something.
 - In a test, `app.client_certificate(ClientCertificate::from_pem(pem)?)` makes calls as the holder of a certificate. `TestApp` itself uses no TLS.

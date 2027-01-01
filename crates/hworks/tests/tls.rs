@@ -8,14 +8,22 @@ use std::time::{Duration, Instant};
 
 use hworks::http::Method;
 use hworks::prelude::*;
-use hworks::rustls::crypto::{CryptoProvider, aws_lc_rs, ring};
+use hworks::rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256;
+use hworks::rustls::crypto::aws_lc_rs::kx_group::{
+    MLKEM1024, SECP384R1, SECP384R1MLKEM1024, X25519, X25519MLKEM768,
+};
+use hworks::rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs, ring};
 use hworks::rustls::pki_types::pem::PemObject;
 use hworks::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use hworks::rustls::{ClientConfig, RootCertStore, ServerConfig};
+use hworks::rustls::version::{TLS12, TLS13};
+use hworks::rustls::{
+    CipherSuite, ClientConfig, DEFAULT_VERSIONS, RootCertStore, ServerConfig, SignatureScheme,
+    SupportedProtocolVersion,
+};
 use hworks::{Authenticator, RequestHead, SignInScheme, StartOptions, StartupError};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, SanType,
+    KeyUsagePurpose, PKCS_ECDSA_P384_SHA384, PKCS_ML_DSA_87, SanType, SignatureAlgorithm,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -24,6 +32,10 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
+
+#[path = "databases/logs.rs"]
+mod logs;
+use logs::Logs;
 
 const BIG: usize = 8 << 20;
 
@@ -122,6 +134,7 @@ impl Authenticator for Machines {
 }
 
 struct Authority {
+    algorithm: &'static SignatureAlgorithm,
     pem: String,
     issuer: Issuer<'static, KeyPair>,
 }
@@ -133,20 +146,38 @@ struct Identity {
 
 impl Authority {
     fn new(name: &str) -> Self {
-        let key = KeyPair::generate().unwrap();
+        Self::signing_with(name, &PKCS_ECDSA_P384_SHA384)
+    }
+
+    fn signing_with(name: &str, algorithm: &'static SignatureAlgorithm) -> Self {
+        Self::signed_by(None, name, algorithm)
+    }
+
+    // One that this one vouches for.
+    fn vouching_for(&self, name: &str, algorithm: &'static SignatureAlgorithm) -> Self {
+        Self::signed_by(Some(self), name, algorithm)
+    }
+
+    fn signed_by(above: Option<&Self>, name: &str, algorithm: &'static SignatureAlgorithm) -> Self {
+        let key = KeyPair::generate_for(algorithm).unwrap();
         let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
         ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
         ca.distinguished_name.push(DnType::CommonName, name);
-        let pem = ca.self_signed(&key).unwrap().pem();
+        let certificate = match above {
+            None => ca.self_signed(&key),
+            Some(above) => ca.signed_by(&key, &above.issuer),
+        };
+        let pem = certificate.unwrap().pem();
         Self {
+            algorithm,
             pem,
             issuer: Issuer::new(ca, key),
         }
     }
 
     fn issue(&self, name: &str, purpose: ExtendedKeyUsagePurpose) -> Identity {
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(self.algorithm).unwrap();
         let mut leaf = CertificateParams::new(vec![name.to_owned()]).unwrap();
         let id = format!("spiffe://example.org/{name}");
         leaf.subject_alt_names
@@ -187,6 +218,19 @@ impl Authority {
             }
         };
         config.alpn_protocols = protocols.iter().map(|p| p.as_bytes().to_vec()).collect();
+        TlsConnector::from(Arc::new(config))
+    }
+
+    fn connector_with(
+        &self,
+        provider: CryptoProvider,
+        versions: &[&'static SupportedProtocolVersion],
+    ) -> TlsConnector {
+        let config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_root_certificates(self.roots())
+            .with_no_client_auth();
         TlsConnector::from(Arc::new(config))
     }
 }
@@ -309,6 +353,203 @@ async fn https_is_served_and_plain_http_is_not() {
     let _ = within(plain.read_to_end(&mut got)).await;
     assert!(!got.starts_with(b"HTTP"), "answered without TLS");
     assert_eq!(server.get(&client, "/slow").await.unwrap().0, 200);
+}
+
+// A client like the others, but with these ways to exchange keys.
+fn exchanging(groups: &[&'static dyn SupportedKxGroup]) -> CryptoProvider {
+    CryptoProvider {
+        kx_groups: groups.to_vec(),
+        ..aws_lc_rs::default_provider()
+    }
+}
+
+#[tokio::test]
+async fn the_key_exchange_is_post_quantum_and_of_cnsa_2_0_where_the_client_has_it() {
+    let authority = Authority::new("servers");
+    let server = Server::start(app().tls(tls(&authority.server()))).await;
+    for (client, agreed) in [
+        (aws_lc_rs::default_provider(), X25519MLKEM768),
+        (
+            exchanging(&[X25519, SECP384R1MLKEM1024]),
+            SECP384R1MLKEM1024,
+        ),
+        (exchanging(&[MLKEM1024]), MLKEM1024),
+        // Also when the client would sooner have the other.
+        (exchanging(&[X25519MLKEM768, MLKEM1024]), MLKEM1024),
+    ] {
+        let client = authority.connector_with(client, DEFAULT_VERSIONS);
+        let mut stream = server.connect(&client).await.unwrap();
+        let connection = stream.get_ref().1;
+        let group = connection.negotiated_key_exchange_group().unwrap();
+        assert_eq!(group.name(), agreed.name());
+        let cipher = connection.negotiated_cipher_suite().unwrap().suite();
+        assert_eq!(cipher, CipherSuite::TLS13_AES_256_GCM_SHA384);
+        ask(&mut stream, "/slow").await.unwrap();
+        assert_eq!(answer(&mut stream).await.unwrap().0, 200);
+    }
+}
+
+#[tokio::test]
+async fn a_client_without_tls_1_3_or_a_post_quantum_key_exchange_is_refused() {
+    let authority = Authority::new("servers");
+    let small_cipher = CryptoProvider {
+        cipher_suites: vec![TLS13_AES_128_GCM_SHA256],
+        ..aws_lc_rs::default_provider()
+    };
+    for (client, versions) in [
+        (exchanging(&[X25519]), DEFAULT_VERSIONS),
+        (exchanging(&[SECP384R1]), DEFAULT_VERSIONS),
+        (aws_lc_rs::default_provider(), &[&TLS12][..]),
+        (small_cipher, DEFAULT_VERSIONS),
+    ] {
+        // One for each, as a server tells of a refusal once a minute.
+        let (logs, _guard) = Logs::capture();
+        let server = Server::start(app().tls(tls(&authority.server()))).await;
+        let client = authority.connector_with(client, versions);
+        let error = server.connect(&client).await.unwrap_err().to_string();
+        assert!(error.contains("received fatal alert"), "{error}");
+        let client = authority.connector(None, &[]);
+        assert_eq!(server.get(&client, "/slow").await.unwrap().0, 200);
+        let told = logs.lines_with("takes only TLS 1.3 with a post-quantum key exchange");
+        assert_eq!(told.len(), 1, "{:?}", logs.lines_with(""));
+    }
+}
+
+// A provider with nothing but the algorithms of CNSA 2.0.
+fn of_cnsa() -> CryptoProvider {
+    let mut provider = exchanging(&[MLKEM1024]);
+    let all = provider.signature_verification_algorithms.mapping;
+    let at = all
+        .iter()
+        .position(|(scheme, _)| *scheme == SignatureScheme::ML_DSA_87)
+        .unwrap();
+    provider.signature_verification_algorithms.mapping = &all[at..=at];
+    provider
+}
+
+#[tokio::test]
+async fn a_connection_can_follow_cnsa_2_0_throughout() {
+    let servers = Authority::signing_with("servers", &PKCS_ML_DSA_87);
+    let clients = Authority::signing_with("clients", &PKCS_ML_DSA_87);
+    let tls = tls(&servers.server()).client_ca(&clients.pem);
+    let server = Server::start(app().tls(tls)).await;
+
+    let (chain, key) = clients.client("billing.internal").der();
+    let config = ClientConfig::builder_with_provider(Arc::new(of_cnsa()))
+        .with_protocol_versions(&[&TLS13])
+        .unwrap()
+        .with_root_certificates(servers.roots())
+        .with_client_auth_cert(chain, key)
+        .unwrap();
+    let client = TlsConnector::from(Arc::new(config));
+    let (status, body) = server.get(&client, "/me").await.unwrap();
+    assert_eq!((status, body.as_str()), (200, "\"billing\""));
+}
+
+#[tokio::test]
+async fn cnsa_only_refuses_a_client_that_has_less() {
+    let authority = Authority::signing_with("servers", &PKCS_ML_DSA_87);
+    let mut without_signatures = exchanging(&[MLKEM1024]);
+    let signatures = &mut without_signatures.signature_verification_algorithms;
+    signatures.mapping = &signatures.mapping[..1];
+    assert_ne!(signatures.mapping[0].0, SignatureScheme::ML_DSA_87);
+    let mut small_cipher = of_cnsa();
+    small_cipher.cipher_suites = vec![TLS13_AES_128_GCM_SHA256];
+    for client in [
+        exchanging(&[SECP384R1MLKEM1024, X25519MLKEM768]),
+        without_signatures,
+        small_cipher,
+    ] {
+        // One for each, as a server tells of a refusal once a minute.
+        let (logs, _guard) = Logs::capture();
+        let server = Server::start(app().tls(tls(&authority.server()).cnsa_only())).await;
+        let client = authority.connector_with(client, DEFAULT_VERSIONS);
+        let error = server.connect(&client).await.unwrap_err().to_string();
+        assert!(error.contains("received fatal alert"), "{error}");
+        let told = logs.lines_with("Tls::cnsa_only takes only TLS 1.3 with ML-KEM-1024");
+        assert_eq!(told.len(), 1, "{:?}", logs.lines_with(""));
+        // Served all the same: one that has it all, and one that has older ones besides.
+        for client in [of_cnsa(), exchanging(&[X25519MLKEM768, MLKEM1024, X25519])] {
+            let client = authority.connector_with(client, DEFAULT_VERSIONS);
+            let stream = server.connect(&client).await.unwrap();
+            let used = stream.get_ref().1.negotiated_key_exchange_group().unwrap();
+            assert_eq!(used.name(), MLKEM1024.name());
+            assert_eq!(server.get(&client, "/slow").await.unwrap().0, 200);
+        }
+    }
+}
+
+#[tokio::test]
+async fn cnsa_only_takes_client_certificates_of_ml_dsa_87_alone() {
+    let servers = Authority::signing_with("servers", &PKCS_ML_DSA_87);
+    let clients = Authority::signing_with("clients", &PKCS_ML_DSA_87);
+    let tls = tls(&servers.server()).client_ca(&clients.pem).cnsa_only();
+    let server = Server::start(app().tls(tls)).await;
+
+    let client = exchanging(&[MLKEM1024]);
+    let shows = |identity: Identity| {
+        let (chain, key) = identity.der();
+        let config = ClientConfig::builder_with_provider(Arc::new(client.clone()))
+            .with_protocol_versions(&[&TLS13])
+            .unwrap()
+            .with_root_certificates(servers.roots())
+            .with_client_auth_cert(chain, key)
+            .unwrap();
+        TlsConnector::from(Arc::new(config))
+    };
+    let of_cnsa = shows(clients.client("billing.internal"));
+    assert_eq!(server.get(&of_cnsa, "/me").await.unwrap().0, 200);
+    // From the same authority, by way of one with a key of P-384.
+    let between = clients.vouching_for("between", &PKCS_ECDSA_P384_SHA384);
+    let mut older = between.client("billing.internal");
+    older.pem += &between.pem;
+    assert!(server.get(&shows(older), "/me").await.is_err());
+}
+
+#[tokio::test]
+async fn cnsa_only_says_at_the_start_which_certificate_is_not_of_ml_dsa_87() {
+    let of_cnsa = Authority::signing_with("of CNSA 2.0", &PKCS_ML_DSA_87);
+    let older = Authority::new("older");
+
+    let between = of_cnsa.vouching_for("between", &PKCS_ML_DSA_87);
+    let mut identity = between.server();
+    identity.pem += &between.pem;
+    let server = Server::start(app().tls(tls(&identity).cnsa_only())).await;
+    let client = of_cnsa.connector_with(exchanging(&[MLKEM1024]), DEFAULT_VERSIONS);
+    assert_eq!(server.get(&client, "/slow").await.unwrap().0, 200);
+
+    // A newer key is of no use while an older one vouches for it.
+    let vouched_for = older.vouching_for("between", &PKCS_ML_DSA_87);
+    let mut by_way_of = vouched_for.server();
+    by_way_of.pem += &vouched_for.pem;
+    let another_key = Identity {
+        pem: of_cnsa.server().pem,
+        key: older.server().key,
+    };
+    let mixed = format!("{}{}", of_cnsa.pem, older.pem);
+    let good = of_cnsa.server();
+    for (tls, problem) in [
+        (
+            tls(&older.server()),
+            "the certificate: number 1 in the PEM has a key that is not of ML-DSA-87",
+        ),
+        (
+            tls(&by_way_of),
+            "the certificate: number 2 in the PEM is not signed with ML-DSA-87",
+        ),
+        (
+            tls(&another_key),
+            "the certificate with its private key: keys may not be consistent",
+        ),
+        (
+            tls(&good).client_ca(&mixed),
+            "the authorities of client_ca: number 2 in the PEM has a key that is not of ML-DSA-87",
+        ),
+    ] {
+        let said = refused(app().tls(tls.cnsa_only())).await;
+        assert!(said.contains(problem), "{problem}: {said}");
+        assert_eq!(said.lines().count(), 1, "{said}");
+    }
 }
 
 #[tokio::test]

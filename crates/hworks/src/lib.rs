@@ -25,6 +25,8 @@ mod log;
 mod mapper;
 mod openapi;
 mod pipeline;
+#[cfg(any(feature = "tls", feature = "remote"))]
+mod post_quantum;
 mod random_token;
 mod rate_limit;
 mod refresh_tokens;

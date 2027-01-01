@@ -62,6 +62,9 @@ mac_address = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, features = ["tls12"], optional = true }
+# Also for its version, which tokio-rustls, reqwest and sqlx leave open.
+rustls = { workspace = true, optional = true }
+rustls-platform-verifier = { workspace = true, optional = true }
 rustls-webpki = { workspace = true, optional = true }
 aws-lc-rs.workspace = true
 base64.workspace = true
@@ -106,16 +109,17 @@ time = ["dep:time", "sea-orm?/with-time"]
 ipnetwork = ["dep:ipnetwork", "sea-orm?/with-ipnetwork"]
 mac_address = ["dep:mac_address", "sea-orm?/with-mac_address"]
 pgvector = ["sea-orm?/postgres-vector"]
-remote = ["dep:reqwest", "dep:subtle"]
-# `App::tls`. Most applications turn on one of the two below, which bring the cryptography. This one
-# alone brings none, for an application that installs a `CryptoProvider` or makes a `ServerConfig`
-# itself: with two of them in a program, whatever leaves the choice to rustls panics.
-tls = ["dep:tokio-rustls", "dep:rustls-webpki"]
+remote = ["dep:reqwest", "dep:rustls", "dep:rustls-platform-verifier", "dep:subtle", "rustls/aws_lc_rs"]
+# `App::tls` and `App::tls_config`. Most applications turn on `tls-aws-lc-rs`, which brings the
+# cryptography. This one alone brings none, for an application that installs a `CryptoProvider` or
+# makes a `ServerConfig` itself: with two of them in a program, whatever leaves the choice to rustls
+# panics. `tls-ring` is for a `ServerConfig` with ring, which has nothing that `App::tls` can use.
+tls = ["dep:tokio-rustls", "dep:rustls", "dep:rustls-webpki"]
 tls-aws-lc-rs = ["tls", "tokio-rustls/aws_lc_rs"]
 tls-ring = ["tls", "tokio-rustls/ring"]
 sqlite = ["dep:argon2", "dep:bcrypt", "dep:sea-orm", "dep:sea-orm-migration", "dep:sea-schema", "dep:async-trait", "sea-orm/sqlx-sqlite", "sea-orm-migration/sqlx-sqlite", "sea-schema/discovery", "sea-schema/writer", "sea-schema/sqlite", "chrono", "uuid", "rust_decimal", "bigdecimal", "time"]
-postgres = ["dep:argon2", "dep:bcrypt", "dep:sea-orm", "dep:sea-orm-migration", "dep:sea-schema", "dep:async-trait", "dep:sqlx", "sea-orm/sqlx-postgres", "sea-orm-migration/sqlx-postgres", "sqlx/tls-rustls-aws-lc-rs", "sea-schema/discovery", "sea-schema/writer", "sea-schema/postgres", "chrono", "uuid", "rust_decimal", "bigdecimal", "time"]
-mysql = ["dep:argon2", "dep:bcrypt", "dep:sea-orm", "dep:sea-orm-migration", "dep:sea-schema", "dep:async-trait", "dep:sqlx", "sea-orm/sqlx-mysql", "sea-orm-migration/sqlx-mysql", "sqlx/tls-rustls-aws-lc-rs", "sea-schema/discovery", "sea-schema/writer", "sea-schema/mysql", "chrono", "uuid", "rust_decimal", "bigdecimal", "time"]
+postgres = ["dep:argon2", "dep:bcrypt", "dep:rustls", "dep:sea-orm", "dep:sea-orm-migration", "dep:sea-schema", "dep:async-trait", "dep:sqlx", "sea-orm/sqlx-postgres", "sea-orm-migration/sqlx-postgres", "sqlx/tls-rustls-aws-lc-rs", "sea-schema/discovery", "sea-schema/writer", "sea-schema/postgres", "chrono", "uuid", "rust_decimal", "bigdecimal", "time"]
+mysql = ["dep:argon2", "dep:bcrypt", "dep:rustls", "dep:sea-orm", "dep:sea-orm-migration", "dep:sea-schema", "dep:async-trait", "dep:sqlx", "sea-orm/sqlx-mysql", "sea-orm-migration/sqlx-mysql", "sqlx/tls-rustls-aws-lc-rs", "sea-schema/discovery", "sea-schema/writer", "sea-schema/mysql", "chrono", "uuid", "rust_decimal", "bigdecimal", "time"]
 
 # Opening a file without waiting on a pipe put in its place, and the limit on open files.
 [target.'cfg(unix)'.dependencies]

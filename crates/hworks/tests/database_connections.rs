@@ -13,6 +13,9 @@ use hworks::{BoxError, Running, StartOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::AbortHandle;
+use tokio_rustls::LazyConfigAcceptor;
+use tokio_rustls::rustls::NamedGroup;
+use tokio_rustls::rustls::server::Acceptor;
 
 mod databases;
 use databases::{Engine, on_every_database};
@@ -133,6 +136,27 @@ async fn fake_postgres(refusal: &'static str) -> (u16, Sent) {
     (port, sent)
 }
 
+// Long passwords, protocol 4.1 and secure connections.
+const MYSQL_PLAIN: u16 = 0x8201;
+const MYSQL_TLS: u16 = 0x0800;
+
+// What a MySQL server that is capable of `capabilities` says first.
+fn mysql_greeting(capabilities: u16) -> Vec<u8> {
+    let mut greeting = vec![10];
+    greeting.extend_from_slice(b"8.4.0\0\x01\0\0\0abcdefgh\0");
+    greeting.extend_from_slice(&capabilities.to_le_bytes());
+    greeting.extend_from_slice(&[45, 2, 0]);
+    // Authentication plugins.
+    greeting.extend_from_slice(&0x0008_u16.to_le_bytes());
+    greeting.push(21);
+    greeting.extend_from_slice(&[0; 10]);
+    greeting.extend_from_slice(b"ijklmnopqrst\0mysql_native_password\0");
+    let mut packet = (greeting.len() as u32).to_le_bytes()[..3].to_vec();
+    packet.push(0);
+    packet.extend(greeting);
+    packet
+}
+
 // A MySQL server that does not offer TLS, and keeps what the client answers its greeting with.
 async fn fake_mysql() -> (u16, Sent) {
     let (listener, port) = listener().await;
@@ -142,20 +166,7 @@ async fn fake_mysql() -> (u16, Sent) {
         while let Ok((mut stream, _)) = listener.accept().await {
             let record = record.clone();
             tokio::spawn(async move {
-                let mut greeting = vec![10];
-                greeting.extend_from_slice(b"8.4.0\0\x01\0\0\0abcdefgh\0");
-                // Long passwords, protocol 4.1 and secure connections, but no TLS.
-                greeting.extend_from_slice(&0x8201_u16.to_le_bytes());
-                greeting.extend_from_slice(&[45, 2, 0]);
-                // Authentication plugins.
-                greeting.extend_from_slice(&0x0008_u16.to_le_bytes());
-                greeting.push(21);
-                greeting.extend_from_slice(&[0; 10]);
-                greeting.extend_from_slice(b"ijklmnopqrst\0mysql_native_password\0");
-                let mut packet = (greeting.len() as u32).to_le_bytes()[..3].to_vec();
-                packet.push(0);
-                packet.extend(greeting);
-                stream.write_all(&packet).await?;
+                stream.write_all(&mysql_greeting(MYSQL_PLAIN)).await?;
                 let mut answer = [0; 1024];
                 let length = stream.read(&mut answer).await?;
                 record.lock().unwrap().extend_from_slice(&answer[..length]);
@@ -211,6 +222,51 @@ async fn nothing_goes_to_mysql_without_tls_unless_the_url_says_disabled() {
     let url = format!("mysql://app:s3cret@0.0.0.0:{port}/app?ssl-mode=DISABLED");
     assert!(serve(app(&url)).await.is_err());
     assert!(!sent.lock().unwrap().is_empty());
+}
+
+// The key exchange that the application at `url` would soonest have, once `until_tls` has led the
+// connection to where TLS begins.
+async fn first_key_exchange(url: &str, until_tls: impl Future<Output = TcpStream>) -> NamedGroup {
+    let hello = async {
+        let hello = LazyConfigAcceptor::new(Acceptor::default(), until_tls.await).await;
+        hello.unwrap().client_hello().named_groups().unwrap()[0]
+    };
+    tokio::select! {
+        first = hello => first,
+        started = serve(app(url)) => panic!("gave up before TLS: {:?}", started.err()),
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn tls_to_postgres_offers_a_post_quantum_key_exchange_first() {
+    let (listener, port) = listener().await;
+    let until_tls = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        message(&mut stream).await.unwrap();
+        stream.write_all(b"S").await.unwrap();
+        stream
+    };
+    let url = format!("postgres://app@127.0.0.1:{port}/app?sslmode=require");
+    let first = first_key_exchange(&url, until_tls).await;
+    assert_eq!(first, NamedGroup::X25519MLKEM768);
+}
+
+#[cfg(feature = "mysql")]
+#[tokio::test]
+async fn tls_to_mysql_offers_a_post_quantum_key_exchange_first() {
+    let (listener, port) = listener().await;
+    let until_tls = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let greeting = mysql_greeting(MYSQL_PLAIN | MYSQL_TLS);
+        stream.write_all(&greeting).await.unwrap();
+        // The request for TLS: the four bytes that head a packet, and 32 more.
+        stream.read_exact(&mut [0; 36]).await.unwrap();
+        stream
+    };
+    let url = format!("mysql://app@127.0.0.1:{port}/app?ssl-mode=REQUIRED");
+    let first = first_key_exchange(&url, until_tls).await;
+    assert_eq!(first, NamedGroup::X25519MLKEM768);
 }
 
 #[cfg(all(feature = "postgres", feature = "mysql"))]

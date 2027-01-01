@@ -14,6 +14,8 @@ use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderValue, Request, StatusCode};
 use futures_util::future::BoxFuture;
 use futures_util::{Stream, StreamExt, stream};
+use rustls::ClientConfig;
+use rustls_platform_verifier::BuilderVerifierExt;
 use serde::Serialize;
 use subtle::ConstantTimeEq;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
@@ -32,6 +34,7 @@ use crate::bus::seams::{CommandSender, depth, refused_elsewhere};
 use crate::bus::{AnyCommand, Bus, CommandStream, JsonText};
 use crate::errors::{ApiError, BoxError, Problem, Result, StartupError};
 use crate::log;
+use crate::post_quantum::{self, KEY_EXCHANGES, VERSIONS};
 use crate::services::Startup;
 use crate::services::walk::short_name;
 
@@ -208,12 +211,38 @@ fn json(value: &impl Serialize) -> Bytes {
     serde_json::to_vec(value).unwrap_or_default().into()
 }
 
+// For an https:// address. Whose certificates are trusted, the system says.
+fn tls(cnsa_only: bool) -> Result<ClientConfig, rustls::Error> {
+    let all = post_quantum::aws_lc_rs();
+    let (provider, lacking) = match cnsa_only {
+        true => (
+            post_quantum::cnsa_only(&all),
+            "TLS13_AES_256_GCM_SHA384 or no ML-DSA-87, which cnsa_only() needs",
+        ),
+        false => (
+            post_quantum::only(&all, &KEY_EXCHANGES),
+            "TLS13_AES_256_GCM_SHA384",
+        ),
+    };
+    let provider = provider.ok_or_else(|| {
+        let why = format!("the `CryptoProvider` that was installed has no {lacking}");
+        rustls::Error::General(why)
+    })?;
+    let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(VERSIONS)?
+        .with_platform_verifier()?
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
 impl Target {
     fn new(url: &reqwest::Url, key: &str, remote: &Remote) -> Result<Self, BoxError> {
         let mut key = HeaderValue::from_str(&format!("Bearer {key}"))?;
         key.set_sensitive(true);
         let timeout = remote.timeout.unwrap_or(TIMEOUT);
         let connect_timeout = remote.connect_timeout.unwrap_or(CONNECT_TIMEOUT);
+        let tls = tls(remote.cnsa_only).map_err(|error| format!("Remote::new: {error}"))?;
         // No proxy and no redirect: the key goes to the address that was set, and nowhere else.
         let client = reqwest::Client::builder()
             // Given up as a connection that was never made, before the whole call is.
@@ -221,6 +250,7 @@ impl Target {
             .pool_idle_timeout(IDLE_CONNECTION)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
+            .tls_backend_preconfigured(tls)
             .no_proxy()
             .build()
             .map_err(|error| format!("Remote::new: {}", chain(&error)))?;
@@ -705,6 +735,14 @@ fn connect(startup: &Startup, remotes: Vec<Arc<Remote>>) -> Result<(), BoxError>
     for (url, key, remote) in joined(startup, &remotes)? {
         let target = Arc::new(Target::new(&url, &key, &remote)?);
         if url.scheme() == "http" && !this_machine(&url) {
+            if remote.cnsa_only {
+                return Err(format!(
+                    "Remote::cnsa_only: {} is plain http:// to another machine, which has no \
+                     encryption at all: use https://",
+                    target.base
+                )
+                .into());
+            }
             log::warn(&format!(
                 "Remote::new: {} is plain http:// to another machine, so its key travels \
                  unencrypted: use https://",

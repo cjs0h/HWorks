@@ -156,6 +156,7 @@ pub struct Remote {
     timeout: Option<Duration>,
     max_answer: Option<usize>,
     handler_time_limit: Option<Duration>,
+    cnsa_only: bool,
 }
 
 impl Remote {
@@ -170,6 +171,7 @@ impl Remote {
             timeout: None,
             max_answer: None,
             handler_time_limit: None,
+            cnsa_only: false,
         }
     }
 
@@ -227,8 +229,17 @@ impl Remote {
         self
     }
 
-    // Makes one of two with the same address: what either lists, and the settings that the
-    // later one set.
+    /// Calls the other application with nothing but the algorithms of CNSA 2.0, as it serves them
+    /// with `Tls::cnsa_only`: a key exchange of ML-KEM-1024, and certificates of ML-DSA-87. A call
+    /// fails if the other side has others. On macOS and Windows it is the system that says what the
+    /// authority may sign with. Plain `http://` is refused, other than to this machine.
+    pub fn cnsa_only(mut self) -> Self {
+        self.cnsa_only = true;
+        self
+    }
+
+    // Makes one of two with the same address: what either lists, the settings that the later one
+    // set, and `cnsa_only` if either has it.
     fn join(&mut self, later: &Remote) {
         for called in &later.commands {
             if !self
@@ -248,6 +259,7 @@ impl Remote {
         self.timeout = later.timeout.or(self.timeout);
         self.max_answer = later.max_answer.or(self.max_answer);
         self.handler_time_limit = later.handler_time_limit.or(self.handler_time_limit);
+        self.cnsa_only |= later.cnsa_only;
     }
 }
 
