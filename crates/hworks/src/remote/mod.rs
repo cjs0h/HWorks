@@ -231,8 +231,10 @@ impl Remote {
 
     /// Calls the other application with nothing but the algorithms of CNSA 2.0, as it serves them
     /// with `Tls::cnsa_only`: a key exchange of ML-KEM-1024, and certificates of ML-DSA-87. A call
-    /// fails if the other side has others. On macOS and Windows it is the system that says what the
-    /// authority may sign with. Plain `http://` is refused, other than to this machine.
+    /// fails if the other side has others. Plain `http://` is refused, other than to this machine.
+    ///
+    /// On macOS and Windows the system checks the certificate. macOS does not accept ML-DSA-87, so
+    /// there every call over `https://` fails.
     pub fn cnsa_only(mut self) -> Self {
         self.cnsa_only = true;
         self
